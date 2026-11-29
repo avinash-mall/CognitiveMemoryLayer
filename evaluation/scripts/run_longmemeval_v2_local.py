@@ -80,18 +80,30 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cml-tenant-prefix", default=os.getenv("CML_TENANT_PREFIX", "lme2v2"))
 
     p.add_argument("--local-base-url", default=os.getenv("READER_BASE_URL", "http://127.0.0.1:8023/v1"))
-    p.add_argument("--local-model", default=os.getenv("READER_MODEL", "qwen3.8-27b"))
-    p.add_argument("--reader-temperature", type=float, default=0.0)
+    p.add_argument("--local-model", default=os.getenv("READER_MODEL", "Qwen/Qwen3.5-9B"))
+    p.add_argument("--reader-temperature", type=float, default=0.6)
     p.add_argument("--reader-top-p", type=float, default=0.95)
     p.add_argument("--reader-top-k", type=int, default=20)
     p.add_argument("--reader-reasoning-effort", choices=["low", "medium", "high"], default="low")
     p.add_argument("--reader-enable-thinking", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--max-completion-tokens", type=int, default=2048)
-    p.add_argument("--memory-context-max-tokens", type=int, default=16000)
-    p.add_argument("--prompt-build-max-workers", type=int, default=1)
+    p.add_argument("--max-completion-tokens", type=int, default=8192)
+    p.add_argument("--memory-context-max-tokens", type=int, default=22000)
+    p.add_argument("--prompt-build-max-workers", type=int, default=2)
     p.add_argument("--reader-max-concurrent-requests", type=int, default=2)
-    p.add_argument("--evaluator-reasoning-effort", choices=["low", "medium", "high"], default="low")
-    p.add_argument("--evaluator-max-completion-tokens", type=int, default=1024)
+    p.add_argument(
+        "--evaluator-model",
+        default=os.getenv("EVALUATOR_MODEL", ""),
+        help="Judge model (defaults to --local-model; pass openai/gpt-5.2 for official protocol)",
+    )
+    p.add_argument(
+        "--evaluator-base-url",
+        default=os.getenv("EVALUATOR_BASE_URL", ""),
+        help="Judge base URL (defaults to --local-base-url; pass https://openrouter.ai/api/v1 for OpenRouter)",
+    )
+    p.add_argument("--evaluator-api-key-env", default="EVALUATOR_API_KEY")
+    p.add_argument("--evaluator-reasoning-effort", choices=["low", "medium", "high"], default="medium")
+    p.add_argument("--evaluator-max-completion-tokens", type=int, default=4096)
+    p.add_argument("--evaluator-temperature", type=float, default=None)
     p.add_argument("--run-tag", default=None, help="Optional suffix tag for output folders and summary JSON")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--skip-existing", action="store_true", help="Reuse aggregated_metrics.json if already present")
@@ -100,6 +112,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Batch-ingest all unique tier trajectories into CML (ideal on GPU before starting local LLM) and exit",
     )
+    p.add_argument(
+        "--consolidate-windowed",
+        action="store_true",
+        help="Run trajectory-scoped CML Windowed Micro-Sleep Consolidation across all unique tier trajectories",
+    )
+    p.add_argument("--consolidation-workers", type=int, default=8)
     return p.parse_args()
 
 
@@ -108,6 +126,7 @@ def _build_dashboard_compatible_summary(
     method_label: str,
     tier: str,
     model_name: str,
+    judge_model_name: str = "",
     combined: dict[str, Any],
     domain_metrics: dict[str, dict[str, Any]],
     lafs_info: dict[str, Any] | None,
@@ -147,6 +166,7 @@ def _build_dashboard_compatible_summary(
         "tier": tier,
         "method": method_label,
         "model": model_name,
+        "judge_model": judge_model_name or model_name,
         "api_cost_usd": 0.0,
         "total_score": round(overall_acc * total_q, 2),
         "total_samples": total_q,
@@ -177,15 +197,113 @@ def _build_dashboard_compatible_summary(
     }
 
 
+def _load_dotenv_map(repo_root: Path) -> dict[str, str]:
+    dotenv = repo_root / ".env"
+    parsed: dict[str, str] = {}
+    if dotenv.is_file():
+        for line in dotenv.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#") and "=" in s:
+                k, v = s.split("=", 1)
+                parsed[k.strip()] = v.strip().strip('"').strip("'")
+    return parsed
+
+
+def _run_trajectory_consolidation(
+    *,
+    cml_base_url: str,
+    cml_api_key: str,
+    tenant_prefix: str,
+    data_root: Path,
+    tier: str,
+    domains: list[str],
+    workers: int,
+    checkpoint_dir: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    from data.public_data import load_haystack, load_questions
+    from tqdm import tqdm
+
+    questions = load_questions(data_root)
+    haystack = load_haystack(data_root, tier)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+    for domain in domains:
+        ckpt_path = checkpoint_dir / f"{tenant_prefix}-{domain}_consolidated_{tier}.json"
+        done_tids: set[str] = set()
+        if ckpt_path.is_file():
+            try:
+                done_tids = set(json.loads(ckpt_path.read_text(encoding="utf-8")))
+            except Exception:
+                done_tids = set()
+
+        dom_qids = [str(q["id"]) for q in questions if q.get("domain") == domain]
+        unique_tids = sorted({tid for qid in dom_qids for tid in haystack.get(qid, [])})
+        pending = [tid for tid in unique_tids if tid not in done_tids]
+        tenant_id = f"{tenant_prefix}-{domain}"
+        print(
+            f"[consolidate] Domain={domain} ({tenant_id}) | Pending={len(pending)}/{len(unique_tids)}",
+            flush=True,
+        )
+        if not pending:
+            continue
+
+        def _consolidate_one(tid: str, _tenant: str = tenant_id) -> tuple[str, dict[str, Any]]:
+            url = f"{cml_base_url.rstrip('/')}/api/v1/memory/consolidate_windowed"
+            headers = {
+                "Content-Type": "application/json",
+                "X-API-Key": cml_api_key,
+                "X-Tenant-ID": _tenant,
+            }
+            body = json.dumps(
+                {"use_llm": True, "session_id": tid, "max_episodes": 200}
+            ).encode("utf-8")
+            for attempt in range(4):
+                try:
+                    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+                    with urllib.request.urlopen(req, timeout=300) as resp:
+                        return tid, json.loads(resp.read().decode("utf-8"))
+                except Exception as exc:
+                    if attempt == 3:
+                        raise RuntimeError(
+                            f"Consolidation failed for {_tenant} session={tid}: {exc}"
+                        ) from exc
+                    import time
+
+                    time.sleep(1.5 * (attempt + 1))
+            return tid, {}
+
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = [ex.submit(_consolidate_one, tid) for tid in pending]
+            for fut in tqdm(as_completed(futs), total=len(futs), desc=f"Consolidating {domain}", unit="traj"):
+                done_tid, _stats = fut.result()
+                done_tids.add(done_tid)
+                ckpt_path.write_text(json.dumps(sorted(done_tids), indent=2), encoding="utf-8")
+
+
 def main() -> int:
     args = parse_args()
+    dotenv_map = _load_dotenv_map(REPO_ROOT)
+    cml_api_key = (
+        os.getenv("CML_ADMIN_API_KEY")
+        or os.getenv("AUTH__ADMIN_API_KEY")
+        or dotenv_map.get("AUTH__ADMIN_API_KEY")
+        or dotenv_map.get("CML_ADMIN_API_KEY")
+        or dotenv_map.get("AUTH__API_KEY")
+        or "test-key"
+    )
     local_root = args.local_base_url.rstrip("/")
     if local_root.endswith("/v1"):
         local_health = f"{local_root[:-3]}/health"
     else:
         local_health = f"{local_root}/health"
 
-    if any(m in {"cml", "cml_fast"} for m in args.methods) or args.preingest_only:
+    if (
+        any(m in {"cml", "cml_fast"} for m in args.methods)
+        or args.preingest_only
+        or args.consolidate_windowed
+    ):
         _check_endpoint(f"{args.cml_base_url.rstrip('/')}/api/v1/health", "CML API")
 
     if args.preingest_only:
@@ -220,18 +338,57 @@ def main() -> int:
                 for tid in tqdm(unique_tids, desc=f"Ingesting {domain}", unit="traj"):
                     mem.insert(trajectories[tid])
                 mem._flush_pending_cml_turns()
+        if args.consolidate_windowed:
+            _run_trajectory_consolidation(
+                cml_base_url=args.cml_base_url,
+                cml_api_key=cml_api_key,
+                tenant_prefix=args.cml_tenant_prefix,
+                data_root=args.data_root,
+                tier=args.tier,
+                domains=args.domains,
+                workers=args.consolidation_workers,
+                checkpoint_dir=args.output_root / ".checkpoints",
+            )
         print("[preingest] Completed CML pre-ingestion for all requested domains!", flush=True)
         return 0
+
+    if args.consolidate_windowed:
+        _run_trajectory_consolidation(
+            cml_base_url=args.cml_base_url,
+            cml_api_key=cml_api_key,
+            tenant_prefix=args.cml_tenant_prefix,
+            data_root=args.data_root,
+            tier=args.tier,
+            domains=args.domains,
+            workers=args.consolidation_workers,
+            checkpoint_dir=args.output_root / ".checkpoints",
+        )
 
     _check_endpoint(local_health, "Local LLM/VLM server")
 
     args.output_root.mkdir(parents=True, exist_ok=True)
     args.results_dir.mkdir(parents=True, exist_ok=True)
 
+    eval_model = args.evaluator_model or args.local_model
+    eval_base_url = args.evaluator_base_url or args.local_base_url
+    eval_is_local = "localhost" in eval_base_url.lower() or "127.0.0.1" in eval_base_url.lower()
+    eval_temp = args.evaluator_temperature
+    if eval_temp is None and eval_is_local:
+        eval_temp = 0.0
+
     env = os.environ.copy()
-    env["OPENAI_API_KEY"] = env.get("OPENAI_API_KEY") or "local"
-    env["OPENAI_BASE_URL"] = args.local_base_url
+    cloud_key = (
+        env.get("EVALUATOR_API_KEY")
+        or env.get("OPENROUTER_API_KEY")
+        or env.get("OPENAI_API_KEY")
+        or dotenv_map.get("OPENAI_API_KEY")
+        or dotenv_map.get("LLM_INTERNAL__API_KEY")
+        or "local"
+    )
+    env["OPENAI_API_KEY"] = "local"
+    env[args.evaluator_api_key_env] = cloud_key
     env["CML_BASE_URL"] = args.cml_base_url
+    env["CML_API_KEY"] = cml_api_key
 
     submission_points: list[Point] = []
     per_method_combined: dict[str, dict[str, Any]] = {}
@@ -290,16 +447,18 @@ def main() -> int:
                     "--controller-base-url",
                     args.local_base_url,
                     "--evaluator-model",
-                    args.local_model,
+                    eval_model,
                     "--evaluator-base-url",
-                    args.local_base_url,
+                    eval_base_url,
+                    "--evaluator-api-key-env",
+                    args.evaluator_api_key_env,
                     "--evaluator-reasoning-effort",
                     args.evaluator_reasoning_effort,
                     "--evaluator-max-completion-tokens",
                     str(args.evaluator_max_completion_tokens),
-                    "--evaluator-temperature",
-                    "0.0",
                 ]
+                if eval_temp is not None:
+                    cmd.extend(["--evaluator-temperature", str(eval_temp)])
                 if not args.reader_enable_thinking:
                     cmd.append("--no-reader-enable-thinking")
                 if args.limit is not None:
@@ -352,6 +511,7 @@ def main() -> int:
             method_label=method,
             tier=args.tier,
             model_name=args.local_model,
+            judge_model_name=eval_model,
             combined=combined,
             domain_metrics=per_method_domains[method],
             lafs_info=single_lafs,

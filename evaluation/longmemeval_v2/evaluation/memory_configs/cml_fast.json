@@ -11,7 +11,7 @@
       "timeout_seconds": 180.0
     },
     "controller_params": {
-      "model": "qwen3.8-27b",
+      "model": "Qwen/Qwen3.5-9B",
       "base_url": "http://127.0.0.1:8023/v1",
       "api_key_env": "OPENAI_API_KEY",
       "api_key_file": null,

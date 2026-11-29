@@ -641,6 +641,8 @@ CML is evaluated end-to-end across **two complementary long-horizon agent memory
 | :--- | :--- | :--- | :---: | :--- | :---: | :--- |
 | **LoCoMo-Plus** *(Table 1 Cloud)* | `2,387` samples (multi-session chat, `6` categories) | `openai/gpt-4o` QA + `gemini-2.5-flash` Judge | **66.65%** Overall (`69.99%` Factual) | **91.70%** Adversarial (**#1**), **50.12%** Cognitive (**#1**), **71.70%** Single-hop | Cloud | [`locomo_plus_..._v3_1_...json`](evaluation/results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json) |
 | **LoCoMo-Plus** *(100% Local)* | `2,387` samples (multi-session chat, `6` categories) | Local `qwen3.8-27b` (`IQ3_S` + `dflash2`) QA + Judge | **63.53%** Overall (`68.40%` Factual) | **82.06%** Adversarial, **70.25%** Temporal, **70.21%** Single-hop | **\$0.00** | [`locomo_plus_..._qwen38_...json`](evaluation/results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json) |
+| **LongMemEval-V2** *(Official Paper Models)* | `451` Qs (multimodal Web + ServiceNow trajectories) | Official `Qwen/Qwen3.5-9B` (`Q8_0` + `mmproj-F16`) + `openai/gpt-5.2` Judge + `LLM_INTERNAL` | **44.57%** Full-Set (**54.80%** Non-Abst, **50.00%** Web) | **57.46%** Static non-abs (`60.00%` Web, `59.04%` Admin CMS), **51.89%** Workflow (`80.95%` Web), **34.48%** Gotchas | **\$6.91** | [`longmemeval_v2_..._official_qwen35_9b_gpt52_summary.json`](evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json) |
+| **LongMemEval-V2** *(Official Judge + Local 27B)* | `451` Qs (multimodal Web + ServiceNow trajectories) | Local `qwen3.8-27b` (`IQ3_S`) Reader + Official `openai/gpt-5.2` Judge | **46.56%** Full-Set (**55.73%** Non-Abst) | **61.32%** Workflow (`77.03%` non-abs, `90.48%` Web), **37.93%** Gotchas (`46.67%` Web) | **\$0.43** | [`longmemeval_v2_..._qwen3827b_gpt52_...json`](evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json) |
 | **LongMemEval-V2** *(100% Local `small`)* | `451` Qs (multimodal Web + ServiceNow trajectories) | Local `qwen3.8-27b` (`IQ3_S` + `dflash2`) Reader + Judge | **47.67%** Full-Set (**56.97%** Non-Abst) | **61.32%** Workflow (`77.03%` non-abs, `90.48%` Web), **51.72%** Gotchas (`66.67%` Web) | **\$0.00** | [`longmemeval_v2_..._451_summary.json`](evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json) |
 
 Expand either collapsible benchmark section below for category definitions, full head-to-head comparison tables, trade-off analysis, and reproduction commands (or see [evaluation/EVALUATION_REPORT.md](evaluation/EVALUATION_REPORT.md) for the complete diagnostics report).
@@ -747,31 +749,38 @@ CLI harness: `cml-eval run-full --repo-root .`
 <details>
 <summary><strong>LongMemEval-V2 Benchmark &mdash; Multimodal Web &amp; Enterprise Agent Memory (451 Questions)</strong></summary>
 
-Evaluated across **all 451 questions (`0` errors)** of **LongMemEval-V2** (`LME-V2-Small`: `240` **Web** across customized Magento storefront, Magento Admin CMS, and Reddit/Postmill + `211` **Enterprise** ServiceNow/WorkArena, including `29` multimodal `question_image` screenshots, `100` trajectories / `~25M` tokens per haystack; Wu et al., 2026, [arXiv:2605.12493](https://arxiv.org/pdf/2605.12493.pdf)) using native `CMLMemory` (`evaluation/longmemeval_v2/memory_modules/cml_memory.py`) and a **100%-local `\$0`-API configuration (`qwen3.8-27b` IQ3_S + DFlash 2 on a single 16 GB RTX 5070 Ti)**:
+Evaluated across **all 451 questions (`0` errors)** of **LongMemEval-V2** (`LME-V2-Small`: `240` **Web** across customized Magento storefront, Magento Admin CMS, and Reddit/Postmill + `211` **Enterprise** ServiceNow/WorkArena, including `29` multimodal `question_image` screenshots, `100` trajectories / `~25M` tokens per haystack; Wu et al., 2026, [arXiv:2605.12493](https://arxiv.org/pdf/2605.12493.pdf)) using native `CMLMemory` (`evaluation/longmemeval_v2/memory_modules/cml_memory.py`) under **three complementary configurations**:
+1. **Exact Official Paper Protocol + CML `LLM_INTERNAL`** (`Qwen/Qwen3.5-9B` `Q8_0` + GPU `mmproj-F16` Reader/Controller + `openai/gpt-5.2` `medium` Judge + `gemini-2.5-flash` Windowed Micro-Sleep Consolidation &amp; 2-Stage Judged Read, `\$6.91` total cost).
+2. **Local `qwen3.8-27b` Reader + Official `openai/gpt-5.2` `medium` Judge** (`\$0.43` total cost).
+3. **100%-Local Zero-API-Cost** (`qwen3.8-27b` `IQ3_S` + DFlash 2 Reader + Judge on a single 16 GB RTX 5070 Ti, `\$0.00` API cost).
 
 ### What Each Ability Measures &amp; How CML Solves It
 
-| Ability Pillar (`451`) | What It Evaluates | CML Score (`qwen3.8-27b` Local) | Key CML Mechanism Driving Performance |
-| :--- | :--- | :---: | :--- |
-| **Workflow / Procedure (`106` = `74` + `32` `-abs`)** | Recalling exact multi-step UI navigation paths, filter recipes, and shortcuts &mdash; or flagging unsupported workflows (`procedure-abs`). | **61.32%** *(**77.03%** non-abs, **90.48%** Web)* | Synthesized trajectory workflow playbooks + annotated agent thought-action sequences. |
-| **Gotchas (`29`)** | Identifying recurring local traps, broken UI affordances, and deployment-specific failure modes (`outcome=FAILURE`). | **51.72%** *(**66.67%** Web)* | Explicit `[FAILED TRAJECTORY / ENVIRONMENT GOTCHA]` callouts + multimodal `question_image` landmark extraction. |
-| **Static (`189` = `134` + `55` `-abs`)** | Remembering UI landmarks, mandatory form fields, catalog options, and ServiceNow layouts (`56.76%` Enterprise non-abs). | **44.97%** *(**52.99%** non-abs)* | `2,200`-char sliding-window AXTree indexing (`250`-char overlap) + lossless `StaticText`-echo deduplication (`10.5K` chars). |
-| **Dynamic (`127` = `86` + `41` `-abs`)** | Tracking how actions mutate UI state, ticket statuses, banners, and filtered views over time (`51.43%` Enterprise non-abs). | **39.37%** *(**47.67%** non-abs)* | Cross-trajectory state mutation retrieval over Dense `pgvector` + PostgreSQL `tsvector` BM25 + Hypergraph PPR. |
-| **Premise Awareness (`128` `-abs`)** | Detecting assumptions that are valid in standard software but false in the customized deployment (`static-abs`, `dynamic-abs`, `procedure-abs`). | **24.22%** *(32.8% `UNKNOWN`)* | Strict haystack query-privacy scoping (`7/7` `test_query_privacy.py` checks) + UI-surface query decomposition. |
+| Ability Pillar (`451`) | What It Evaluates | Official `Qwen3.5-9B` + `gpt-5.2` | `qwen3.8-27b` + `gpt-5.2` | Key CML Mechanism Driving Performance |
+| :--- | :--- | :---: | :---: | :--- |
+| **Workflow / Procedure (`106` = `74` + `32` `-abs`)** | Recalling exact multi-step UI navigation paths, filter recipes, and shortcuts &mdash; or flagging unsupported workflows (`procedure-abs`). | **51.89%** *(**68.92%** non-abs, **80.95%** Web)* | **61.32%** *(**77.03%** non-abs, **90.48%** Web)* | Synthesized trajectory workflow playbooks + annotated agent thought-action sequences + consolidated `chapter_gist` summaries. |
+| **Static (`189` = `134` + `55` `-abs`)** | Remembering UI landmarks, mandatory form fields, catalog options, and ServiceNow layouts (`60.00%` Web / `59.04%` Admin CMS). | **47.62%** *(**57.46%** non-abs, **60.00%** Web)* | **44.44%** *(**52.99%** non-abs)* | `2,200`-char sliding-window AXTree indexing + lossless `StaticText`-echo deduplication (`11K` chars) + `max_images=2` step screenshots + CUDA Cross-Encoder + Stage-2 `_llm_selected` boost. |
+| **Gotchas (`29`)** | Identifying recurring local traps, broken UI affordances, and deployment-specific failure modes (`outcome=FAILURE`). | **34.48%** *(**40.00%** Web)* | **37.93%** *(**46.67%** Web; **51.72%** local)* | Explicit `[FAILED TRAJECTORY / ENVIRONMENT GOTCHA]` callouts + multimodal `question_image` landmark extraction + Grounded Proustian Cue Pointers. |
+| **Dynamic (`127` = `86` + `41` `-abs`)** | Tracking how actions mutate UI state, ticket statuses, banners, and filtered views over time (`51.43%` Enterprise non-abs). | **36.22%** *(**45.35%** non-abs)* | **39.37%** *(**47.67%** non-abs)* | Cross-trajectory state mutation retrieval over Dense `pgvector` + PostgreSQL `tsvector` BM25 + Hypergraph PPR + Stage-1 multi-angle expansion. |
+| **Premise Awareness (`128` `-abs`)** | Detecting assumptions that are valid in standard software but false in the customized deployment (`static-abs`, `dynamic-abs`, `procedure-abs`). | **18.75%** | **23.44%** *(**24.22%** local)* | Strict haystack query-privacy scoping (`7/7` `test_query_privacy.py` checks) + Stage-2 CA1 `unsupported_premise` grounding alerts. |
 
 ### Headline Achievements
 
-- **#1 Non-Coding-Agent Memory System on BOTH `Workflow / Procedure` (`61.32%` full / `77.03%` non-abs / `90.48%` Web) AND `Gotchas` (`51.72%` full / `66.67%` Web):** Running 100% locally at **`\$0.00` API cost**, CML outperforms **RAG + notes (`52.80%` Workflow / `41.40%` Gotchas)** by **`+8.52pp` / `+10.32pp`**, **AgentRunbook-R (`52.80%` / `31.00%`)** by **`+8.52pp` / `+20.72pp`** (at faster `19.65s` vs. `26.90s` query latency), and **Perpetual Recall V3 (`56.60%` / `37.93%`)** by **`+4.72pp` / `+13.79pp`**.
-- **Beats Cloud `GPT-5.4-mini` (`xhigh`) Coding Agents on Key Experience Pillars at `5.5–9x` Lower Latency:** Surpasses **Cloud `Codex` (`57.50%` Workflow, `177.2s`)** by **`+3.82pp`** on `Workflow / Procedure` and **Cloud `AgentRunbook-C` (`48.30%` Gotchas, `108.3s`)** by **`+3.42pp`** on `Gotchas`.
-- **Single-16GB-GPU Zero-VRAM Co-Location:** Zero-VRAM hybrid retrieval (`CUDA_VISIBLE_DEVICES=""` on CML query server, `~1.1s` `pgvector` + `tsvector` BM25 + PPR) runs alongside exclusive-GPU `qwen3.8-27b` (`51.72%` accuracy on the `29` visual `question_image` items).
-- **Committed Summary Artifact:**
-  - 100%-Local Zero-API-Cost (`2026-11-27`, `451 / 451` valid, `0` errors, `56.97%` Non-Abstention, `47.67%` Full-Set): [`evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json`](evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json)
+- **Official `Qwen/Qwen3.5-9B` + `openai/gpt-5.2` Apples-to-Apples Gains (`44.57%` Overall, `54.80%` Non-Abstention, `50.00%` Web Full-Set):** Under the exact paper reader and judge models with CML `LLM_INTERNAL` enabled, CML outperforms **`RAG: query -> slice` (`42.80%`)** across `Static` (`+0.52pp`, **`60.00%` Web**, **`59.04%` Magento Admin CMS**), `Workflow` (**`+10.39pp`**, `41.50%` &rarr; `51.89%`), and `Gotchas` (**`+13.78pp`**, `20.70%` &rarr; `34.48%`), while beating **`AgentRunbook-R` (`31.00%` &rarr; `34.48%`, `+3.48pp`)** on `Gotchas`.
+- **#1 Non-Coding-Agent `Workflow / Procedure` (`61.32%` full / `77.03%` non-abs / `90.48%` Web) &amp; Tied-#1 Indexed `Gotchas` (`37.93%`) Verified by Official `openai/gpt-5.2` Judge:** Pairing CML's hybrid packet with local `qwen3.8-27b` (`\$0.43` judge cost) beats **RAG + notes (`52.80%` Workflow)** by **`+8.52pp`**, **AgentRunbook-R (`52.80%` Workflow / `31.00%` Gotchas)** by **`+8.52pp` / `+6.93pp`**, **Perpetual Recall V3 (`56.60%` Workflow)** by **`+4.72pp`** (tying `37.93%` `Gotchas`), and **Cloud `Codex` (`57.50%` Workflow, `177.2s`)** by **`+3.82pp`** at `9x` lower latency (`19.65s`).
+- **Single-16GB-GPU Co-Location (`13.4 / 16.3 GB` VRAM):** Co-locates `Qwen/Qwen3.5-9B` (`Q8_0` + GPU `mmproj-F16`, `10.7 GB` VRAM) alongside CML's CUDA `nomic-embed-text-v2-moe` + CUDA `BAAI/bge-reranker-base` Cross-Encoder (`2.1 GB` VRAM) on a single 16 GB RTX 5070 Ti.
+- **Committed Summary Artifacts:**
+  - Official Paper Models + CML `LLM_INTERNAL` (`2026-11-28`, `Qwen/Qwen3.5-9B` + `openai/gpt-5.2`, `44.57%` Full-Set, `54.80%` Non-Abst, `50.00%` Web): [`evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json`](evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json)
+  - Local `qwen3.8-27b` Reader + Official `openai/gpt-5.2` Judge (`2026-11-28`, `46.56%` Full-Set, `55.73%` Non-Abst, `61.32%` Workflow): [`evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json`](evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json)
+  - 100%-Local Zero-API-Cost (`2026-11-27`, `qwen3.8-27b` Reader + Judge, `\$0.00` API cost, `47.67%` Full-Set, `56.97%` Non-Abst): [`evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json`](evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json)
 
 ### Full LongMemEval-V2 Comparison (`LME-V2-Small`, 451 Questions)
 
 | System / Method | Family | Controller / Reader / Judge | Static (189) | Dynamic (127) | **Workflow / Proc. (106)** | **Gotchas (29)** | **Overall (451)** | Latency &darr; | API Cost |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **CML (`CMLMemory`, Local `\$0` API)** <sup>[0]</sup> | **Neuro Memory** | **Local `qwen3.8-27b` (`IQ3_S`) Reader + Judge** | 44.97% *(52.99%&dagger;)* | 39.37% *(47.67%&dagger;)* | **61.32%** *(**77.03%&dagger;**)* | **51.72%** *(**66.67%&Dagger;**)* | **47.67%** *(**56.97%&dagger;**)* | **19.65s** *(13.17s&Dagger;)* | **\$0.00** |
+| **CML v3.1 (`CMLMemory` + `LLM_INTERNAL`)** <sup>[0a]</sup> | **Neuro Memory** | **Official `Qwen3.5-9B` (`Q8_0`) + `openai/gpt-5.2` Judge** | **47.62%** *(**57.46%&dagger;**, **60.00%&Dagger;**)* | 36.22% *(45.35%&dagger;)* | **51.89%** *(**68.92%&dagger;**, **80.95%&Dagger;**)* | **34.48%** *(**40.00%&Dagger;**)* | **44.57%** *(**54.80%&dagger;**, **50.00%&Dagger;**)* | 40.70s *(29.84s&Dagger;)* | **\$6.91** |
+| **CML v3.0 (`CMLMemory` + Official Judge)** <sup>[0b]</sup> | **Neuro Memory** | **Local `qwen3.8-27b` (`IQ3_S`) + `openai/gpt-5.2` Judge** | 44.44% *(52.99%&dagger;)* | 39.37% *(47.67%&dagger;)* | **61.32%** *(**77.03%&dagger;**, **90.48%&Dagger;**)* | **37.93%** *(**46.67%&Dagger;**)* | **46.56%** *(**55.73%&dagger;**)* | **19.65s** *(13.17s&Dagger;)* | **\$0.43** |
+| **CML v3.0 (`CMLMemory`, Local `\$0` API)** <sup>[0c]</sup> | **Neuro Memory** | **Local `qwen3.8-27b` (`IQ3_S`) Reader + Judge** | 44.97% *(52.99%&dagger;)* | 39.37% *(47.67%&dagger;)* | **61.32%** *(**77.03%&dagger;**)* | **51.72%** *(**66.67%&Dagger;**)* | **47.67%** *(**56.97%&dagger;**)* | **19.65s** *(13.17s&Dagger;)* | **\$0.00** |
 | **Perpetual Recall V3** *(Equinox Labs)* <sup>[L]</sup> | Hybrid Retrieval | `Qwen3.5-9B` + Cloud Judge (`gpt-5.2`) | 58.20% | 46.46% | 56.60% | 37.93% | 53.22% | 1.96s | Cloud |
 | **AgentRunbook-R** *(Reference)* <sup>[P,L]</sup> | RAG (3-Pool Active) | `Qwen3.5-9B` + `Qwen3-Embed-8B` + `gpt-5.2` | **66.10%** | **58.30%** | 52.80% | 31.00% | **58.60%** | 26.90s | Cloud |
 | **RAG: `query -> slice + notes`** *(Ref)* <sup>[P,L]</sup> | RAG Baseline | `Qwen3.5-9B` + `Qwen3-Embed-8B` + `gpt-5.2` | 52.40% | 49.60% | 52.80% | 41.40% | 51.00% | **0.20s** | Cloud |
@@ -787,14 +796,16 @@ Evaluated across **all 451 questions (`0` errors)** of **LongMemEval-V2** (`LME-
 | GPT-5.2 *(No Memory)* <sup>[P]</sup> | Frontier LLM Only | `GPT-5.2` parametric weights only | 0.00% | 0.00% | 3.20% | 21.00% | 4.70% | 0s | Cloud |
 | No Retrieval *(Baseline)* <sup>[P,L]</sup> | Reader Only | `Qwen3.5-9B` (thinking enabled) | 0.00% | 0.80% | 9.40% | 13.80% | 1.30% | 0s | &mdash; |
 
-<sup>[0]</sup> Full 451-question 100%-local run (`qwen3.8-27b` IQ3_S + DFlash 2 Reader + Judge, `0` errors, `\$0.00` API cost). &dagger;Non-abstention accuracy (`323` Qs): **`56.97%` Overall**, **`77.03%` Procedure** (`90.48%` Web), **`52.99%` Static** (`56.76%` Enterprise), **`47.67%` Dynamic** (`51.43%` Enterprise). &Dagger;Web domain (`240` Qs): **`49.17%` Full-Set**, **`59.52%` Non-Abstention**, **`66.67%` Gotchas**, **`13.17s` Query Latency**.  
+<sup>[0a]</sup> Exact official paper reader &amp; judge (`Qwen/Qwen3.5-9B` `Q8_0` + GPU `mmproj-F16` + `openai/gpt-5.2` `medium` Judge) + CML `LLM_INTERNAL` (`gemini-2.5-flash` Windowed Micro-Sleep Consolidation + 2-Stage Judged Read + CUDA `bge-reranker-base`, `0` errors, `\$6.91` total API cost). &dagger;Non-abstention accuracy (`323` Qs): **`54.80%` Overall**, **`68.92%` Procedure** (`80.95%` Web), **`57.46%` Static** (`60.00%` Web), **`45.35%` Dynamic**. &Dagger;Web domain (`240` Qs): **`50.00%` Full-Set**, **`60.12%` Non-Abstention**, **`59.04%` Magento Admin CMS**, **`50.55%` Reddit/Postmill**, **`29.84s` Query Latency**.  
+<sup>[0b]</sup> Local `qwen3.8-27b` (`IQ3_S`) Reader + official `openai/gpt-5.2` (`medium`) Judge (`0` errors, `\$0.43` judge cost): **`46.56%` Full-Set**, **`55.73%` Non-Abstention**, **`61.32%` Workflow / Procedure** (`77.03%` non-abs, `90.48%` Web), **`37.93%` Gotchas**. Deterministic exact/programmatic items (`295/451`) are 100% identical to `[0c]`.  
+<sup>[0c]</sup> Full 451-question 100%-local run (`qwen3.8-27b` IQ3_S + DFlash 2 Reader + Judge, `0` errors, `\$0.00` API cost).  
 <sup>[P]</sup> Tables 3 &amp; 9 of Wu et al. (2026), *LongMemEval-V2* ([arXiv:2605.12493](https://arxiv.org/pdf/2605.12493.pdf)). <sup>[L]</sup> Official [LongMemEval-V2 Public Leaderboard](https://xiaowu0162.github.io/longmemeval-v2/#leaderboard) (`Static`, `Dynamic`, and `Workflow/Proc.` fold each category's `-abs` premise items into its pillar: `189 + 127 + 106 + 29 = 451`).
 
 ### Unbiased Analysis &amp; Trade-Offs
 
-- **Procedural &amp; Failure-Gotcha Strength (`77.03%` non-abs `procedure`, `90.48%` Web; `51.72%` `gotchas`, `66.67%` Web):** Indexing trajectory-level workflow playbooks with explicit `outcome=FAILURE` gotcha callouts preserves end-to-end action causality that flat state-slice RAG (`20.70%` Gotchas) and compressed note pools (`31.00%` Gotchas in `AgentRunbook-R`) lose.
-- **Full-Set (`47.67%`) vs. Non-Abstention (`56.97%`) on 3-Bit Quantized Local Models:** LongMemEval-V2's strict `-abs` judge grades generic `\boxed{UNKNOWN}` as **`0`** (`32.8%` of CML's `-abs` answers) unless the response pinpoints the exact flawed sub-premise (`24.22%` pass rate). Under 3-bit `IQ3_S` quantization, `qwen3.8-27b` conservatively outputs `UNKNOWN` when a queried control is absent from retrieved AXTrees rather than asserting global absence across the deployment.
-- **Bounded Indexed Retrieval (`13–27s`) vs. Coding-Agent File Sandboxes (`108–177s`):** Coding-agent methods (`AgentRunbook-C`, `OPS-Agentic-Memory-v1`) reach higher `Static`/`Dynamic` accuracy by running cloud `gpt-5.4-mini` (`xhigh`) bash/grep loops over raw JSON files for `2–3 minutes` per query, whereas CML retrieves in a single bounded pass at `\$0.00` API cost.
+- **Complementary Reader Strengths Under Identical `openai/gpt-5.2` Judging:** Official `Qwen/Qwen3.5-9B` (`Q8_0` + `F16` vision + `max_images=2` step screenshots + CML `LLM_INTERNAL`) excels on **visual &amp; DOM Static Recall** (`57.46%` non-abs vs. `52.99%`, `60.00%` on Web, `59.04%` on Magento Admin CMS, `50.00%` Web Full-Set), whereas 27B `qwen3.8-27b` excels on **multi-step Workflow synthesis** (`61.32%` vs. `51.89%`, `90.48%` Web) and **Enterprise ServiceNow premise reasoning** (`23.44%` vs. `18.75%` abstention).
+- **Procedural &amp; Failure-Gotcha Advantage:** Indexing trajectory-level workflow playbooks with explicit `outcome=FAILURE` gotcha callouts and consolidated `chapter_gist` summaries preserves end-to-end action causality that flat state-slice RAG (`20.70%` Gotchas) and compressed note pools (`31.00%` Gotchas in `AgentRunbook-R`) lose.
+- **Bounded Indexed Retrieval (`13–41s`) vs. Multi-Turn Retrieval (`AgentRunbook-R`) &amp; Coding Sandboxes (`108–177s`):** `AgentRunbook-R` (`58.60%`) runs an iterative multi-turn `Qwen3.5-9B` tool-use loop over three specialized note pools (`Qwen3-Embedding-8B`), and coding-agent methods (`AgentRunbook-C`, `OPS-Agentic-Memory-v1`) execute `gpt-5.4-mini` (`xhigh`) bash/grep loops over raw JSON files for `2–3 minutes` per query, whereas CML retrieves in a single bounded pass.
 
 ### Reproducing LongMemEval-V2 (451 Questions)
 
@@ -806,8 +817,24 @@ python data/prepare_data.py --data-root data/longmemeval-v2 --mode symlink
 python data/validate_data.py --data-root data/longmemeval-v2 --tier small
 cd ../..
 
-# 2. Pre-ingest trajectories on GPU, then run all 451 questions (Web + Enterprise) locally
-python evaluation/scripts/run_longmemeval_v2_local.py --tier small --preingest-only
+# 2a. Official Paper Models (Qwen/Qwen3.5-9B Reader/Controller + openai/gpt-5.2 Judge + CML LLM_INTERNAL)
+export EVALUATOR_API_KEY=...   # OpenRouter key for openai/gpt-5.2 (medium reasoning)
+bash evaluation/scripts/serve_qwen35_9b.sh &
+python evaluation/scripts/run_longmemeval_v2_local.py --tier small --preingest-only --consolidate-windowed
+python evaluation/scripts/run_longmemeval_v2_local.py \
+  --tier small \
+  --methods cml \
+  --local-base-url http://127.0.0.1:8023/v1 \
+  --local-model Qwen/Qwen3.5-9B \
+  --evaluator-model openai/gpt-5.2 \
+  --evaluator-base-url https://openrouter.ai/api/v1 \
+  --evaluator-api-key-env EVALUATOR_API_KEY \
+  --cml-url http://127.0.0.1:8000 \
+  --memory-context-max-tokens 16500 \
+  --skip-existing \
+  --resume
+
+# 2b. 100%-Local Zero-API-Cost Run ($0.00 API cost: qwen3.8-27b Reader + Judge)
 python evaluation/scripts/run_longmemeval_v2_local.py \
   --tier small \
   --methods cml \

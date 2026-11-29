@@ -1,0 +1,311 @@
+{
+  "benchmark": "LongMemEval-V2",
+  "tier": "small",
+  "method": "cml",
+  "model": "Qwen/Qwen3.5-9B",
+  "judge_model": "openai/gpt-5.2",
+  "api_cost_usd": 6.91,
+  "total_score": 201.0,
+  "total_samples": 451,
+  "valid_samples": 451,
+  "error_count": 0,
+  "max_possible": 451,
+  "overall_avg": 0.4457,
+  "overall_non_abstention": 0.548,
+  "overall_abstention": 0.1875,
+  "memory_query_latency": {
+    "avg_seconds": 40.69602891851316,
+    "max_seconds": 74.11159283295274,
+    "total_seconds": 18353.909042249434
+  },
+  "memory_context_tokens": {
+    "avg_original_tokens": 23280.286031042127,
+    "avg_final_tokens": 18694.733924611974,
+    "num_truncated_sequences": 345
+  },
+  "reader_tokens": {
+    "prompt_tokens": 8734605,
+    "completion_tokens": 1735443,
+    "total_tokens": 10470048,
+    "avg_prompt_tokens": 19367.19512195122,
+    "avg_completion_tokens": 3847.988913525499,
+    "avg_total_tokens": 23215.18403547672
+  },
+  "by_category": {
+    "static": {
+      "score": 77.0,
+      "count": 134,
+      "valid": 134,
+      "errors": 0,
+      "avg": 0.5746,
+      "pct_unknown": 0.1716
+    },
+    "dynamic": {
+      "score": 39.0,
+      "count": 86,
+      "valid": 86,
+      "errors": 0,
+      "avg": 0.4535,
+      "pct_unknown": 0.2093
+    },
+    "procedure": {
+      "score": 51.0,
+      "count": 74,
+      "valid": 74,
+      "errors": 0,
+      "avg": 0.6892,
+      "pct_unknown": 0.0541
+    },
+    "gotchas": {
+      "score": 10.0,
+      "count": 29,
+      "valid": 29,
+      "errors": 0,
+      "avg": 0.3448,
+      "pct_unknown": 0.0
+    },
+    "static-abs": {
+      "score": 13.0,
+      "count": 55,
+      "valid": 55,
+      "errors": 0,
+      "avg": 0.2364,
+      "pct_unknown": 0.3455
+    },
+    "dynamic-abs": {
+      "score": 7.0,
+      "count": 41,
+      "valid": 41,
+      "errors": 0,
+      "avg": 0.1707,
+      "pct_unknown": 0.4146
+    },
+    "procedure-abs": {
+      "score": 4.0,
+      "count": 32,
+      "valid": 32,
+      "errors": 0,
+      "avg": 0.125,
+      "pct_unknown": 0.25
+    }
+  },
+  "combined_abstention_by_category": {
+    "static": {
+      "count": 189,
+      "pct_correct": 0.47619047619047616,
+      "pct_answered_wrong": 0.30158730158730157,
+      "pct_unknown": 0.2222222222222222
+    },
+    "dynamic": {
+      "count": 127,
+      "pct_correct": 0.36220472440944884,
+      "pct_answered_wrong": 0.36220472440944884,
+      "pct_unknown": 0.2755905511811024
+    },
+    "procedure": {
+      "count": 106,
+      "pct_correct": 0.5188679245283019,
+      "pct_answered_wrong": 0.36792452830188677,
+      "pct_unknown": 0.11320754716981132
+    }
+  },
+  "domains": {
+    "web": {
+      "overall": {
+        "overall_full_set": 0.5,
+        "overall_non_abstention_only": 0.6011904761904762,
+        "overall_abstention_only": 0.2638888888888889,
+        "count_all_questions": 240,
+        "count_non_abstention": 168,
+        "count_abstention": 72
+      },
+      "non_abstention_by_category": {
+        "static": {
+          "count": 60,
+          "pct_correct": 0.6,
+          "pct_answered_wrong": 0.23333333333333334,
+          "pct_unknown": 0.16666666666666666
+        },
+        "dynamic": {
+          "count": 51,
+          "pct_correct": 0.49019607843137253,
+          "pct_answered_wrong": 0.3137254901960784,
+          "pct_unknown": 0.19607843137254902
+        },
+        "procedure": {
+          "count": 42,
+          "pct_correct": 0.8095238095238095,
+          "pct_answered_wrong": 0.14285714285714285,
+          "pct_unknown": 0.047619047619047616
+        },
+        "gotchas": {
+          "count": 15,
+          "pct_correct": 0.4,
+          "pct_answered_wrong": 0.6,
+          "pct_unknown": 0.0
+        }
+      },
+      "abstention_by_category": {
+        "static-abs": {
+          "count": 31,
+          "pct_correct": 0.3548387096774194,
+          "pct_answered_wrong": 0.3225806451612903,
+          "pct_unknown": 0.3225806451612903
+        },
+        "dynamic-abs": {
+          "count": 21,
+          "pct_correct": 0.2857142857142857,
+          "pct_answered_wrong": 0.3333333333333333,
+          "pct_unknown": 0.38095238095238093
+        },
+        "procedure-abs": {
+          "count": 20,
+          "pct_correct": 0.1,
+          "pct_answered_wrong": 0.8,
+          "pct_unknown": 0.1
+        }
+      },
+      "memory_query": {
+        "avg_seconds": 29.835268658249696,
+        "p50_seconds": 30.09477407007944,
+        "p95_seconds": 36.76687742397189,
+        "max_seconds": 40.53866149100941,
+        "total_seconds": 7160.464477979927
+      },
+      "memory_context": {
+        "avg_original_tokens": 21647.645833333332,
+        "avg_final_tokens": 18317.7875,
+        "num_truncated_sequences": 144
+      },
+      "tokens": {
+        "prompt_tokens": 4556074,
+        "completion_tokens": 992903,
+        "total_tokens": 5548977,
+        "avg_prompt_tokens": 18983.641666666666,
+        "avg_completion_tokens": 4137.095833333334,
+        "avg_total_tokens": 23120.7375
+      }
+    },
+    "enterprise": {
+      "overall": {
+        "overall_full_set": 0.38388625592417064,
+        "overall_non_abstention_only": 0.49032258064516127,
+        "overall_abstention_only": 0.08928571428571429,
+        "count_all_questions": 211,
+        "count_non_abstention": 155,
+        "count_abstention": 56
+      },
+      "non_abstention_by_category": {
+        "static": {
+          "count": 74,
+          "pct_correct": 0.5540540540540541,
+          "pct_answered_wrong": 0.2702702702702703,
+          "pct_unknown": 0.17567567567567569
+        },
+        "dynamic": {
+          "count": 35,
+          "pct_correct": 0.4,
+          "pct_answered_wrong": 0.37142857142857144,
+          "pct_unknown": 0.22857142857142856
+        },
+        "procedure": {
+          "count": 32,
+          "pct_correct": 0.53125,
+          "pct_answered_wrong": 0.40625,
+          "pct_unknown": 0.0625
+        },
+        "gotchas": {
+          "count": 14,
+          "pct_correct": 0.2857142857142857,
+          "pct_answered_wrong": 0.7142857142857143,
+          "pct_unknown": 0.0
+        }
+      },
+      "abstention_by_category": {
+        "static-abs": {
+          "count": 24,
+          "pct_correct": 0.08333333333333333,
+          "pct_answered_wrong": 0.5416666666666666,
+          "pct_unknown": 0.375
+        },
+        "dynamic-abs": {
+          "count": 20,
+          "pct_correct": 0.05,
+          "pct_answered_wrong": 0.5,
+          "pct_unknown": 0.45
+        },
+        "procedure-abs": {
+          "count": 12,
+          "pct_correct": 0.16666666666666666,
+          "pct_answered_wrong": 0.3333333333333333,
+          "pct_unknown": 0.5
+        }
+      },
+      "memory_query": {
+        "avg_seconds": 53.049500304594815,
+        "p50_seconds": 53.1635513670044,
+        "p95_seconds": 67.45415175205562,
+        "max_seconds": 74.11159283295274,
+        "total_seconds": 11193.444564269506
+      },
+      "memory_context": {
+        "avg_original_tokens": 25137.317535545022,
+        "avg_final_tokens": 19123.488151658767,
+        "num_truncated_sequences": 201
+      },
+      "tokens": {
+        "prompt_tokens": 4178531,
+        "completion_tokens": 742540,
+        "total_tokens": 4921071,
+        "avg_prompt_tokens": 19803.464454976303,
+        "avg_completion_tokens": 3519.1469194312795,
+        "avg_total_tokens": 23322.611374407585
+      }
+    }
+  },
+  "lafs": {
+    "tier": "small",
+    "t_min_seconds": 1.0,
+    "t_max_seconds": 200.0,
+    "floor_accuracy": 0.0,
+    "accuracy_unit": "percentage_points",
+    "reference_lafs": 55.76484693638005,
+    "submission_lafs": 55.76484693638005,
+    "lafs_gain": 0.0,
+    "reference_frontier": [
+      {
+        "name": "RAG: query -> slice + notes",
+        "accuracy": 51.0,
+        "latency_seconds": 0.2
+      },
+      {
+        "name": "AgentRunbook-R",
+        "accuracy": 58.6,
+        "latency_seconds": 26.9
+      },
+      {
+        "name": "AgentRunbook-C",
+        "accuracy": 74.9,
+        "latency_seconds": 108.3
+      }
+    ],
+    "submission_frontier": [
+      {
+        "name": "RAG: query -> slice + notes",
+        "accuracy": 51.0,
+        "latency_seconds": 0.2
+      },
+      {
+        "name": "AgentRunbook-R",
+        "accuracy": 58.6,
+        "latency_seconds": 26.9
+      },
+      {
+        "name": "AgentRunbook-C",
+        "accuracy": 74.9,
+        "latency_seconds": 108.3
+      }
+    ]
+  },
+  "generated_at_utc": "2026-11-28T09:09:19.932239+00:00"
+}

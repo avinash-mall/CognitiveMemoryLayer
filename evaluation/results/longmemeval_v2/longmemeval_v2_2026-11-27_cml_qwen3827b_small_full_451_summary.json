@@ -3,6 +3,7 @@
   "tier": "small",
   "method": "cml",
   "model": "qwen3.8-27b",
+  "judge_model": "qwen3.8-27b",
   "api_cost_usd": 0.0,
   "total_score": 215.0,
   "total_samples": 451,

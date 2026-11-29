@@ -376,7 +376,9 @@ class WindowedMicroSleepConsolidator:
         verbatim = [
             r
             for r in scanned
-            if self._is_verbatim_unconsolidated(r) and str(r.id) not in already_covered
+            if self._is_verbatim_unconsolidated(r)
+            and str(r.id) not in already_covered
+            and int((r.metadata or {}).get("window_index", 0) or 0) == 0
         ]
         if not verbatim:
             return {
@@ -570,6 +572,15 @@ class WindowedMicroSleepConsolidator:
                         "is_prospective_index": True,
                         "parent_episode_id": str(parent_ep.id),
                         "speaker": spk,
+                        **(
+                            {
+                                "trajectory_id": str((parent_ep.metadata or {})["trajectory_id"]),
+                                "state_index": int((parent_ep.metadata or {}).get("state_index", -1)),
+                                "lme_kind": str((parent_ep.metadata or {}).get("lme_kind", "state")),
+                            }
+                            if (parent_ep.metadata or {}).get("trajectory_id")
+                            else {}
+                        ),
                         "constraints": [
                             {
                                 "constraint_type": "causal",
@@ -621,6 +632,21 @@ class WindowedMicroSleepConsolidator:
                         "child_episode_ids": [str(r.id) for r in win],
                         "participants": parts,
                         "date_span": span,
+                        **(
+                            {
+                                "trajectory_id": next(iter(win_tids)),
+                                "lme_kind": "consolidated_gist",
+                            }
+                            if len(
+                                win_tids := {
+                                    str((r.metadata or {}).get("trajectory_id") or "")
+                                    for r in win
+                                    if (r.metadata or {}).get("trajectory_id")
+                                }
+                            )
+                            == 1
+                            else {}
+                        ),
                     },
                     provenance=Provenance(
                         source=MemorySource.CONSOLIDATION,

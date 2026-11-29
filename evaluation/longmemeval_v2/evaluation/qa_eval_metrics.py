@@ -282,7 +282,7 @@ def llm_abstention_checker(
         temperature=evaluator_temperature,
         top_p=evaluator_top_p,
         timeout_seconds=evaluator_timeout_seconds,
-        is_local=bool(evaluator_base_url),
+        is_local=_is_local_base_url(evaluator_base_url),
     )
     try:
         label, _reason = _parse_llm_binary_judgement(judge_text)
@@ -302,7 +302,7 @@ def llm_abstention_checker(
             temperature=0.0,
             top_p=None,
             timeout_seconds=evaluator_timeout_seconds,
-            is_local=bool(evaluator_base_url),
+            is_local=_is_local_base_url(evaluator_base_url),
             disable_thinking=True,
         )
         label, _reason = _parse_llm_binary_judgement(repair_text)
@@ -373,7 +373,7 @@ def llm_gotchas_checker(
         temperature=evaluator_temperature,
         top_p=evaluator_top_p,
         timeout_seconds=evaluator_timeout_seconds,
-        is_local=bool(evaluator_base_url),
+        is_local=_is_local_base_url(evaluator_base_url),
     )
     try:
         label, _reason = _parse_llm_binary_judgement(judge_text)
@@ -393,7 +393,7 @@ def llm_gotchas_checker(
             temperature=0.0,
             top_p=None,
             timeout_seconds=evaluator_timeout_seconds,
-            is_local=bool(evaluator_base_url),
+            is_local=_is_local_base_url(evaluator_base_url),
             disable_thinking=True,
         )
         label, _reason = _parse_llm_binary_judgement(repair_text)
@@ -530,6 +530,13 @@ def _parse_llm_binary_judgement(text: str) -> Tuple[int, str]:
         return int(label_match.group(1)), cleaned
 
     raise ValueError(f"Could not parse evaluator binary judgement: {cleaned!r}")
+
+
+def _is_local_base_url(base_url: str | None) -> bool:
+    if not base_url:
+        return False
+    lowered = base_url.lower()
+    return "localhost" in lowered or "127.0.0.1" in lowered or "0.0.0.0" in lowered
 
 
 def _create_openai_client(*, base_url: str | None, api_key: str | None) -> Any:

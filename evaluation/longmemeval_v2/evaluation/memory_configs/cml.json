@@ -11,7 +11,7 @@
       "timeout_seconds": 180.0
     },
     "controller_params": {
-      "model": "qwen3.8-27b",
+      "model": "Qwen/Qwen3.5-9B",
       "base_url": "http://127.0.0.1:8023/v1",
       "api_key_env": "OPENAI_API_KEY",
       "api_key_file": null,
@@ -24,11 +24,11 @@
       "max_surface_queries": 2,
       "cml_top_k_per_query": 28,
       "max_workflows": 3,
-      "max_state_slices": 4,
+      "max_state_slices": 5,
       "per_query_slice_cap": 2,
       "slice_radius": 1,
-      "max_images": 0,
-      "center_axtree_max_chars": 10500,
+      "max_images": 2,
+      "center_axtree_max_chars": 11000,
       "neighbor_axtree_max_chars": 900
     }
   }

@@ -8,6 +8,7 @@ import shutil
 import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -40,7 +41,7 @@ DEFAULT_CML_TENANT_PREFIX = "lme2v2"
 DEFAULT_CML_BATCH_SIZE = 64
 DEFAULT_CML_TIMEOUT_SECONDS = 180.0
 
-DEFAULT_CONTROLLER_MODEL = "qwen3.8-27b"
+DEFAULT_CONTROLLER_MODEL = "Qwen/Qwen3.5-9B"
 DEFAULT_CONTROLLER_BASE_URL = "http://127.0.0.1:8023/v1"
 DEFAULT_CONTROLLER_API_KEY_ENV = "OPENAI_API_KEY"
 DEFAULT_CONTROLLER_MAX_TOKENS = 256
@@ -51,11 +52,11 @@ DEFAULT_ENABLE_VISION_QUERY = True
 DEFAULT_MAX_SURFACE_QUERIES = 2
 DEFAULT_CML_TOP_K_PER_QUERY = 28
 DEFAULT_MAX_WORKFLOWS = 3
-DEFAULT_MAX_STATE_SLICES = 4
+DEFAULT_MAX_STATE_SLICES = 5
 DEFAULT_PER_QUERY_SLICE_CAP = 2
 DEFAULT_SLICE_RADIUS = 1
-DEFAULT_MAX_IMAGES = 0
-DEFAULT_CENTER_AXTREE_MAX_CHARS = 10500
+DEFAULT_MAX_IMAGES = 2
+DEFAULT_CENTER_AXTREE_MAX_CHARS = 11000
 DEFAULT_NEIGHBOR_AXTREE_MAX_CHARS = 900
 
 ROOT_TITLE_RE = re.compile(r"RootWebArea\s+'([^']*)'")
@@ -1051,6 +1052,8 @@ class CMLMemory(Memory):
                 resp.raise_for_status()
                 body = resp.json() or {}
                 memories = body.get("memories") or []
+                ret_meta = body.get("retrieval_meta") or {}
+                llm_grounding = ret_meta.get("llm_grounding") if isinstance(ret_meta, dict) else None
                 out: list[dict[str, Any]] = []
                 for m in memories:
                     if not isinstance(m, dict):
@@ -1059,6 +1062,8 @@ class CMLMemory(Memory):
                     tid = str(meta.get("trajectory_id") or "")
                     # Strict haystack isolation: only admit trajectories inserted into this Memory instance
                     if tid and tid in self._inserted_set:
+                        if not out and isinstance(llm_grounding, dict):
+                            m = {**m, "_cml_grounding": llm_grounding}
                         out.append(m)
                 return out
             except Exception:
@@ -1145,6 +1150,8 @@ class CMLMemory(Memory):
         query_state_blocks: list[tuple[str, list[dict[str, Any]]]] = []
         traj_score_acc: Counter[str] = Counter()
         traj_query_hits: dict[str, set[int]] = {}
+        consolidated_gists: dict[str, str] = {}
+        grounding_warnings: list[str] = []
 
         all_queries: list[tuple[int, str, bool]] = [
             (idx, sq, False) for idx, sq in enumerate(surface_queries)
@@ -1152,8 +1159,26 @@ class CMLMemory(Memory):
         if workflow_query and workflow_query.lower() not in {sq.lower() for sq in surface_queries}:
             all_queries.append((len(all_queries), workflow_query, True))
 
-        for q_idx, q_text, is_wf_only in all_queries:
-            memories = self._cml_read(q_text, max_results=self.cml_top_k_per_query)
+        if len(all_queries) > 1:
+            with ThreadPoolExecutor(max_workers=len(all_queries)) as pool:
+                futs = [
+                    pool.submit(self._cml_read, q_text, self.cml_top_k_per_query)
+                    for _, q_text, _ in all_queries
+                ]
+                fetched_batches = [fut.result() for fut in futs]
+        else:
+            fetched_batches = [
+                self._cml_read(q_text, max_results=self.cml_top_k_per_query)
+                for _, q_text, _ in all_queries
+            ]
+
+        for (q_idx, q_text, is_wf_only), memories in zip(all_queries, fetched_batches, strict=True):
+            if memories and isinstance(memories[0].get("_cml_grounding"), dict):
+                g_info = memories[0]["_cml_grounding"]
+                if g_info.get("grounding") == "unsupported_premise" and g_info.get("swap_note"):
+                    note = _normalize_ws(str(g_info["swap_note"]))
+                    if note and note not in grounding_warnings:
+                        grounding_warnings.append(note)
             state_hits_for_q: list[dict[str, Any]] = []
             for rank_idx, mem in enumerate(memories):
                 meta = mem.get("metadata") or {}
@@ -1161,22 +1186,29 @@ class CMLMemory(Memory):
                 if not tid or tid not in self._inserted_set:
                     continue
                 rel = float(mem.get("relevance") or 0.5)
+                if meta.get("_llm_selected"):
+                    rel *= 1.30
                 kind = str(meta.get("lme_kind") or "state")
+                if kind == "consolidated_gist" or meta.get("conway_tier") == "chapter_gist":
+                    gist_txt = _normalize_ws(str(mem.get("text") or ""))
+                    if gist_txt and tid not in consolidated_gists:
+                        consolidated_gists[tid] = gist_txt[:600]
                 rank_decay = 1.0 / (1.0 + 0.12 * rank_idx)
-                weight = 1.25 if (kind == "workflow" and is_wf_only) else 1.0
+                weight = 1.25 if (kind in ("workflow", "consolidated_gist") and is_wf_only) else 1.0
                 traj_score_acc[tid] += rel * rank_decay * weight
                 traj_query_hits.setdefault(tid, set()).add(q_idx)
                 if kind == "state" and not is_wf_only:
-                    s_idx = int(meta.get("state_index", 0))
-                    state_hits_for_q.append(
-                        {
-                            "trajectory_id": tid,
-                            "state_index": s_idx,
-                            "score": rel,
-                            "rank": rank_idx + 1,
-                            "query": q_text,
-                        }
-                    )
+                    s_idx = int(meta.get("state_index", -1))
+                    if s_idx >= 0:
+                        state_hits_for_q.append(
+                            {
+                                "trajectory_id": tid,
+                                "state_index": s_idx,
+                                "score": rel,
+                                "rank": rank_idx + 1,
+                                "query": q_text,
+                            }
+                        )
             if state_hits_for_q:
                 query_state_blocks.append((q_text, state_hits_for_q))
 
@@ -1251,6 +1283,18 @@ class CMLMemory(Memory):
 
         items: list[MemoryContextItem] = []
 
+        if grounding_warnings:
+            items.append(
+                {
+                    "type": "text",
+                    "value": (
+                        "## CML CA1 Reality Monitoring Alert\n"
+                        + "\n".join(f"- Potential Premise Mismatch: {w}" for w in grounding_warnings[:2])
+                        + "\n"
+                    ),
+                }
+            )
+
         # Section 1: Workflow & Environment Gotcha Playbooks
         if top_workflow_tids:
             wf_lines: list[str] = [
@@ -1275,6 +1319,8 @@ class CMLMemory(Memory):
                     f"- Start URL: {wf.get('start_url', '')}\n"
                     f"- Ordered Visited Pages / Modules: {pages_str}\n"
                 )
+                if tid in consolidated_gists:
+                    wf_lines.append(f"- Consolidated Cortical Summary: {consolidated_gists[tid]}\n")
                 gotchas = wf.get("gotcha_notes") or []
                 if gotchas:
                     wf_lines.append("- Environment Gotchas & Critical Signals:\n")

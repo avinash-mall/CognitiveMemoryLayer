@@ -33,6 +33,12 @@ Current snapshot of active work and load-bearing architecture invariants. Keep t
     - **Non-Abstention Overall (`323` questions): `56.97%`** (`web 59.52%`, `enterprise 54.19%`; `procedure 77.03%` [`web 90.48%`], `static 52.99%` [`enterprise 56.76%`], `gotchas 51.72%` [`web 66.67%`], `dynamic 47.67%` [`enterprise 51.43%`]).
     - **Abstention (`128` questions): `24.22%`** | **Full-Set (`451` questions): `47.67%` (`215.0 / 451`)** | **Avg Query Latency: `19.65s` (`web 13.17s`)**.
     - Committed summary: `evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json`.
+  - **LongMemEval-V2 Official Paper Models (`2026-11-28`, `Qwen/Qwen3.5-9B` `Q8_0` + GPU `mmproj-F16` reader/controller via `evaluation/scripts/serve_qwen35_9b.sh` + `openai/gpt-5.2` `medium` judge + CML `LLM_INTERNAL` windowed consolidation, `451` questions, `0` errors, `\$6.91`)**:
+    - **Full-Set: `44.57%`** | **Non-Abstention: `54.80%`** | **Abstention: `18.75%`** | **Web Full-Set: `50.00%`** | pillars `Static 47.62%` (`57.46%` non-abs, `60.00%` web), `Dynamic 36.22%`, `Workflow 51.89%` (`80.95%` web non-abs), `Gotchas 34.48%` | avg query latency `40.70s`.
+    - Committed summary: `evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json`.
+  - **LongMemEval-V2 Local `qwen3.8-27b` Reader + Official `openai/gpt-5.2` Judge (`2026-11-28`, `\$0.43`)**: **Full-Set `46.56%`**, **Non-Abstention `55.73%`**, `Workflow 61.32%`, `Gotchas 37.93%`. Committed summary: `evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json`.
+  - **LongMemEval-V2 judge endpoint detection**: `evaluation/longmemeval_v2/evaluation/qa_eval_metrics.py::_is_local_base_url` treats only `localhost`/`127.0.0.1`/`0.0.0.0` as local; cloud judges (e.g. OpenRouter `openai/gpt-5.2`) get `max_completion_tokens` + `reasoning_effort`.
+  - **Windowed consolidation metadata**: `src/consolidation/windowed_consolidator.py` consolidates only `window_index == 0` (+ workflow) sub-chunks per trajectory step and propagates `trajectory_id`, `state_index`, `lme_kind` onto Proustian cue pointers and chapter gists.
 
 ## Architecture facts (load-bearing)
 

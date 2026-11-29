@@ -18,6 +18,8 @@ This directory organizes multi-benchmark evaluations for **Cognitive Memory Laye
      - **`gotchas` (`29`):** Environment-specific pitfalls, broken affordances, and recurring failure modes (**51.72%** overall; **66.67%** on `web`).
      - **`dynamic` (`86`):** Tracking how state and agent actions mutate records over time (**47.67%** overall; **51.43%** on `enterprise`).
      - **`*-abs` Premise Awareness (`128`):** Detecting false premises (`static-abs`, `dynamic-abs`, `procedure-abs`) in customized deployments (**24.22%** abstention; **56.97%** non-abstention avg, **47.67%** full-set across all `451` questions at **\$0.00** API cost).
+   - **Official paper models** (`Qwen/Qwen3.5-9B` reader/controller + `openai/gpt-5.2` `medium` judge + CML `LLM_INTERNAL`): **44.57%** full-set, **54.80%** non-abstention, **50.00%** Web full-set, **57.46%** static non-abs (`60.00%` Web), **51.89%** workflow pillar, **34.48%** gotchas (\$6.91 total cost).
+   - **Local `qwen3.8-27b` reader + official `openai/gpt-5.2` judge:** **46.56%** full-set, **55.73%** non-abstention, **61.32%** workflow pillar (`90.48%` Web non-abs), **37.93%** gotchas (\$0.43 judge cost).
 
 See [EVALUATION_REPORT.md](EVALUATION_REPORT.md) for the complete head-to-head breakdown across both benchmarks.
 
@@ -29,7 +31,8 @@ See [EVALUATION_REPORT.md](EVALUATION_REPORT.md) for the complete head-to-head b
 | `longmemeval_v2/` | Official LongMemEval-V2 harness, dataset preparation/validation (`data/`), leaderboard LAFS tools (`leaderboard/`), and native CML backend (`memory_modules/cml_memory.py`). See [longmemeval_v2/README.md](longmemeval_v2/README.md). |
 | `cml-eval` CLI (`packages/py-cml/src/cml/eval/`) | Canonical CML-backed LoCoMo-Plus CLI (`run-full`, `run-locomo`, `validate`, `report`, `compare`). Install via `pip install -e ".[eval]"`. |
 | `scripts/run_locomo_openrouter_batch.py` | End-to-end LoCoMo-Plus driver supporting OpenRouter sync/batch or local OpenAI-compatible servers with checkpointing and cost tracking. |
-| `scripts/run_longmemeval_v2_local.py` | End-to-end LongMemEval-V2 driver for local LLM/VLM servers (`--preingest-only`, `--resume`, `--skip-existing`, domain metric merging, and LAFS calculation). |
+| `scripts/run_longmemeval_v2_local.py` | End-to-end LongMemEval-V2 driver for local LLM/VLM servers (`--preingest-only`, `--consolidate-windowed`, `--evaluator-model`/`--evaluator-base-url` for cloud judges, `--resume`, `--skip-existing`, domain metric merging, and LAFS calculation). |
+| `scripts/serve_qwen35_9b.sh` | Serves the official LongMemEval-V2 reader/controller `Qwen/Qwen3.5-9B` (`Q8_0` + GPU `mmproj-F16`) via `llama-server` on port `8023`. |
 | `results/locomo_plus/` | Committed LoCoMo-Plus summary JSON artifacts. |
 | `results/longmemeval_v2/` | Committed LongMemEval-V2 summary & LAFS JSON artifacts. |
 | `outputs/locomo_plus/` | Runtime LoCoMo-Plus predictions, judged records, checkpoints, and `run_full_eval_state.json` (git-ignored). |
@@ -77,6 +80,30 @@ python evaluation/scripts/run_longmemeval_v2_local.py \
   --skip-existing \
   --resume
 ```
+
+### 3. Official Paper Models (`Qwen/Qwen3.5-9B` + `openai/gpt-5.2` Judge)
+
+To match the reader, controller, and judge used by the paper baselines and leaderboard entries, serve `Qwen/Qwen3.5-9B` locally (`unsloth/Qwen3.5-9B-GGUF` `Q8_0` + GPU `mmproj-F16`, ~10.7 GB VRAM, co-located with CML's CUDA embedder + Cross-Encoder) and score LLM-judged items with `openai/gpt-5.2` (`medium` reasoning) via OpenRouter:
+
+```bash
+bash evaluation/scripts/serve_qwen35_9b.sh &          # llama-server on :8023
+export EVALUATOR_API_KEY=...                           # OpenRouter key
+python evaluation/scripts/run_longmemeval_v2_local.py --tier small --preingest-only --consolidate-windowed
+python evaluation/scripts/run_longmemeval_v2_local.py \
+  --tier small \
+  --methods cml \
+  --local-base-url http://127.0.0.1:8023/v1 \
+  --local-model Qwen/Qwen3.5-9B \
+  --evaluator-model openai/gpt-5.2 \
+  --evaluator-base-url https://openrouter.ai/api/v1 \
+  --evaluator-api-key-env EVALUATOR_API_KEY \
+  --cml-url http://127.0.0.1:8000 \
+  --memory-context-max-tokens 16500 \
+  --skip-existing \
+  --resume
+```
+
+`--consolidate-windowed` runs CML `LLM_INTERNAL` Windowed Micro-Sleep Consolidation per trajectory (`POST /api/v1/memory/consolidate_windowed`), producing trajectory-scoped Proustian cue pointers and chapter gists.
 
 You can also invoke the shell wrapper directly inside `evaluation/longmemeval_v2/`:
 
@@ -188,8 +215,10 @@ Outputs are written to `evaluation/outputs/locomo_plus/locomo_plus_predictions.j
 
 ## Committed Summary Artifacts
 
-- **LongMemEval-V2 (`451` questions, `small` tier, 100% local `qwen3.8-27b`, \$0.00 API cost):**
-  - [`results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json)
+- **LongMemEval-V2 (`451` questions, `small` tier):**
+  - Official paper models (`Qwen/Qwen3.5-9B` + `openai/gpt-5.2` judge + CML `LLM_INTERNAL`, \$6.91): [`results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json)
+  - Local `qwen3.8-27b` reader + official `openai/gpt-5.2` judge (\$0.43): [`results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json)
+  - 100% local `qwen3.8-27b` reader + judge (\$0.00): [`results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json)
 - **LoCoMo-Plus (`2,387` samples):**
   - Official Table 1 protocol (`openai/gpt-4o` QA + `google/gemini-2.5-flash` Judge): [`results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json)
   - 100%-local zero-API-cost run (`qwen3.8-27b` QA + Judge): [`results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json)

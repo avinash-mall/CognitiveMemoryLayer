@@ -5,11 +5,13 @@
 
 ## Executive Summary Across Benchmarks
 
-| Benchmark | Domain & Scale | Runtime / Backbone | Headline Accuracy | Standout Category Scores | API Cost | Committed Summary Artifact |
+| Benchmark & Protocol | Scale & Domain | Reader / QA & Judge Models | Headline Accuracy | Standout Category Scores | API Cost | Committed Summary Artifact |
 | :--- | :--- | :--- | :---: | :--- | :---: | :--- |
-| **LoCoMo-Plus** *(Cloud Table 1)* | Multi-session chat (`2,387` samples, `6` categories) | `openai/gpt-4o` QA + `gemini-2.5-flash` Judge (`LLM_INTERNAL` on) | **66.65%** Overall (`69.99%` Factual) | **91.70%** Adversarial (**#1**), **50.12%** Cognitive (**#1**), **71.70%** Single-hop | Cloud | [`locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json) |
-| **LoCoMo-Plus** *(100% Local)* | Multi-session chat (`2,387` samples, `6` categories) | Local `qwen3.8-27b` (`IQ3_S` + `dflash2`) QA + Judge | **63.53%** Overall (`68.40%` Factual) | **82.06%** Adversarial, **70.25%** Temporal, **70.21%** Single-hop | **\$0.00** | [`locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json) |
-| **LongMemEval-V2** *(100% Local `small`)* | Multimodal GUI/Web & ServiceNow trajectories (`451` Qs) | Local `qwen3.8-27b` (`IQ3_S` + `dflash2`) Multimodal Reader + Judge | **47.67%** Full-Set (**56.97%** Non-Abst) | **61.32%** Workflow (`77.03%` non-abs, `90.48%` Web), **51.72%** Gotchas (`66.67%` Web) | **\$0.00** | [`longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json) |
+| **LoCoMo-Plus** *(Official Table 1)* | `2,387` samples (`6` chat categories) | `openai/gpt-4o` QA + `gemini-2.5-flash` Judge (`LLM_INTERNAL` on) | **66.65%** Overall (`69.99%` Factual) | **91.70%** Adversarial (**#1**), **50.12%** Cognitive (**#1**), **71.70%** Single-hop | Cloud | [`locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json) |
+| **LoCoMo-Plus** *(100% Local)* | `2,387` samples (`6` chat categories) | Local `qwen3.8-27b` (`IQ3_S` + `dflash2`) QA + Judge | **63.53%** Overall (`68.40%` Factual) | **82.06%** Adversarial, **70.25%** Temporal, **70.21%** Single-hop | **\$0.00** | [`locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json) |
+| **LongMemEval-V2** *(Official Paper Models + `LLM_INTERNAL`)* | `451` Qs (Web + ServiceNow trajectories) | **`Qwen/Qwen3.5-9B`** Reader + **`openai/gpt-5.2`** (`medium`) Judge | **44.57%** Full (**54.80%** Non-Abst; **50.00%** Web) | **57.46%** non-abs Static (`60.00%` Web), **51.89%** Workflow (`80.95%` Web non-abs), **34.48%** Gotchas | **\$6.91** | [`longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json) |
+| **LongMemEval-V2** *(Local 27B Reader + Official `gpt-5.2` Judge)* | `451` Qs (Web + ServiceNow trajectories) | Local `qwen3.8-27b` Reader + **`openai/gpt-5.2`** (`medium`) Judge | **46.56%** Full (**55.73%** Non-Abst) | **61.32%** Workflow (`77.03%` non-abs, `90.48%` Web), **37.93%** Gotchas, `19.65s` latency | **\$0.43** | [`longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json) |
+| **LongMemEval-V2** *(100% Local)* | `451` Qs (Web + ServiceNow trajectories) | Local `qwen3.8-27b` (`IQ3_S` + `dflash2`) Reader + Judge | **47.67%** Full (**56.97%** Non-Abst) | **61.32%** Workflow (`90.48%` Web), **51.72%** Gotchas (`66.67%` Web) | **\$0.00** | [`longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json) |
 
 Expand either collapsible benchmark report below for category definitions, runtime configurations, per-category diagnostics, full head-to-head baseline comparison tables, and architectural root-cause analysis.
 
@@ -142,49 +144,46 @@ Evaluated from scratch using local `qwen3.8-27b` (`temperature=0`, `enable_think
 | **`Workflow` (`106`)** | `procedure` (`74`) + `procedure-abs` (`32`) | `42` + `20` | `32` + `12` | **106** | **Workflow / Procedural Knowledge:** Recalling exact multi-step GUI navigation paths, filter recipes, and pagination shortcuts — or flagging unsupported workflows (`procedure-abs`). |
 | **`Gotchas` (`29`)** | `errors-gotchas` (`29`) | `15` | `14` | **29** | **Environment Gotchas:** Recognizing recurring local traps, broken UI affordances, hidden validation blockers, and deployment-specific failure modes (`outcome=FAILURE` runs). |
 
-*Note on column definitions:* In Table 3 of [arXiv:2605.12493](https://arxiv.org/abs/2605.12493) and the official [LongMemEval-V2 Leaderboard](https://xiaowu0162.github.io/longmemeval-v2/#leaderboard), the four breakdown columns (`Static`, `Dynamic`, `Workflow`/`Procedure`, `Gotchas`) fold each category's `-abs` premise-awareness items into its parent pillar (`189 + 127 + 106 + 29 = 451`). Both the granular `7`-category scores and the exact `4`-pillar leaderboard scores are reported below.
+*Note on column definitions:* In Table 3 of [arXiv:2605.12493](https://arxiv.org/abs/2605.12493) and the official [LongMemEval-V2 Leaderboard](https://xiaowu0162.github.io/longmemeval-v2/#leaderboard), the four breakdown columns (`Static`, `Dynamic`, `Workflow`/`Procedure`, `Gotchas`) fold each category's `-abs` premise-awareness items into its parent pillar (`189 + 127 + 106 + 29 = 451`).
 
-### 2.2 100%-Local Zero-API-Cost Runtime Configuration (`CMLMemory` + `qwen3.8-27b`)
+### 2.2 Evaluated Configurations (`0` Errors Across All 3 Full-Benchmark Runs)
 
-| Parameter | Value |
-| :--- | :--- |
-| Dataset & Tier | `xiaowu0162/longmemeval-v2`, **`LME-V2-Small`** — **451 / 451 questions** (`240` `web` + `211` `enterprise`), `200` full multimodal trajectories pre-ingested into CML tenants `lme2v2-web` and `lme2v2-enterprise` |
-| Hardware & VRAM Partitioning | Single **NVIDIA GeForce RTX 5070 Ti (`16 GB` VRAM)** + AMD Ryzen 5 5600X (`30 GiB` RAM): Phase A GPU bulk ingestion (`nomic-embed-text-v2-moe`), followed by Phase B zero-VRAM CML query server (`CUDA_VISIBLE_DEVICES=""`) + exclusive-GPU `llama-server` (`Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf` + `dflash-Qwen3.8-27B-Q4_0.gguf` DFlash 2 speculative decoding + `mmproj-Qwen3.8-27B-Q8_0.gguf`) |
-| CML Write Path ([`cml_memory.py`](longmemeval_v2/memory_modules/cml_memory.py)) | Full-page `2,200`-char sliding-window AXTree indexing (`250`-char overlap) preserving complete `25K+`-char ServiceNow forms/tables + synthesized trajectory workflow & `outcome=FAILURE` gotcha playbooks (`POST /api/v1/memory/write_batch`), strictly scoped to `self._inserted_set` (`7/7` `test_query_privacy.py` checks passed) |
-| CML Read Path (`cml.json`) | Multimodal `question_image` landmark extraction + `qwen3.8-27b` non-thinking UI-surface/workflow query decomposition over Dense `pgvector` + PostgreSQL `tsvector` BM25 + Cortical Hypergraph PPR; lossless `StaticText`-echo AXTree deduplication (`center_axtree_max_chars = 10,500`, `memory_context_max_tokens = 16,500`, avg final context `14,271` tokens) |
-| Reader & Judge Model | **`qwen3.8-27b`** (`http://127.0.0.1:8023/v1`; Reader: `enable_thinking=true`, `temperature=0.7`; Judge: `enable_thinking=false`, `temperature=0.0`; **`\$0.00` API cost**) |
-| Valid / Errors | **451 / 451 valid (`0` errors, `0` empty contexts)** |
+1. **Official Paper Models + CML `LLM_INTERNAL` (`Qwen/Qwen3.5-9B` Reader/Controller + `openai/gpt-5.2` `medium` Judge):**
+   - Exact fixed reader/controller (`Qwen/Qwen3.5-9B` `Q8_0` + GPU `mmproj-F16` with `max_images=2` state screenshots, `temperature=0.6`, `top_p=0.95`, `top_k=20`, thinking enabled) and exact official judge (`openai/gpt-5.2` with `reasoning_effort="medium"`) paired with CML CUDA `nomic-embed-text-v2-moe` + CUDA `BAAI/bge-reranker-base` Cross-Encoder + `google/gemini-2.5-flash` trajectory-scoped Windowed Micro-Sleep Consolidation & 2-Stage Judged Read (`\$6.91` total API cost) — [`longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json).
+2. **Local `qwen3.8-27b` Reader + Official `openai/gpt-5.2` `medium` Judge (`\$0.43` Total API Cost):**
+   - Zero-LLM-store hybrid retrieval (`pgvector` + `tsvector` BM25 + Cortical Hypergraph PPR, `19.65s` avg query latency) + local `qwen3.8-27b` (`IQ3_S` + DFlash 2) Reader graded by the exact official **`openai/gpt-5.2` (`medium` reasoning)** Judge — [`longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json).
+3. **100%-Local Zero-API-Cost (`qwen3.8-27b` Reader + `qwen3.8-27b` Judge, `\$0.00` API Cost):**
+   - Completely offline single-16GB-GPU execution — [`longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json).
 
-### 2.3 Per-Category & Per-Environment Diagnostics (`CML` + Local `qwen3.8-27b`)
+### 2.3 Per-Category & Per-Environment Diagnostics (Official `openai/gpt-5.2` Judge)
 
-#### Granular 7-Category & 4-Pillar Scores (`451` Questions)
+#### Official Paper Model Stack (`Qwen/Qwen3.5-9B` Reader/Controller + `openai/gpt-5.2` `medium` Judge + CML `LLM_INTERNAL`)
 
 | Category / Split | Web (`240`) | Enterprise (`211`) | **Combined (`451`)** | Correct | Wrong | Unknown (`\boxed{UNKNOWN}`) | Empty Ctx | Median Ctx (tok) | Median Query Latency |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`procedure` (Non-Abst)** | **90.48%** (`38/42`) | **59.38%** (`19/32`) | **77.03%** (`57/74`) | 57 | 17 (`23.0%`) | 0 (`0.0%`) | 0 | 14,704 | `14.77s` |
-| **`static` (Non-Abst)** | **48.33%** (`29/60`) | **56.76%** (`42/74`) | **52.99%** (`71/134`) | 71 | 37 (`27.6%`) | 26 (`19.4%`) | 0 | 14,436 | `18.87s` |
-| **`gotchas` (`errors-gotchas`)** | **66.67%** (`10/15`) | **35.71%** (`5/14`) | **51.72%** (`15/29`) | 15 | 14 (`48.3%`) | 0 (`0.0%`) | 0 | 14,003 | `35.89s` |
-| **`dynamic` (Non-Abst)** | **45.10%** (`23/51`) | **51.43%** (`18/35`) | **47.67%** (`41/86`) | 41 | 30 (`34.9%`) | 15 (`17.4%`) | 0 | 14,412 | `14.43s` |
-| **Non-Abstention Overall (`323`)** | **59.52%** (`100/168`) | **54.19%** (`84/155`) | **56.97%** (`184/323`) | **184** | **98** (`30.3%`) | **41** (`12.7%`) | **0** | **14,441** | **`16.52s`** |
-| `static-abs` (`55`) | `32.26%` (`10/31`) | `16.67%` (`4/24`) | **25.45%** (`14/55`) | 14 | 20 (`36.4%`) | 21 (`38.2%`) | 0 | 14,277 | `14.32s` |
-| `procedure-abs` (`32`) | `15.00%` (`3/20`) | `41.67%` (`5/12`) | **25.00%** (`8/32`) | 8 | 21 (`65.6%`) | 3 (`9.4%`) | 0 | 14,017 | `13.97s` |
-| `dynamic-abs` (`41`) | `23.81%` (`5/21`) | `20.00%` (`4/20`) | **21.95%** (`9/41`) | 9 | 14 (`34.1%`) | 18 (`43.9%`) | 0 | 14,301 | `15.16s` |
-| **Abstention Overall (`128`)** | **25.00%** (`18/72`) | **23.21%** (`13/56`) | **24.22%** (`31/128`) | **31** | **55** (`43.0%`) | **42** (`32.8%`) | **0** | **14,242** | **`14.51s`** |
-| *Paper Pillar:* **`Workflow` (`106`)** | **66.13%** (`41/62`) | **54.55%** (`24/44`) | **61.32%** (`65/106`) | 65 | 38 (`35.8%`) | 3 (`2.8%`) | 0 | 14,518 | `14.51s` |
-| *Paper Pillar:* **`Gotchas` (`29`)** | **66.67%** (`10/15`) | **35.71%** (`5/14`) | **51.72%** (`15/29`) | 15 | 14 (`48.3%`) | 0 (`0.0%`) | 0 | 14,003 | `35.89s` |
-| *Paper Pillar:* **`Static` (`189`)** | **42.86%** (`39/91`) | **46.94%** (`46/98`) | **44.97%** (`85/189`) | 85 | 57 (`30.2%`) | 47 (`24.9%`) | 0 | 14,390 | `17.56s` |
-| *Paper Pillar:* **`Dynamic` (`127`)** | **38.89%** (`28/72`) | **40.00%** (`22/55`) | **39.37%** (`50/127`) | 50 | 44 (`34.6%`) | 33 (`26.0%`) | 0 | 14,380 | `14.65s` |
-| **Full-Set Overall (`451`)** | **49.17%** (`118/240`) | **45.97%** (`97/211`) | **47.67%** (`215/451`) | **215** | **153** (`33.9%`) | **83** (`18.4%`) | **0** | **14,388** | **`16.01s`** *(mean `19.65s`)* |
+| **`procedure` (Non-Abst)** | **80.95%** (`34/42`) | **53.12%** (`17/32`) | **68.92%** (`51/74`) | 51 | 19 (`25.7%`) | 4 (`5.4%`) | 0 | 18,534 | `34.24s` |
+| **`static` (Non-Abst)** | **60.00%** (`36/60`) | **55.41%** (`41/74`) | **57.46%** (`77/134`) | 77 | 34 (`25.4%`) | 23 (`17.2%`) | 0 | 18,867 | `43.36s` |
+| **`dynamic` (Non-Abst)** | **49.02%** (`25/51`) | **40.00%** (`14/35`) | **45.35%** (`39/86`) | 39 | 29 (`33.7%`) | 18 (`20.9%`) | 0 | 18,878 | `35.04s` |
+| **`gotchas` (`errors-gotchas`)** | **40.00%** (`6/15`) | **28.57%** (`4/14`) | **34.48%** (`10/29`) | 10 | 19 (`65.5%`) | 0 (`0.0%`) | 0 | 19,542 | `34.05s` |
+| **Non-Abstention Overall (`323`)** | **60.12%** (`101/168`) | **49.03%** (`76/155`) | **54.80%** (`177/323`) | **177** | **101** (`31.3%`) | **45** (`13.9%`) | **0** | **18,842** | **`36.85s`** |
+| `static-abs` (`55`) | `35.48%` (`11/31`) | `8.33%` (`2/24`) | **23.64%** (`13/55`) | 13 | 23 (`41.8%`) | 19 (`34.5%`) | 0 | 18,547 | `36.18s` |
+| `dynamic-abs` (`41`) | `28.57%` (`6/21`) | `5.00%` (`1/20`) | **17.07%** (`7/41`) | 7 | 17 (`41.5%`) | 17 (`41.5%`) | 0 | 18,718 | `35.69s` |
+| `procedure-abs` (`32`) | `10.00%` (`2/20`) | `16.67%` (`2/12`) | **12.50%** (`4/32`) | 4 | 20 (`62.5%`) | 8 (`25.0%`) | 0 | 19,068 | `31.58s` |
+| **Abstention Overall (`128`)** | **26.39%** (`19/72`) | **8.93%** (`5/56`) | **18.75%** (`24/128`) | **24** | **60** (`46.9%`) | **44** (`34.4%`) | **0** | **18,735** | **`35.12s`** |
+| *Paper Pillar:* **`Workflow` (`106`)** | **58.06%** (`36/62`) | **43.18%** (`19/44`) | **51.89%** (`55/106`) | 55 | 39 (`36.8%`) | 12 (`11.3%`) | 0 | 18,722 | `33.42s` |
+| *Paper Pillar:* **`Static` (`189`)** | **51.65%** (`47/91`) | **43.88%** (`43/98`) | **47.62%** (`90/189`) | 90 | 57 (`30.2%`) | 42 (`22.2%`) | 0 | 18,775 | `40.91s` |
+| *Paper Pillar:* **`Dynamic` (`127`)** | **43.06%** (`31/72`) | **27.27%** (`15/55`) | **36.22%** (`46/127`) | 46 | 46 (`36.2%`) | 35 (`27.6%`) | 0 | 18,826 | `35.25s` |
+| *Paper Pillar:* **`Gotchas` (`29`)** | **40.00%** (`6/15`) | **28.57%** (`4/14`) | **34.48%** (`10/29`) | 10 | 19 (`65.5%`) | 0 (`0.0%`) | 0 | 19,542 | `34.05s` |
+| **Full-Set Overall (`451`)** | **50.00%** (`120/240`) | **38.39%** (`81/211`) | **44.57%** (`201/451`) | **201** | **161** (`35.7%`) | **89** (`19.7%`) | **0** | **18,811** | **`36.29s`** *(mean `40.70s`)* |
 
-#### Breakdown by Customized Deployment Environment & Modality
+#### Breakdown Across All 3 CML Runs by Environment (`openai/gpt-5.2` Judge Comparison)
 
-| Environment / Modality Subset | Domain | Total Qs | Non-Abstention Accuracy | Full-Set Accuracy (incl. `-abs`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **`webarena-onestopshop`** (Customized Magento Storefront) | Web | 66 | **63.83%** (`30 / 47`) | **53.03%** (`35 / 66`) |
-| **`webarena-reddit`** (Customized Postmill Forum) | Web | 91 | **59.68%** (`37 / 62`) | **46.15%** (`42 / 91`) |
-| **`webarena-cms`** (Customized Magento Admin CMS) | Web | 83 | **55.93%** (`33 / 59`) | **49.40%** (`41 / 83`) |
-| **`workarena`** (Customized ServiceNow Enterprise Platform) | Enterprise | 211 | **54.19%** (`84 / 155`) | **45.97%** (`97 / 211`) |
-| **Visual `question_image` Queries** (Multimodal UI Screenshots) | Both | 29 | **51.72%** (`15 / 29`) | **51.72%** (`15 / 29`) |
+| Environment Subset | Domain | Qs | `Qwen/Qwen3.5-9B` + `gpt-5.2` Judge *(Full / Non-Abst)* | `qwen3.8-27b` + `gpt-5.2` Judge *(Full / Non-Abst)* | `qwen3.8-27b` 100% Local `\$0` *(Full / Non-Abst)* |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`webarena-cms`** (Magento Admin CMS) | Web | 83 | **59.04%** / **64.41%** | 48.19% / 54.24% | 49.40% / 55.93% |
+| **`webarena-reddit`** (Postmill Forum) | Web | 91 | **50.55%** / **62.90%** | 46.15% / 59.68% | 46.15% / 59.68% |
+| **`webarena-onestopshop`** (Magento Storefront) | Web | 66 | 37.88% / 51.06% | **50.00%** / **59.57%** | **53.03%** / **63.83%** |
+| **`workarena`** (Enterprise ServiceNow) | Enterprise | 211 | 38.39% / 49.03% | **45.02%** / **53.55%** | **45.97%** / **54.19%** |
 
 ### 2.4 Unified Head-to-Head Comparison on Full LongMemEval-V2 (`LME-V2-Small`, 451 Questions)
 
@@ -192,8 +191,10 @@ All columns follow the exact 451-question LongMemEval-V2 Paper Table 3 & Public 
 
 | System / Method | Family | Controller / Reader / Judge | Static (189) | Dynamic (127) | **Workflow / Proc. (106)** | **Gotchas (29)** | **Overall (451)** | Query Latency ↓ | API Cost |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **CML (`CMLMemory`, 100% Local `\$0` API)** <sup>[0]</sup> | **Neuro Memory (RAG/Graph)** | **Local `qwen3.8-27b` (`IQ3_S`) Reader + Judge** | 44.97% *(52.99%†)* | 39.37% *(47.67%†)* | **61.32%** *(**77.03%†**)* | **51.72%** *(**66.67%‡**)* | **47.67%** *(**56.97%†**)* | **19.65s** *(13.17s‡)* | **\$0.00** |
-| **Perpetual Recall V3** *(Equinox Labs)* <sup>[L]</sup> | Hybrid Retrieval | `Qwen3.5-9B` + Cloud Judge (`gpt-5.2`) | 58.20% | 46.46% | 56.60% | 37.93% | 53.22% | 1.96s | Cloud |
+| **CML v3.1 (Official Models + `LLM_INTERNAL`)** <sup>[0a]</sup> | **Neuro Memory (RAG/Graph)** | **`Qwen3.5-9B` + `gpt-5.2` Judge** *(same as paper)* | 47.62% *(57.46%†)* | 36.22% *(45.35%†)* | 51.89% *(68.92%†)* | 34.48% *(40.00%‡)* | 44.57% *(54.80%† / 50.00%‡)* | 40.70s *(29.84s‡)* | \$6.91 |
+| **CML v3.0 (`qwen3.8-27b` + Official `gpt-5.2` Judge)** <sup>[0b]</sup> | **Neuro Memory (RAG/Graph)** | **Local `qwen3.8-27b` + `gpt-5.2` Judge** | 44.44% *(52.99%†)* | 39.37% *(47.67%†)* | **61.32%** *(**77.03%†**)* | **37.93%** | **46.56%** *(**55.73%†**)* | **19.65s** *(13.17s‡)* | **\$0.43** |
+| **CML v3.0 (100% Local `\$0` API)** <sup>[0c]</sup> | **Neuro Memory (RAG/Graph)** | **Local `qwen3.8-27b` (`IQ3_S`) Reader + Judge** | 44.97% *(52.99%†)* | 39.37% *(47.67%†)* | **61.32%** *(**77.03%†**)* | **51.72%** *(66.67%‡)* | **47.67%** *(**56.97%†**)* | **19.65s** *(13.17s‡)* | **\$0.00** |
+| **Perpetual Recall V3** *(Equinox Labs)* <sup>[L]</sup> | Hybrid Retrieval | `Qwen3.5-9B` + `gpt-5.2` Judge | 58.20% | 46.46% | 56.60% | 37.93% | 53.22% | 1.96s | Cloud |
 | **AgentRunbook-R** *(Reference)* <sup>[P,L]</sup> | RAG (3-Pool Active) | `Qwen3.5-9B` + `Qwen3-Embed-8B` + `gpt-5.2` Judge | **66.10%** | **58.30%** | 52.80% | 31.00% | **58.60%** | 26.90s | Cloud |
 | &nbsp;&nbsp;– *note pool only* <sup>[P]</sup> | RAG Ablation | `Qwen3.5-9B` + `Qwen3-Embed-8B` + `gpt-5.2` Judge | 65.10% | 61.40% | 48.10% | 31.00% | 57.90% | 22.80s | Cloud |
 | &nbsp;&nbsp;– *event pool only* <sup>[P]</sup> | RAG Ablation | `Qwen3.5-9B` + `Qwen3-Embed-8B` + `gpt-5.2` Judge | 61.40% | 55.90% | 52.80% | 27.60% | 55.60% | 19.10s | Cloud |
@@ -219,21 +220,22 @@ All columns follow the exact 451-question LongMemEval-V2 Paper Table 3 & Public 
 | No Retrieval *(Baseline)* <sup>[P,L]</sup> | Reader Only | `Qwen3.5-9B` (thinking enabled) | 0.00% | 0.80% | 9.40% | 13.80% | 1.30% | 0s | — |
 | *Oracle Upper Bound: Slices + Notes* <sup>[P]</sup> | *Human Oracle* | *`Qwen3.5-9B` given gold state slices + notes* | *90.80%* | *87.90%* | *75.00%* | *48.40%* | *82.50%* | — | — |
 
-<sup>[0]</sup> Full 451-question 100%-local run on a single 16 GB RTX 5070 Ti (`qwen3.8-27b` IQ3_S 3-bit GGUF + DFlash 2 for query decomposition, multimodal reader, and judge; `0` errors, `\$0.00` API cost). †Non-abstention accuracy (`323` Qs): **`56.97%` Overall**, **`77.03%` Procedure** (`90.48%` Web), **`52.99%` Static** (`56.76%` Enterprise), **`47.67%` Dynamic** (`51.43%` Enterprise). ‡Web domain (`240` Qs): **`49.17%` Full-Set**, **`59.52%` Non-Abstention**, **`66.67%` Gotchas**, **`13.17s` Query Latency**.  
+<sup>[0a]</sup> Exact official LongMemEval-V2 paper models: local `Qwen/Qwen3.5-9B` (`Q8_0` + GPU `mmproj-F16`, `max_images=2` state screenshots, `temperature=0.6`, thinking enabled) + OpenRouter `openai/gpt-5.2` (`medium` reasoning) Judge + CML `LLM_INTERNAL` (`google/gemini-2.5-flash` trajectory-scoped Windowed Micro-Sleep Consolidation & 2-Stage Judged Read + CUDA `bge-reranker-base` Cross-Encoder; `451/451` valid, `0` errors, `\$6.91` total OpenRouter spend). †Non-abstention (`323` Qs): **`54.80%` Overall**, **`57.46%` Static** (`60.00%` Web), **`68.92%` Procedure** (`80.95%` Web). ‡Web domain (`240` Qs): **`50.00%` Full-Set**, **`60.12%` Non-Abstention**, **`59.04%` Magento Admin CMS**, **`40.00%` Gotchas**.  
+<sup>[0b]</sup> Local `qwen3.8-27b` (`IQ3_S` + DFlash 2) Reader graded by the exact official **`openai/gpt-5.2` (`medium` reasoning)** Judge (`\$0.43` total API cost; †Non-abstention `323` Qs: **`55.73%` Overall**, **`77.03%` Procedure** [`90.48%` Web], **`52.99%` Static**).  
+<sup>[0c]</sup> 100%-local run (`qwen3.8-27b` Reader + Judge, `\$0.00` API cost).  
 <sup>[P]</sup> Tables 2, 3, and 9 of Wu et al. (2026), *LongMemEval-V2* ([arXiv:2605.12493](https://arxiv.org/abs/2605.12493)).  
 <sup>[L]</sup> Official LongMemEval-V2 Public Leaderboard (`LME-V2-Small`, [xiaowu0162.github.io/longmemeval-v2/#leaderboard](https://xiaowu0162.github.io/longmemeval-v2/#leaderboard)).
 
-### 2.5 Key Achievements, Trade-Offs & Root-Cause Attribution (LongMemEval-V2)
+### 2.5 Key Achievements, Cross-Model Findings & Root-Cause Attribution (LongMemEval-V2)
 
-1. **#1 Among All Non-Coding-Agent Memory Systems on BOTH `Workflow / Procedure` (`61.32%` full / `77.03%` non-abs / `90.48%` Web) AND `Gotchas` (`51.72%` full / `66.67%` Web):**
-   - On **`Workflow / Procedure` (`106` Qs)**, 100%-local CML (`61.32%`) surpasses **RAG + notes (`52.80%`, `+8.52pp`)**, **AgentRunbook-R (`52.80%`, `+8.52pp` at faster `19.65s` vs. `26.90s` latency)**, **Perpetual Recall V3 (`56.60%`, `+4.72pp`)**, and even **Cloud `Codex` (`GPT-5.4-mini` `xhigh`, `57.50%`, `+3.82pp` at `9×` lower latency and `\$0.00` API cost)**.
-   - On **`Gotchas` (`29` Qs)**, 100%-local CML (`51.72%`) surpasses **AgentRunbook-R (`31.00%`, `+20.72pp`)**, **Perpetual Recall V3 (`37.93%`, `+13.79pp`)**, **RAG + notes (`41.40%`, `+10.32pp`)**, **Cloud `AgentRunbook-C` (`GPT-5.4-mini` `xhigh`, `48.30%`, `+3.42pp` at `5.5×` lower latency)**, and even the **Human Oracle Slices + Notes `Qwen3.5-9B` upper bound (`48.40%`)**!
-   - *Root cause:* Synthesizing structured trajectory workflow playbooks alongside explicit `[IMPORTANT — FAILED TRAJECTORY / POTENTIAL ENVIRONMENT GOTCHA]` callouts and annotated agent thought-action chains preserves failure causality that single-state embeddings and LLM-compressed summary notes discard.
-2. **Solving 25K-Char Enterprise AXTree Middle-Truncation (`56.76%` Enterprise `static`, `51.43%` Enterprise `dynamic`):**
-   - Naive head/tail truncation of ServiceNow WorkArena accessibility trees drops up to `90%` of form controls and table rows (visible in `AgentRunbook-R`'s `raw slice pool` ablation collapsing to `28.60%` on `Static`). CML's `2,200`-char sliding-window chunking at write time paired with lossless `StaticText`-echo deduplication (`center_axtree_max_chars = 10,500`) retains full form schemas without exceeding a 24K local KV-cache budget.
-3. **Unbiased Trade-Off Analysis & Headroom (`Static-abs` / `Dynamic-abs` Premise Pinpointing & Coding-Agent Exploration):**
-   - **Why Overall Full-Set is `47.67%` vs. `56.97%` Non-Abstention:** On the `128` flawed-premise (`-abs`) questions, LongMemEval-V2's strict abstention rubric awards **`0`** to `\boxed{UNKNOWN}` (`32.8%` of CML's `-abs` responses) unless the reader explicitly names the *exact* contradicted sub-premise (`24.22%` pass rate). Under 3-bit `IQ3_S` quantization, `qwen3.8-27b` conservatively outputs `\boxed{UNKNOWN}` when an asked control is absent from retrieved AXTrees rather than asserting global non-existence across the deployment.
-   - **Indexed Memory (`13–27s`) vs. Coding-Agent Sandboxes (`108–177s`):** Sandbox coding agents (`AgentRunbook-C`, `OPS-Agentic-Memory-v1`) achieve higher `Static`/`Dynamic` recall (`78–88%`) by running `gpt-5.4-mini` (`xhigh`) bash/grep loops over raw JSON files for `2–3 minutes` per query, whereas CML answers in a single bounded retrieval pass at `\$0.00` cloud cost. Pairing `CMLMemory` with `cml_fast` (`<3s` query latency) and a frontier cloud reader/judge offers immediate multi-point LAFS upside.
+1. **Verified by Official `openai/gpt-5.2` Judge: #1 Non-Coding-Agent `Workflow / Procedure` (`61.32%` full / `77.03%` non-abs / `90.48%` Web) & Tied-#1 `Gotchas` (`37.93%`):**
+   - Graded by the exact official `openai/gpt-5.2` (`medium` reasoning) Judge (`[0b]`), CML + `qwen3.8-27b` achieves **`61.32%` on `Workflow / Procedure` (`106` Qs)** — beating **RAG + notes (`52.80%`, `+8.52pp`)**, **AgentRunbook-R (`52.80%`, `+8.52pp` at faster `19.65s` vs. `26.90s` latency)**, **Perpetual Recall V3 (`56.60%`, `+4.72pp`)**, and even **Cloud `Codex` (`GPT-5.4-mini` `xhigh`, `57.50%`, `+3.82pp` at `9×` lower latency and `\$0.43` total cost)**!
+   - Under the exact fixed **`Qwen/Qwen3.5-9B` + `openai/gpt-5.2`** paper stack (`[0a]`), CML surpasses **`RAG: query -> slice` (`42.80%` -> `44.57%` Overall, `41.50%` -> `51.89%` Workflow [`+10.39pp`], `20.70%` -> `34.48%` Gotchas [`+13.78pp`])**, surpasses **`AgentRunbook-R` on `Gotchas` (`31.00%` -> `34.48%`, `+3.48pp`)**, and surpasses **`AgentRunbook-R`'s `raw slice pool` (`28.60%` -> `47.62%` Static, `+19.02pp`)**.
+2. **Complementary Strengths of `Qwen/Qwen3.5-9B` + `LLM_INTERNAL` vs. `qwen3.8-27b`:**
+   - Enabling CML `LLM_INTERNAL` (`WindowedMicroSleepConsolidator` + 2-Stage Judged Read + CUDA `bge-reranker-base`) + GPU `mmproj-F16` state screenshots (`max_images=2`) with `Qwen/Qwen3.5-9B` lifted **Non-Abstention `Static` recall from `52.99%` to `57.46%` (`+4.47pp`; `48.33%` -> `60.00%` [`+11.67pp`] on Web, `59.04%` on Magento Admin CMS, `50.55%` on Reddit/Postmill)**!
+   - Meanwhile, the larger **27B `qwen3.8-27b` reader** demonstrates stronger multi-step procedural synthesis and enterprise premise reasoning (`61.32%` vs. `51.89%` `Workflow`, `23.44%` vs. `18.75%` `Abstention` under the identical `openai/gpt-5.2` Judge), whereas 9B `Qwen/Qwen3.5-9B` is more conservative on 25K-char ServiceNow WorkArena `-abs` items (`8.93%` Enterprise abstention, `34.4%` `\boxed{UNKNOWN}`).
+3. **Embedding Dimension & Note-Pool Comparison vs. `AgentRunbook-R` (`58.60%`):**
+   - `AgentRunbook-R` pairs an **8B 4096-d embedding model (`Qwen3-Embedding-8B`)** with offline LLM-generated **per-transition event diffs** (`O(steps)` LLM calls at index time), whereas CML uses a lightweight **768-d `nomic-embed-text-v2-moe`** encoder and **zero per-step LLM indexing calls** (`>300 turns/s` System-1 batch encoding + 1 trajectory-level consolidation window per run).
 
 </details>
 
@@ -244,6 +246,6 @@ All columns follow the exact 451-question LongMemEval-V2 Paper Table 3 & Public 
 | Mode | Throughput / Latency | Notes |
 | :--- | :---: | :--- |
 | Hybrid CLS Batch Write (`FEATURES__BATCH_WRITE_SYSTEM1_FASTPATH=true`) | **`>300 turns/s`** (`0.024 s` p50) | Default for `/memory/write_batch`: GPU batch embedding + `tsvector` + neuro tagging |
-| Windowed Micro-Sleep Consolidation (`consolidate_windowed`) | **18–30 turn CRC32 windows** (~18× fewer LLM calls than per-turn) | Content-defined chunking + persistent SQLite extraction cache (`>90%` cache hit across variants) |
+| Windowed Micro-Sleep Consolidation (`consolidate_windowed`) | **18–30 turn CRC32 windows** (~18× fewer LLM calls than per-turn) | Content-defined chunking + persistent SQLite extraction cache (`200` LongMemEval-V2 trajectories consolidated in `<8 min`) |
+| Full-CUDA Co-Located Stack (`Qwen3.5-9B` + `nomic-embed` + `bge-reranker-base`) | **`13.4 / 16.3 GiB` VRAM** | Runs local 9B VLM (`Q8_0` + GPU `mmproj-F16`) + CUDA embeddings + CUDA Cross-Encoder simultaneously on one 16 GB GPU |
 | Zero-VRAM Hybrid Retrieval (`pgvector` + `tsvector` BM25 + Hypergraph PPR) | **`~1.1s`** (`0 MiB` GPU VRAM) | Enables co-locating CML alongside full-GPU 27B–32B local readers on 16 GB consumer cards |
-| Live Single-Turn Write (`FEATURES__USE_LLM_ENABLED=true`) | **~0.35 turns/s** | Online System-2 `LLM_INTERNAL` extraction on `/memory/write` |

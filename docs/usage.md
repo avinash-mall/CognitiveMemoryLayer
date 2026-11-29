@@ -116,6 +116,8 @@ python evaluation/scripts/run_longmemeval_v2_local.py \
   --resume
 ```
 
+To use the official paper reader/controller and judge instead, serve `Qwen/Qwen3.5-9B` with `bash evaluation/scripts/serve_qwen35_9b.sh`, add `--consolidate-windowed` to the pre-ingest step, and pass `--local-model Qwen/Qwen3.5-9B --evaluator-model openai/gpt-5.2 --evaluator-base-url https://openrouter.ai/api/v1 --evaluator-api-key-env EVALUATOR_API_KEY`. See [evaluation/README.md](../evaluation/README.md).
+
 ## API Base And Auth
 
 Base path: `/api/v1`

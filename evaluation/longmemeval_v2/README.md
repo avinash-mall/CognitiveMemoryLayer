@@ -287,6 +287,46 @@ Or via the standalone shell wrapper (`evaluation/scripts/run_cml.sh`) from insid
 
 Committed summary artifact: [`../results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json`](../results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json).
 
+### Reproducing with the Official Paper Models (`Qwen/Qwen3.5-9B` + `openai/gpt-5.2` Judge)
+
+The paper baselines and leaderboard entries use `Qwen/Qwen3.5-9B` as the fixed reader/controller and `gpt-5.2` (`medium` reasoning) as the LLM judge. `evaluation/scripts/serve_qwen35_9b.sh` (repository root) serves `unsloth/Qwen3.5-9B-GGUF` (`Q8_0` + GPU `mmproj-F16`) via `llama-server` on port `8023`, sized to co-locate with CML's CUDA embedder and Cross-Encoder on a single 16 GB GPU:
+
+```bash
+bash evaluation/scripts/serve_qwen35_9b.sh &
+export EVALUATOR_API_KEY=...   # OpenRouter key
+.venv/bin/python evaluation/scripts/run_longmemeval_v2_local.py \
+  --tier small --cml-url http://127.0.0.1:8000 --preingest-only --consolidate-windowed
+.venv/bin/python evaluation/scripts/run_longmemeval_v2_local.py \
+  --tier small \
+  --methods cml \
+  --local-base-url http://127.0.0.1:8023/v1 \
+  --local-model Qwen/Qwen3.5-9B \
+  --evaluator-model openai/gpt-5.2 \
+  --evaluator-base-url https://openrouter.ai/api/v1 \
+  --evaluator-api-key-env EVALUATOR_API_KEY \
+  --cml-url http://127.0.0.1:8000 \
+  --memory-context-max-tokens 16500 \
+  --skip-existing \
+  --resume
+```
+
+| Split / Metric (`Qwen/Qwen3.5-9B` + `gpt-5.2` + CML `LLM_INTERNAL`) | Web (`240`) | Enterprise (`211`) | Combined (`451`) |
+| :--- | :---: | :---: | :---: |
+| **Non-Abstention Overall (`323`)** | **60.12%** (`101/168`) | **49.03%** (`76/155`) | **54.80%** (`177/323`) |
+| `procedure` (`74`) | **80.95%** (`34/42`) | **53.12%** (`17/32`) | **68.92%** (`51/74`) |
+| `static` (`134`) | **60.00%** (`36/60`) | **55.41%** (`41/74`) | **57.46%** (`77/134`) |
+| `gotchas` (`29`) | **40.00%** (`6/15`) | **28.57%** (`4/14`) | **34.48%** (`10/29`) |
+| `dynamic` (`86`) | **49.02%** (`25/51`) | **40.00%** (`14/35`) | **45.35%** (`39/86`) |
+| **Abstention Overall (`128`)** | **26.39%** (`19/72`) | **8.93%** (`5/56`) | **18.75%** (`24/128`) |
+| **Full-Set Accuracy (`451`)** | **50.00%** (`120/240`) | **38.39%** (`81/211`) | **44.57%** (`201/451`) |
+| **Avg Memory Query Latency** | `29.84s` | `53.05s` | `40.70s` |
+
+Re-scoring the 100%-local `qwen3.8-27b` answers with the official `openai/gpt-5.2` judge gives **46.56%** full-set / **55.73%** non-abstention / **61.32%** workflow pillar / **37.93%** gotchas (\$0.43 judge cost).
+
+Committed summary artifacts:
+- [`../results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json`](../results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json)
+- [`../results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json`](../results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json)
+
 ### Query-Privacy Verification
 
 ```bash
