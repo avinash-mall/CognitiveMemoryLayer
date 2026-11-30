@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 from openai import OpenAI
@@ -148,10 +149,10 @@ def _short_url(url: str) -> str:
 
 
 def _domain_from_url(url: str) -> str:
-    u = (url or "").lower()
-    if "service-now.com" in u or "servicenow" in u:
+    host = (urlparse(url or "").hostname or "").lower()
+    if host == "service-now.com" or host.endswith(".service-now.com") or "servicenow" in host:
         return "enterprise"
-    if "localhost:" in u or "127.0.0.1:" in u:
+    if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".localhost"):
         return "web"
     return "general"
 

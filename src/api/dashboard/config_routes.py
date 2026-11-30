@@ -911,6 +911,26 @@ async def dashboard_config(
         )
     )
 
+    # ── Media & Security ───────────────────────────────────────────────────────
+    sections.append(
+        ConfigSection(
+            name="Media & Security",
+            items=[
+                ConfigItem(
+                    key="perirhinal_media_root",
+                    value=settings.perirhinal_media_root or "",
+                    default_value=None,
+                    is_editable=True,
+                    source=_config_source("FEATURES__PERIRHINAL_MEDIA_ROOT"),
+                    description="Directory that local media[].path files must live under for Perirhinal descriptor extraction. Relative paths resolved against it; paths outside rejected to prevent local file disclosure.",
+                    requires_restart=True,
+                    is_required=False,
+                    env_var="FEATURES__PERIRHINAL_MEDIA_ROOT",
+                ),
+            ],
+        )
+    )
+
     return DashboardConfigResponse(sections=sections)
 
 
