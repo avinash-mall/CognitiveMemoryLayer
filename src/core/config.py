@@ -362,12 +362,6 @@ class FeatureFlags(PydanticBaseModel):
         description="Perirhinal Multimodal Sensory Engrams: extract visual/document descriptors "
         "and bind perceptual features into hippocampal hyperedges.",
     )
-    perirhinal_media_root: str | None = Field(
-        default=None,
-        description="Directory that local ``media[].path`` files must live under for Perirhinal "
-        "descriptor extraction. Relative paths are resolved against it. Defaults to the current "
-        "working directory; paths outside the root are ignored to prevent local file disclosure.",
-    )
     windowed_consolidation_enabled: bool = Field(
         default=True,
         description="Windowed Micro-Sleep Episodic Consolidation: extract N-ary hyperedges, "
@@ -478,6 +472,12 @@ class Settings(BaseSettings):
     embedding_internal: EmbeddingInternalSettings = Field(default_factory=EmbeddingInternalSettings)
     llm_internal: LLMInternalSettings = Field(default_factory=LLMInternalSettings)
     llm_eval: LLMEvalSettings = Field(default_factory=LLMEvalSettings)
+    perirhinal_media_root: str | None = Field(
+        default=None,
+        description="Directory that local ``media[].path`` files must live under for Perirhinal "
+        "descriptor extraction. Relative paths are resolved against it. Defaults to the current "
+        "working directory; paths outside the root are ignored to prevent local file disclosure.",
+    )
     auth: AuthSettings = Field(default_factory=AuthSettings)
     chunker: ChunkerSettings = Field(default_factory=ChunkerSettings)
     features: FeatureFlags = Field(default_factory=FeatureFlags)

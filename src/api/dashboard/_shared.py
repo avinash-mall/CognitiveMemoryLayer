@@ -194,6 +194,7 @@ _EDITABLE_SETTINGS = frozenset(
         "retrieval.reranker.relevance_weight",
         "retrieval.reranker.confidence_weight",
         "performance.gate_executor_workers",
+        "perirhinal_media_root",
         *(f"features.{fk}" for fk in FeatureFlags.model_fields),
     }
 )
@@ -254,6 +255,7 @@ _CONFIG_KEY_TO_ENV: dict[str, str] = {
 }
 for _fk in FeatureFlags.model_fields:
     _CONFIG_KEY_TO_ENV[f"features.{_fk}"] = f"FEATURES__{_fk.upper()}"
+_CONFIG_KEY_TO_ENV["perirhinal_media_root"] = "FEATURES__PERIRHINAL_MEDIA_ROOT"
 
 # Fields whose values must be masked in the config output.
 
