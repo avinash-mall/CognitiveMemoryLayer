@@ -27,7 +27,24 @@ _VISION_PROMPT = (
 )
 
 
-def _to_data_url(item: dict[str, Any]) -> str | None:
+def _media_root() -> Path:
+    """Root directory that local media paths are confined to.
+
+    Defaults to the process working directory; override with
+    ``FEATURES__PERIRHINAL_MEDIA_ROOT`` to point at a dedicated upload dir.
+    """
+    try:
+        from ...core.config import get_settings
+
+        raw = getattr(get_settings().features, "perirhinal_media_root", None)
+    except Exception:  # pragma: no cover - settings unavailable in bare contexts
+        raw = None
+    if raw:
+        return Path(str(raw)).expanduser().resolve()
+    return Path.cwd().resolve()
+
+
+def _to_data_url(item: dict[str, Any], media_root: Path | None = None) -> str | None:
     if item.get("url") and str(item["url"]).startswith(("http://", "https://", "data:")):
         return str(item["url"])
     if item.get("base64"):
@@ -37,10 +54,25 @@ def _to_data_url(item: dict[str, Any]) -> str | None:
             return raw_b64
         return f"data:{mime};base64,{raw_b64}"
     if item.get("path"):
-        p = Path(str(item["path"]))
-        if p.is_file() and p.stat().st_size <= 15_000_000:
-            mime = mimetypes.guess_type(str(p))[0] or "image/jpeg"
-            encoded = base64.b64encode(p.read_bytes()).decode("ascii")
+        root = (media_root or _media_root()).resolve()
+        candidate = Path(str(item["path"]))
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            return None
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            logger.warning(
+                "perirhinal_media_path_rejected",
+                extra={"path": str(item["path"]), "root": str(root)},
+            )
+            return None
+        if resolved.is_file() and resolved.stat().st_size <= 15_000_000:
+            mime = mimetypes.guess_type(str(resolved))[0] or "image/jpeg"
+            encoded = base64.b64encode(resolved.read_bytes()).decode("ascii")
             return f"data:{mime};base64,{encoded}"
     return None
 

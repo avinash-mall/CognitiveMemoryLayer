@@ -10,6 +10,7 @@ import shutil
 import threading
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import numpy as np
 from openai import AsyncOpenAI, OpenAI
@@ -592,9 +593,10 @@ def _parse_rerank_output(response_text: str, *, candidate_count: int) -> dict[st
 
 
 def _domain_from_url(url: str) -> str:
-    if "service-now.com" in url:
+    host = (urlparse(url or "").hostname or "").lower()
+    if host == "service-now.com" or host.endswith(".service-now.com"):
         return "enterprise"
-    if "localhost:" in url:
+    if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".localhost"):
         return "web"
     return "unknown"
 
