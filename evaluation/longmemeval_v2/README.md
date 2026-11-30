@@ -81,13 +81,16 @@ The repository implements the following memory modules:
 ## Setup: Environment
 
 LongMemEval-V2 uses Python 3.11. The default conda environment installs
-PyTorch through `requirements-torch.txt`. For CUDA 12.4 machines, the torch
+PyTorch through `requirements-torch.txt`. For CUDA 12.6 machines, the torch
 install command is:
 
 ```bash
-pip install torch==2.6.0+cu124 torchvision==0.21.0+cu124 \
-  --extra-index-url https://download.pytorch.org/whl/cu124
+pip install torch==2.13.0+cu126 \
+  --extra-index-url https://download.pytorch.org/whl/cu126
 ```
+
+(`torchvision` is not required by the evaluation code; if your setup needs it,
+install a build matching your torch/CUDA pair yourself.)
 
 Create the environment and install the package:
 
