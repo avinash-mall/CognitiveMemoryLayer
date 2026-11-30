@@ -1197,7 +1197,9 @@ async def dashboard_evaluation_summary(
                 evaluation_dir / "locomo_plus" / "data" / "locomo_plus.json"
             ).is_file(),
             "unified_samples_present": unified_samples.is_file(),
-            "longmemeval_v2_present": (evaluation_dir / "longmemeval_v2" / "evaluation" / "run_eval.py").is_file(),
+            "longmemeval_v2_present": (
+                evaluation_dir / "longmemeval_v2" / "evaluation" / "run_eval.py"
+            ).is_file(),
             "longmemeval_v2_data_present": (lme_v2_data_dir / "questions.jsonl").is_file(),
             "latest_summary_present": latest_summary is not None,
             "latest_summary_file": latest_summary_name,

@@ -575,8 +575,12 @@ class WindowedMicroSleepConsolidator:
                         **(
                             {
                                 "trajectory_id": str((parent_ep.metadata or {})["trajectory_id"]),
-                                "state_index": int((parent_ep.metadata or {}).get("state_index", -1)),
-                                "lme_kind": str((parent_ep.metadata or {}).get("lme_kind", "state")),
+                                "state_index": int(
+                                    (parent_ep.metadata or {}).get("state_index", -1)
+                                ),
+                                "lme_kind": str(
+                                    (parent_ep.metadata or {}).get("lme_kind", "state")
+                                ),
                             }
                             if (parent_ep.metadata or {}).get("trajectory_id")
                             else {}
