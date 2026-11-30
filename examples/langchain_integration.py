@@ -11,8 +11,8 @@ from _shared import (
     openai_settings,
     print_header,
 )
-from langchain.chains import ConversationChain
-from langchain_core.memory import BaseMemory
+from langchain_classic.base_memory import BaseMemory
+from langchain_classic.chains import ConversationChain
 from langchain_core.messages import AIMessage
 from langchain_core.prompts import PromptTemplate
 from langchain_openai import ChatOpenAI
