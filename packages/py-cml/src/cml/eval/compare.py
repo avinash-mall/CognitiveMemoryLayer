@@ -5,6 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Any
+
+from cml.eval.config import SUMMARY_FILENAME, resolve_summary_path
+from cml.eval.report import format_diagnostic_sections
 
 COL_NAMES = ["single-hop", "multi-hop", "temporal", "commonsense", "adversarial"]
 FACTUAL_CATEGORIES = ["single-hop", "multi-hop", "temporal", "common-sense", "adversarial"]
@@ -26,19 +30,21 @@ PAPER_BASELINES: list[tuple[str, list[float], float]] = [  # (method, factual_sc
 ]
 
 
-def load_summary(path: Path) -> dict:
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+def load_summary(path: Path) -> dict[str, Any]:
+    resolved = resolve_summary_path(path)
+    with open(resolved, encoding="utf-8") as f:
+        data: dict[str, Any] = json.load(f)
+        return data
 
 
-def summary_to_row(summary: dict, method: str) -> tuple[str, list[float], float, float]:
+def summary_to_row(summary: dict[str, Any], method: str) -> tuple[str, list[float], float, float]:
     by_cat = summary.get("by_category") or {}
     factual_avgs: list[float] = []
     for cat in FACTUAL_CATEGORIES:
-        factual_avgs.append(float((by_cat.get(cat) or {}).get("avg", 0.0)) * 100.0)
+        factual_avgs.append(float((by_cat.get(cat) or {}).get("avg") or 0.0) * 100.0)
 
     avg_factual = sum(factual_avgs) / len(factual_avgs) if factual_avgs else 0.0
-    cognitive_avg = float((by_cat.get(COGNITIVE_CATEGORY) or {}).get("avg", 0.0)) * 100.0
+    cognitive_avg = float((by_cat.get(COGNITIVE_CATEGORY) or {}).get("avg") or 0.0) * 100.0
     return method, factual_avgs, cognitive_avg, avg_factual - cognitive_avg
 
 
@@ -77,7 +83,11 @@ def compare_locomo_scores(summary_path: Path, method: str) -> str:
         sep(),
     ]
     lines.extend(" | ".join(v.rjust(widths[i]) for i, v in enumerate(row)) for row in rows)
-    return "\n".join(lines)
+    base_out = "\n".join(lines)
+    diag = format_diagnostic_sections(summary, method=method, include_titles=True)
+    if diag:
+        return f"{base_out}\n\n{diag}"
+    return base_out
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -87,7 +97,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--summary",
         type=Path,
-        default=Path("evaluation") / "outputs" / "locomo_plus_qa_cml_judge_summary.json",
+        default=Path("evaluation") / "outputs" / "locomo_plus" / SUMMARY_FILENAME,
     )
     parser.add_argument("--method", type=str, default="CML")
     return parser.parse_args(argv)
@@ -95,11 +105,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if not args.summary.exists():
+    resolved = resolve_summary_path(args.summary)
+    if not resolved.exists():
         print(f"Summary not found: {args.summary}")
         return 1
     print()
-    print(compare_locomo_scores(args.summary, args.method))
+    print(compare_locomo_scores(resolved, args.method))
     print()
     return 0
 

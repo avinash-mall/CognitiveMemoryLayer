@@ -74,7 +74,7 @@ Return ONLY valid JSON matching this exact schema (no markdown fences):
     {{"actors": ["Name"], "entities": ["Exact Item/Title/Place/Topic"], "event_summary": "1-sentence coref-resolved event, Q&A outcome, or state", "temporal_anchor": "resolved date/period or empty", "location": "place or empty", "causal_state": "why it happened or active constraint", "prospective_cues": ["short future query/scenario where this matters"], "turn_indices": [0, 1]}}
   ],
   "proustian_pointers": [
-    {{"speaker": "Name", "turn_index": 0, "implicit_lesson_or_boundary": "concrete cause + resulting habit, rule, fear, allergy, goal, or value from that turn", "future_cue_scenarios": ["4-5 short everyday remarks or situations with ZERO word overlap where this past experience explains their reaction or decision"]}}
+    {{"speaker": "Name", "turn_index": 0, "constraint_type": "causal|state|goal|value", "implicit_lesson_or_boundary": "concrete cause + resulting habit, rule, fear, allergy, goal, or value from that turn", "future_cue_scenarios": ["4-5 short everyday remarks or situations with ZERO word overlap where this past experience explains their reaction or decision"]}}
   ],
   "chapter_gist": {{
     "title": "Specific chapter title",
@@ -214,11 +214,62 @@ class WindowedMicroSleepConsolidator:
             self.dmn_store = PersistentDMNStore(pg_session_factory=pg_sf, sqlite_store=sq_st)
 
     @staticmethod
+    def _classify_proustian_axis(lesson: str, parent_text: str) -> str:
+        blob = f"{lesson} {parent_text}".lower()
+        if any(
+            w in blob
+            for w in (
+                "goal",
+                "saving",
+                "working toward",
+                "preparing",
+                "plan to",
+                "aim",
+                "dream",
+                "career",
+            )
+        ):
+            return "goal"
+        if any(
+            w in blob
+            for w in (
+                "value",
+                "believe",
+                "ethics",
+                "principle",
+                "honesty",
+                "sustainability",
+                "fairness",
+                "committed",
+            )
+        ):
+            return "value"
+        if any(
+            w in blob
+            for w in (
+                "currently",
+                "recovering",
+                "right now",
+                "no longer",
+                "stopped",
+                "quit",
+                "injured",
+                "stressed",
+            )
+        ):
+            return "state"
+        return "causal"
+
+    @staticmethod
     def _is_verbatim_unconsolidated(rec: MemoryRecord) -> bool:
         meta = rec.metadata or {}
-        if meta.get("window_consolidated"):
+        if meta.get("window_consolidated") or meta.get("consolidated"):
             return False
-        if meta.get("proustian_cue_pointer") or meta.get("prospective_implication"):
+        if (
+            meta.get("proustian_cue_pointer")
+            or meta.get("prospective_implication")
+            or meta.get("is_prospective_index")
+        ):
             return False
         if meta.get("conway_tier") in ("chapter_gist", "dmn_self"):
             return False
@@ -355,12 +406,15 @@ class WindowedMicroSleepConsolidator:
         tenant_id: str,
         *,
         session_id: str | None = None,
+        namespace: str | None = None,
         max_episodes: int = 2000,
     ) -> dict[str, int]:
         """Consolidate unconsolidated verbatim turns for ``tenant_id`` in ordered windows."""
         filters: dict[str, Any] = {"status": "active"}
         if session_id:
             filters["source_session_id"] = session_id
+        if namespace:
+            filters["namespace"] = namespace
 
         scanned = await self.episodic_store.scan(
             tenant_id=tenant_id,
@@ -436,7 +490,7 @@ class WindowedMicroSleepConsolidator:
         )
 
         for win, payload in extracted_pairs:
-            # 1. Enrich verbatim episodes only when Hippocampal Time Cell granularity adds display info
+            # 1. Stamp window_consolidated=True on every episode in the window + enrich temporal granularity
             for rec in win:
                 meta = dict(rec.metadata or {})
                 if hasattr(rec.timestamp, "year") and not meta.get("event_date_display"):
@@ -444,21 +498,18 @@ class WindowedMicroSleepConsolidator:
                     non_vague = [r for r in refs if r.get("granularity") != "vague"]
                     if non_vague:
                         best_ref = non_vague[0]
-                        changed = False
                         if best_ref.get("display"):
                             meta["event_date_display"] = best_ref["display"]
-                            changed = True
                         if best_ref.get("resolved_date") and not meta.get("event_date"):
                             rd = best_ref["resolved_date"]
                             meta["event_date"] = (
                                 rd.strftime("%Y-%m-%d") if hasattr(rd, "strftime") else str(rd)
                             )
-                            changed = True
                         if best_ref.get("granularity"):
                             meta["temporal_granularity"] = best_ref["granularity"]
-                        if changed:
-                            meta["window_consolidated"] = True
-                            episode_patches.append((rec.id, {"metadata": meta}))
+                if not meta.get("window_consolidated"):
+                    meta["window_consolidated"] = True
+                    episode_patches.append((rec.id, {"metadata": meta}))
 
             # 2. Facts -> Neocortical FactStore (preserve multi-valued attributes without collision)
             for fitem in payload.get("facts") or []:
@@ -547,6 +598,12 @@ class WindowedMicroSleepConsolidator:
                 ).strip()
                 if not lesson and not scenarios:
                     continue
+                raw_axis = str(pitem.get("constraint_type") or "").strip().lower()
+                p_axis = (
+                    raw_axis
+                    if raw_axis in ("causal", "state", "goal", "value")
+                    else self._classify_proustian_axis(lesson, parent_ep.text or "")
+                )
                 cue_text = (
                     f"[Proustian Cue -> {spk or 'Speaker'}] {lesson}. "
                     f"Triggered by: {'; '.join(scenarios[:5])}"
@@ -558,12 +615,14 @@ class WindowedMicroSleepConsolidator:
                     tenant_id=tenant_id,
                     context_tags=list(parent_ep.context_tags or ["conversation"]),
                     source_session_id=parent_ep.source_session_id,
+                    namespace=parent_ep.namespace,
                     type=MemoryType.CONSTRAINT,
                     text=cue_text,
                     key=ptr_key[:190],
                     timestamp=parent_ep.timestamp,
                     confidence=0.85,
                     importance=0.82,
+                    decay_rate=0.0,
                     entities=[EntityMention(text=spk, normalized=spk, entity_type="PERSON")]
                     if spk
                     else [],
@@ -571,6 +630,7 @@ class WindowedMicroSleepConsolidator:
                         "proustian_cue_pointer": True,
                         "is_prospective_index": True,
                         "parent_episode_id": str(parent_ep.id),
+                        "prospective_scenarios": scenarios[:5],
                         "speaker": spk,
                         **(
                             {
@@ -587,7 +647,7 @@ class WindowedMicroSleepConsolidator:
                         ),
                         "constraints": [
                             {
-                                "constraint_type": "causal",
+                                "constraint_type": p_axis,
                                 "provenance": [str(parent_ep.id)],
                             }
                         ],
@@ -622,6 +682,7 @@ class WindowedMicroSleepConsolidator:
                     tenant_id=tenant_id,
                     context_tags=list(win[0].context_tags or ["conversation"]),
                     source_session_id=win[0].source_session_id,
+                    namespace=win[0].namespace,
                     type=MemoryType.SEMANTIC_FACT,
                     text=gist_text,
                     key=chap_key[:190],
@@ -666,9 +727,9 @@ class WindowedMicroSleepConsolidator:
 
         # Batch-store Neocortical facts in micro-batches of 16
         if pending_facts:
-            # Deduplicate by key within the tenant pass (last write wins)
             dedup_facts = {k: (k, v, ev) for k, v, ev in pending_facts}
             fact_items = list(dedup_facts.values())
+            ns_tags = [f"ns:{namespace}"] if namespace else None
             for f_start in range(0, len(fact_items), 16):
                 chunk_f = fact_items[f_start : f_start + 16]
                 f_res = await asyncio.gather(
@@ -679,6 +740,7 @@ class WindowedMicroSleepConsolidator:
                             value=fv,
                             confidence=0.86,
                             evidence_ids=fev,
+                            context_tags=ns_tags,
                         )
                         for fk, fv, fev in chunk_f
                     ],

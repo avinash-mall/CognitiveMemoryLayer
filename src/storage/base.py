@@ -201,9 +201,17 @@ class MemoryStoreBase(ABC):
             tenant_id,
             filters={"status": "active"},
             order_by="-timestamp",
-            limit=limit,
+            limit=limit + 20,
         )
-        return [r.text for r in records]
+        out: list[str] = []
+        for r in records:
+            rk = str(getattr(r, "key", None) or "")
+            if rk.startswith(("prospective:", "proustian:", "chapter:")):
+                continue
+            out.append(r.text)
+            if len(out) >= limit:
+                break
+        return out
 
     async def count_references_to(self, record_id: UUID) -> int:
         """

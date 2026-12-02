@@ -9,11 +9,10 @@ from ..consolidation.worker import ConsolidationWorker
 from ..core.enums import MemoryStatus, MemoryType
 from ..core.exceptions import MemoryAccessDenied, MemoryNotFoundError
 from ..core.schemas import MemoryPacket
-from ..extraction.fact_extractor import LLMFactExtractor
 from ..forgetting.worker import ForgettingWorker
 from ..memory.hippocampal.store import HippocampalStore
 from ..memory.neocortical.store import NeocorticalStore
-from ..memory.short_term import ShortTermMemory, ShortTermMemoryConfig
+from ..memory.working.manager import WorkingMemoryManager
 from ..reconsolidation.service import ReconsolidationService
 from ..storage.base import MemoryStoreBase
 from ..storage.noop_stores import NoOpFactStore, NoOpGraphStore
@@ -48,13 +47,13 @@ _SESSION_CONTEXT_LIMIT = 50  # Max memories to return in session context
 class MemoryOrchestrator(WritePipelineMixin):
     """
     Main orchestrator for all memory operations.
-    Coordinates short-term, hippocampal, neocortical, retrieval, reconsolidation,
+    Coordinates working memory, hippocampal, neocortical, retrieval, reconsolidation,
     consolidation, and forgetting.
     """
 
     def __init__(
         self,
-        short_term: ShortTermMemory,
+        working_memory: WorkingMemoryManager,
         hippocampal: HippocampalStore,
         neocortical: NeocorticalStore,
         retriever: "MemoryRetriever",
@@ -67,7 +66,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         dopamine_rpe: Any | None = None,
         preplay_simulator: Any | None = None,
     ):
-        self.short_term = short_term
+        self.working_memory = working_memory
         self.hippocampal = hippocampal
         self.neocortical = neocortical
         self.retriever = retriever
@@ -141,8 +140,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         except Exception as exc:
             logger.warning("neo4j_schema_init_failed", extra={"error": str(exc)})
 
-        short_term_config = ShortTermMemoryConfig()
-        short_term = ShortTermMemory(config=short_term_config)
+        working_memory = WorkingMemoryManager(redis_client=redis_client)
         from ..extraction.unified_write_extractor import UnifiedWritePathExtractor
 
         unified_extractor = UnifiedWritePathExtractor(internal_llm) if internal_llm else None
@@ -169,7 +167,7 @@ class MemoryOrchestrator(WritePipelineMixin):
             hippocampal=hippocampal,
             neocortical=neocortical,
             llm_client=internal_llm,
-            short_term=short_term,
+            working_memory=working_memory,
             dmn_store=dmn_store,
             procedural_engine=procedural_engine,
         )
@@ -200,8 +198,10 @@ class MemoryOrchestrator(WritePipelineMixin):
         reconsolidation = ReconsolidationService(
             memory_store=episodic_store,
             llm_client=internal_llm,
-            fact_extractor=LLMFactExtractor(internal_llm) if internal_llm is not None else None,
-            redis_client=getattr(db_manager, "redis", None),
+            fact_extractor=unified_extractor,
+            redis_client=redis_client,
+            embedding_client=embedding_client,
+            neocortical_store=neocortical,
         )
 
         consolidation = ConsolidationWorker(
@@ -216,7 +216,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         )
 
         return cls(
-            short_term=short_term,
+            working_memory=working_memory,
             hippocampal=hippocampal,
             neocortical=neocortical,
             retriever=retriever,
@@ -255,8 +255,7 @@ class MemoryOrchestrator(WritePipelineMixin):
             fact_store = NoOpFactStore()
         neocortical = NeocorticalStore(graph_store, fact_store)
 
-        short_term_config = ShortTermMemoryConfig(min_salience_for_encoding=0.0)
-        short_term = ShortTermMemory(config=short_term_config)
+        working_memory = WorkingMemoryManager()
         from ..core.config import get_settings
 
         settings = get_settings()
@@ -270,10 +269,11 @@ class MemoryOrchestrator(WritePipelineMixin):
         from ..retrieval.memory_retriever import MemoryRetriever
         from ..retrieval.preplay import HippocampalPreplaySimulator
 
+        lite_extractor = UnifiedWritePathExtractor(runtime_llm) if runtime_llm else None
         hippocampal = HippocampalStore(
             vector_store=episodic_store,
             embedding_client=embedding_client,
-            unified_extractor=UnifiedWritePathExtractor(runtime_llm) if runtime_llm else None,
+            unified_extractor=lite_extractor,
         )
 
         sq_ref = episodic_store if is_sqlite_mem else None
@@ -287,7 +287,7 @@ class MemoryOrchestrator(WritePipelineMixin):
             hippocampal=hippocampal,
             neocortical=neocortical,
             llm_client=runtime_llm,
-            short_term=short_term,
+            working_memory=working_memory,
             dmn_store=dmn_store,
             procedural_engine=procedural_engine,
         )
@@ -318,8 +318,10 @@ class MemoryOrchestrator(WritePipelineMixin):
         reconsolidation = ReconsolidationService(
             memory_store=episodic_store,
             llm_client=runtime_llm,
-            fact_extractor=LLMFactExtractor(runtime_llm) if runtime_llm is not None else None,
+            fact_extractor=lite_extractor,
             redis_client=None,
+            embedding_client=embedding_client,
+            neocortical_store=neocortical,
         )
 
         consolidation = ConsolidationWorker(
@@ -334,7 +336,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         )
 
         return cls(
-            short_term=short_term,
+            working_memory=working_memory,
             hippocampal=hippocampal,
             neocortical=neocortical,
             retriever=retriever,
@@ -389,8 +391,9 @@ class MemoryOrchestrator(WritePipelineMixin):
             except Exception as exc:
                 logger.debug("perirhinal_write_enrich_failed", extra={"error": str(exc)})
 
+        turn_role = self._resolve_turn_role(context_tags, metadata, memory_type)
         chunks_for_encoding = await self._phase_ingest(
-            tenant_id, content, session_id, turn_id, timestamp
+            tenant_id, content, session_id, turn_id, timestamp, role=turn_role
         )
         _t_ingest = _time.perf_counter()
 
@@ -435,10 +438,13 @@ class MemoryOrchestrator(WritePipelineMixin):
             unified_results = None
         _t_unified = _time.perf_counter()
 
-        if not eval_mode and not skip_llm_extraction:
-            await self._phase_deactivate_constraints(
-                tenant_id, chunks_for_encoding, unified_results, wpc
-            )
+        await self._phase_deactivate_constraints(
+            tenant_id,
+            chunks_for_encoding,
+            unified_results,
+            wpc,
+            fast_only=(eval_mode or skip_llm_extraction),
+        )
         _t_deactivate = _time.perf_counter()
 
         (
@@ -460,6 +466,17 @@ class MemoryOrchestrator(WritePipelineMixin):
             skip_llm_extraction=skip_llm_extraction,
         )
         _t_encode = _time.perf_counter()
+
+        # Record ONLY WriteGate-approved, PII-redacted records into Working Memory
+        if (stored or metadata) and hasattr(self.working_memory, "record_stored_records"):
+            await self.working_memory.record_stored_records(
+                tenant_id=tenant_id,
+                scope_id=session_id or tenant_id,
+                records=stored,
+                role=turn_role,
+                metadata=metadata,
+                context_tags=context_tags,
+            )
 
         # These run on the eval path too. They used to be skipped as "low-quality
         # neocortical data", but _sync_to_graph is the only writer of Neo4j entities and
@@ -543,6 +560,8 @@ class MemoryOrchestrator(WritePipelineMixin):
 
         # Process in concurrent micro-batches of 8 so embedding coalescing
         # can batch GPU calls while not overwhelming DB connections.
+        eval_outcomes: dict[str, int] = {"stored": 0, "skipped": 0}
+        eval_details: list[dict[str, Any]] = []
         _micro_batch = 8
         for batch_start in range(0, len(valid_turns), _micro_batch):
             batch = valid_turns[batch_start : batch_start + _micro_batch]
@@ -550,7 +569,10 @@ class MemoryOrchestrator(WritePipelineMixin):
                 self.write(
                     tenant_id=tenant_id,
                     content=turn["content"],
+                    context_tags=turn.get("context_tags"),
                     session_id=turn.get("session_id"),
+                    memory_type=turn.get("memory_type"),
+                    namespace=turn.get("namespace"),
                     metadata=turn.get("metadata"),
                     turn_id=turn.get("turn_id"),
                     timestamp=turn.get("timestamp"),
@@ -560,13 +582,26 @@ class MemoryOrchestrator(WritePipelineMixin):
                 for turn in batch
             ]
             results = await asyncio.gather(*coros, return_exceptions=True)
-            for r in results:
+            for turn_in, r in zip(batch, results, strict=False):
                 if isinstance(r, BaseException):
                     logger.warning("write_batch_turn_error", error=str(r))
                     continue
                 total_chunks += r.get("chunks_created", 0)
                 if r.get("memory_id"):
                     total_stored += 1
+                if eval_mode:
+                    outcome_str = str(
+                        r.get("eval_outcome") or ("stored" if r.get("memory_id") else "skipped")
+                    )
+                    eval_outcomes[outcome_str] = eval_outcomes.get(outcome_str, 0) + 1
+                    eval_details.append(
+                        {
+                            "turn_id": turn_in.get("turn_id"),
+                            "session_id": turn_in.get("session_id"),
+                            "eval_outcome": outcome_str,
+                            "eval_reason": r.get("eval_reason", ""),
+                        }
+                    )
 
         elapsed_ms = round((_time.perf_counter() - _t0) * 1000, 1)
         logger.info(
@@ -578,12 +613,16 @@ class MemoryOrchestrator(WritePipelineMixin):
                 "avg_ms": round(elapsed_ms / max(len(turns), 1), 1),
             },
         )
-        return {
+        out_resp: dict[str, Any] = {
             "success": True,
             "turns_processed": len(valid_turns),
             "chunks_created": total_chunks,
             "message": f"Batch wrote {len(valid_turns)} turns ({elapsed_ms:.0f}ms)",
         }
+        if eval_mode:
+            out_resp["eval_outcomes"] = eval_outcomes
+            out_resp["eval_details"] = eval_details
+        return out_resp
 
     async def read(
         self,
@@ -596,6 +635,8 @@ class MemoryOrchestrator(WritePipelineMixin):
         until: datetime | None = None,
         user_timezone: str | None = None,
         source_session_id: str | None = None,
+        working_memory_scope_id: str | None = None,
+        namespace: str | None = None,
     ) -> MemoryPacket:
         """Retrieve relevant memories. Holistic: tenant-only."""
         return await self.retriever.retrieve(
@@ -608,6 +649,8 @@ class MemoryOrchestrator(WritePipelineMixin):
             until=until,
             user_timezone=user_timezone,
             source_session_id=source_session_id,
+            working_memory_scope_id=working_memory_scope_id,
+            namespace=namespace,
         )
 
     async def update(
@@ -798,13 +841,44 @@ class MemoryOrchestrator(WritePipelineMixin):
             from ..core.schemas import RetrievedMemory
             from ..retrieval.packet_builder import MemoryPacketBuilder
 
-            # Build a minimal packet for context string generation
+            # Build a minimal packet for context string generation and fuse active Working Memory
             retrieved = [
                 RetrievedMemory(record=r, relevance_score=1.0, retrieval_source="session")
                 for r in records
             ]
+            wm_slice: dict[str, Any] = {}
+            if hasattr(self.working_memory, "get_executive_slice"):
+                wm_slice = await self.working_memory.get_executive_slice(
+                    tenant_id, scope_id=session_id
+                )
+                for goal_txt in wm_slice.get("active_goals", []):
+                    scratch_pad.append(
+                        {
+                            "id": UUID(int=0),
+                            "text": f"[Active Goal] {goal_txt}",
+                            "type": "scratch",
+                            "confidence": 0.9,
+                            "relevance": 1.0,
+                            "timestamp": datetime.now(UTC),
+                            "metadata": {"working_memory": "active_goal"},
+                        }
+                    )
+                for err_txt in wm_slice.get("recent_errors", []):
+                    tool_results.append(
+                        {
+                            "id": UUID(int=0),
+                            "text": err_txt,
+                            "type": "tool_result",
+                            "confidence": 0.9,
+                            "relevance": 1.0,
+                            "timestamp": datetime.now(UTC),
+                            "metadata": {"working_memory": "recent_error"},
+                        }
+                    )
             builder = MemoryPacketBuilder()
             packet = builder.build(retrieved, query="")
+            if wm_slice.get("markdown_lines"):
+                packet.retrieval_meta = {"working_memory": wm_slice}
             context_string = builder.to_llm_context(packet, max_tokens=4000)
         else:
             # Fallback: tenant-wide retrieval when no session specified
@@ -852,6 +926,8 @@ class MemoryOrchestrator(WritePipelineMixin):
         tenant_id: str,
     ) -> int:
         """Delete all memories for a tenant (GDPR). Holistic: tenant-only. Paginates until none left."""
+        if hasattr(self.working_memory, "clear_tenant"):
+            await self.working_memory.clear_tenant(tenant_id)
         affected = 0
         while True:
             records = await self.hippocampal.store.scan(tenant_id, limit=1000)
@@ -916,6 +992,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         tenant_id: str,
         *,
         session_id: str | None = None,
+        namespace: str | None = None,
         max_episodes: int = 2000,
         use_llm: bool | None = None,
     ) -> dict[str, int]:
@@ -925,12 +1002,13 @@ class MemoryOrchestrator(WritePipelineMixin):
 
         if not getattr(get_settings().features, "windowed_consolidation_enabled", True):
             return {
-                "episodes_scanned": 0,
                 "windows_processed": 0,
-                "hyperedges_created": 0,
-                "proustian_cues_created": 0,
-                "chapter_gists_created": 0,
-                "facts_upserted": 0,
+                "episodes_consolidated": 0,
+                "facts_stored": 0,
+                "hyperedges_stored": 0,
+                "proustian_pointers_stored": 0,
+                "chapters_stored": 0,
+                "dmn_profiles_updated": 0,
             }
 
         consolidator = self.windowed_consolidator
@@ -955,11 +1033,16 @@ class MemoryOrchestrator(WritePipelineMixin):
             consolidator.llm_client = None
 
         try:
-            return await consolidator.consolidate_tenant(
+            res_cw = await consolidator.consolidate_tenant(
                 tenant_id=tenant_id,
                 session_id=session_id,
+                namespace=namespace,
                 max_episodes=max_episodes,
             )
+            assoc = getattr(self.retriever, "associative_adapter", None)
+            if assoc is not None and hasattr(assoc, "invalidate_tenant_cache"):
+                assoc.invalidate_tenant_cache(tenant_id)
+            return res_cw
         finally:
             if use_llm is False:
                 consolidator.llm_client = prev_llm

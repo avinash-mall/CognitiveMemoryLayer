@@ -61,6 +61,7 @@ class RetrievalAugmentersMixin:
         ppr_damping: float = 0.82,
         memory_types: list[str] | None = None,
         source_session_id: str | None = None,
+        namespace: str | None = None,
     ) -> list[list[Any]]:
         """Run Stage-1 multi-angle query reformulation / HyDE across dense, BM25, and PPR."""
         import asyncio
@@ -151,6 +152,7 @@ class RetrievalAugmentersMixin:
                         vec_plan,
                         context_filter=context_filter,
                         query_embedding=emb,
+                        skip_expansion=True,
                     )
                 )
                 if run_bm25:
@@ -162,6 +164,7 @@ class RetrievalAugmentersMixin:
                             context_filter=context_filter,
                             memory_types=memory_types,
                             source_session_id=source_session_id,
+                            namespace=namespace,
                             keep_proustian=is_cognitive,
                         )
                     )
@@ -275,39 +278,6 @@ class RetrievalAugmentersMixin:
             _logger.debug("persona_profile_augment_failed", error=str(exc))
             return []
 
-    async def _bridge_hop_augment(
-        self,
-        tenant_id: str,
-        query: str,
-        first_pass: list[RetrievedMemory],
-        plan: Any,
-        context_filter: list[str] | None,
-    ) -> list[RetrievedMemory]:
-        """Iterative 2-hop recollection: ask LLM_INTERNAL for missing bridge fact and retrieve."""
-        if not self._hyde_generator or not hasattr(self._hyde_generator, "generate_bridge_query"):
-            return []
-        try:
-            snippets = [
-                str(getattr(r.record, "text", "") or "").strip()
-                for r in first_pass[:12]
-                if getattr(r.record, "text", None)
-            ]
-            if not snippets:
-                return []
-            bridge_q = await self._hyde_generator.generate_bridge_query(query, snippets)
-            if not bridge_q:
-                return []
-            emb = await self.retriever.hippocampal.embeddings.embed(bridge_q)
-            return await self.retriever.retrieve(
-                tenant_id,
-                plan,
-                context_filter=context_filter,
-                query_embedding=emb.embedding,
-            )
-        except Exception as exc:
-            _logger.debug("bridge_hop_augment_failed", error=str(exc))
-            return []
-
     async def _sparse_bm25_augment(
         self,
         tenant_id: str,
@@ -319,15 +289,18 @@ class RetrievalAugmentersMixin:
         since: Any | None = None,
         until: Any | None = None,
         source_session_id: str | None = None,
+        namespace: str | None = None,
         keep_proustian: bool = False,
     ) -> list[RetrievedMemory]:
         """Dentate Gyrus sparse lexical search (Postgres tsvector GIN / SQLite FTS5)."""
         store = getattr(self.retriever.hippocampal, "store", None)
         if store is None or not hasattr(store, "sparse_lexical_search"):
             return []
-        filters: dict[str, Any] = {"status": "active"}
+        filters: dict[str, Any] = {"status": "active", "exclude_expired": True}
         if source_session_id:
             filters["source_session_id"] = source_session_id
+        if namespace:
+            filters["namespace"] = namespace
         if memory_types:
             filters["type"] = memory_types
         if since is not None:
@@ -369,8 +342,13 @@ class RetrievalAugmentersMixin:
         damping: float = 0.82,
         memory_types: list[str] | None = None,
         source_session_id: str | None = None,
+        namespace: str | None = None,
     ) -> list[RetrievedMemory]:
         """Sub-5ms CA3 Bipartite Hypergraph Personalized PageRank spreading activation."""
+        from datetime import UTC, datetime
+
+        from ..storage.utils import naive_utc
+
         hypergraph = getattr(self.retriever.neocortical, "hypergraph", None)
         store = getattr(self.retriever.hippocampal, "store", None)
         if hypergraph is None or store is None:
@@ -395,10 +373,20 @@ class RetrievalAugmentersMixin:
             if not uuids:
                 return []
             allowed_types = set(memory_types) if memory_types else None
+            now_utc = naive_utc(datetime.now(UTC))
             records = await store.get_by_ids_batch(uuids)
             out: list[RetrievedMemory] = []
             for rec in records:
+                r_status = getattr(rec, "status", "active")
+                r_status_str = r_status.value if hasattr(r_status, "value") else str(r_status)
+                if r_status_str != "active":
+                    continue
+                r_valid_to = naive_utc(getattr(rec, "valid_to", None))
+                if r_valid_to is not None and now_utc is not None and r_valid_to < now_utc:
+                    continue
                 if source_session_id and rec.source_session_id != source_session_id:
+                    continue
+                if namespace and getattr(rec, "namespace", None) != namespace:
                     continue
                 if allowed_types is not None and rec.type.value not in allowed_types:
                     continue

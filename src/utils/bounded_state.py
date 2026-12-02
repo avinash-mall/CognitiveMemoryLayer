@@ -1,8 +1,7 @@
 """LRU + TTL bounded state map for in-process memory state.
 
-Replaces unbounded ``dict[str, T]`` in :class:`WorkingMemoryManager`
-and :class:`SensoryBufferManager`, preventing memory leaks in
-long-running servers and reducing global lock contention.
+Replaces unbounded ``dict[str, T]`` in :class:`WorkingMemoryManager`,
+preventing memory leaks in long-running servers and reducing global lock contention.
 """
 
 from __future__ import annotations
@@ -82,6 +81,13 @@ class BoundedStateMap(Generic[T]):
             del self._data[key]
             return True
         return False
+
+    def delete_by_prefix(self, prefix: str) -> int:
+        """Remove all entries whose key starts with *prefix*. Returns count removed."""
+        to_remove = [k for k in self._data if k.startswith(prefix)]
+        for k in to_remove:
+            del self._data[k]
+        return len(to_remove)
 
     def cleanup_expired(self) -> int:
         """Remove all expired entries.  Returns count removed."""

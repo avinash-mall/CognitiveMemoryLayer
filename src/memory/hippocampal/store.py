@@ -285,24 +285,33 @@ class HippocampalStore:
         embedding_results = await self.embeddings.embed_batch(texts_to_embed)
         _t_p3 = _phase_time.perf_counter()
 
-        # ---- Phase 3.5 (concurrent with Phase 3): constraint extraction in a thread ----
+        # ---- Phase 3.5: heuristic constraint extraction only for chunks without LLM unified output ----
         _surviving_chunks = [s[1] for s in surviving]
-        _ce = self.constraint_extractor
-        _ev_loop = asyncio.get_running_loop()
+        _needs_regex_ce = [
+            not (
+                cfg.use_llm_enabled and i < len(unified_results) and unified_results[i] is not None
+            )
+            for i in range(len(_surviving_chunks))
+        ]
+        if any(_needs_regex_ce):
+            _ce = self.constraint_extractor
+            _ev_loop = asyncio.get_running_loop()
 
-        def _run_constraints() -> list[list[Any]]:
-            constraint_out: list[list[Any]] = []
-            for _chunk in _surviving_chunks:
-                try:
-                    constraint_out.append(_ce.extract(_chunk))
-                except Exception:
-                    constraint_out.append([])
-            return constraint_out
+            def _run_constraints() -> list[list[Any]]:
+                constraint_out: list[list[Any]] = []
+                for idx_c, _chunk in enumerate(_surviving_chunks):
+                    if not _needs_regex_ce[idx_c]:
+                        constraint_out.append([])
+                        continue
+                    try:
+                        constraint_out.append(_ce.extract(_chunk))
+                    except Exception:
+                        constraint_out.append([])
+                return constraint_out
 
-        _constraints_future = _ev_loop.run_in_executor(None, _run_constraints)
-
-        # ---- Await Phase 3.5 results ----
-        constraint_results_batch = await _constraints_future
+            constraint_results_batch = await _ev_loop.run_in_executor(None, _run_constraints)
+        else:
+            constraint_results_batch = [[] for _ in _surviving_chunks]
         _t_p4 = _phase_time.perf_counter()
 
         # ---- Phase 4: Upsert (bounded concurrency) ----
@@ -315,13 +324,31 @@ class HippocampalStore:
             unified_res = unified_results[idx] if idx < len(unified_results) else None
             settings = get_settings().features
 
-            # Use unified entities/relations for graph sync when unified path enabled
+            # Use unified entities/relations when LLM unified path ran; otherwise run fast
+            # deterministic System-1 NER + caller metadata relation passthrough so Neo4j is
+            # populated even on write_batch / non-LLM paths.
+            from ...utils.ner import extract_fast_entities_and_relations
+
             if self._use_unified_write_path() and unified_res is not None:
                 entities = list(unified_res.entities)
                 relations = list(unified_res.relations)
+                if request_metadata and (
+                    request_metadata.get("relations") or request_metadata.get("entities")
+                ):
+                    extra_e, extra_r = extract_fast_entities_and_relations(
+                        "", metadata=request_metadata
+                    )
+                    seen_e = {e.normalized.lower() for e in entities}
+                    for ee in extra_e:
+                        if ee.normalized.lower() not in seen_e:
+                            entities.append(ee)
+                    relations.extend(extra_r)
             else:
-                entities = []
-                relations = []
+                entities, relations = extract_fast_entities_and_relations(
+                    text,
+                    speaker=(request_metadata or {}).get("speaker"),
+                    metadata=request_metadata,
+                )
             # text from surviving is already redacted (incl. LLM spans applied above)
 
             memory_type = memory_type_override
@@ -347,7 +374,7 @@ class HippocampalStore:
 
             # Constraint extraction: unified LLM or precomputed batch (Phase 3.5 thread)
             if unified_res and settings.use_llm_enabled:
-                extracted_constraints = unified_res.constraints
+                extracted_constraints = list(getattr(unified_res, "constraints", None) or [])
             else:
                 extracted_constraints = (
                     constraint_results_batch[idx]
@@ -356,10 +383,16 @@ class HippocampalStore:
                 )
             constraint_dicts = [c.to_dict() for c in extracted_constraints]
 
-            # If high-confidence constraint extracted and no API/LLM override, override memory type
+            # Promote high-confidence constraints to CONSTRAINT when no caller override was set
+            # and the turn was only generically typed as an event/conversation/message.
             if (
                 memory_type_override is None
-                and not (unified_res and settings.use_llm_enabled and unified_res.memory_type)
+                and memory_type
+                in (
+                    MemoryType.EPISODIC_EVENT,
+                    MemoryType.CONVERSATION,
+                    MemoryType.MESSAGE,
+                )
                 and extracted_constraints
                 and any(c.confidence >= 0.7 for c in extracted_constraints)
             ):
@@ -447,10 +480,26 @@ class HippocampalStore:
 
             decay_rate_val = None
             dr2 = getattr(unified_res, "decay_rate", None) if unified_res else None
-            if unified_res and settings.use_llm_enabled and dr2 is not None and 0.01 <= dr2 <= 0.5:
+            if unified_res and settings.use_llm_enabled and dr2 is not None and 0.0 <= dr2 <= 0.5:
                 decay_rate_val = dr2
             elif somatic_mod < 1.0:
                 decay_rate_val = round(max(0.002, 0.01 * somatic_mod), 5)
+
+            # Shield verified persistent constraints and environment gotchas from long-horizon Ebbinghaus decay
+            if memory_type == MemoryType.GOTCHA:
+                decay_rate_val = 0.0
+            elif memory_type == MemoryType.CONSTRAINT:
+                top_ctype = (
+                    str(extracted_constraints[0].constraint_type or "").lower()
+                    if extracted_constraints
+                    else ""
+                )
+                if top_ctype == "state":
+                    decay_rate_val = (
+                        min(decay_rate_val, 0.001) if decay_rate_val is not None else 0.001
+                    )
+                else:
+                    decay_rate_val = 0.0
 
             inferred_roles = {"assistant", "agent", "system"}
             prov_source = (

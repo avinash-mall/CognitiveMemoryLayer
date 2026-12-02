@@ -6,6 +6,8 @@ import argparse
 import json
 from pathlib import Path
 
+from cml.eval.config import SUMMARY_FILENAME, resolve_summary_path
+
 REQUIRED_PREDICTION_KEYS = {
     "question_input",
     "evidence",
@@ -170,12 +172,22 @@ def validate_summary(path: Path, judged_path: Path) -> list[str]:
 def validate_outputs(outputs_dir: Path) -> list[str]:
     pred_file = outputs_dir / "locomo_plus_qa_cml_predictions.json"
     judged_file = outputs_dir / "locomo_plus_qa_cml_judged.json"
-    summary_file = outputs_dir / "locomo_plus_qa_cml_judge_summary.json"
+    summary_file = resolve_summary_path(outputs_dir / SUMMARY_FILENAME)
     state_current = outputs_dir / "run_full_eval_state.json"
+
+    is_unjudged = False
+    if summary_file.exists():
+        try:
+            raw_summary = load_json(summary_file)
+            if isinstance(raw_summary, dict) and raw_summary.get("judged") is False:
+                is_unjudged = True
+        except Exception:
+            pass
 
     errors: list[str] = []
     errors.extend(validate_predictions(pred_file))
-    errors.extend(validate_judged(judged_file, pred_file))
+    if not is_unjudged or judged_file.exists():
+        errors.extend(validate_judged(judged_file, pred_file))
     errors.extend(validate_summary(summary_file, judged_file))
     errors.extend(validate_state_file(state_current))
     return errors

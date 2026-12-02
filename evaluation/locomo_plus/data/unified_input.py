@@ -19,6 +19,9 @@ Output fields per sample:
 - answer: optional; absent for adversarial and for Cognitive (sixth).
 - evidence: human-readable "Speaker: text" (Locomo Dn:k rewritten; Cognitive:
   cue_dialogue only, A/B→speaker names for judge input).
+- evidence_dia_ids: optional list of 'Dn:k' turn identifiers for Locomo factual entries.
+- cue_dialogue: only for Cognitive; raw cue_dialogue from locomo_plus.json.
+- relation_type: only for Cognitive when present; normalized axis ('causal', 'state', 'goal', 'value').
 - category: multi-hop, temporal, common-sense, single-hop, adversarial, or Cognitive.
 - time_gap: only for Cognitive; from plus item (e.g. "two weeks later").
 """
@@ -28,6 +31,22 @@ from pathlib import Path
 
 SAVE_JSON_FOR_INSPECTION = True
 INSPECTION_JSON_NAME = "unified_input_samples_v2.json"
+COGNITIVE_AXES = ("causal", "state", "goal", "value")
+
+
+def _normalize_relation_type(raw_rel: object) -> str:
+    """Normalize a Cognitive relation_type label into one of ('causal', 'state', 'goal', 'value')."""
+    if raw_rel is None:
+        return ""
+    cleaned = str(raw_rel).strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned in COGNITIVE_AXES:
+        return cleaned
+    for axis in COGNITIVE_AXES:
+        if axis in cleaned:
+            return axis
+    return cleaned
 
 
 def _parse_evidence_list(raw_evidence):
@@ -120,6 +139,8 @@ def _process_locomo(locomo_path: str) -> list:
                 "evidence": evidence_text,
                 "category": category,
             }
+            if evidence_list:
+                sample["evidence_dia_ids"] = evidence_list
             if "answer" in qa and qa["answer"] is not None:
                 sample["answer"] = qa["answer"]
             out.append(sample)
@@ -128,13 +149,27 @@ def _process_locomo(locomo_path: str) -> list:
 
 def _cue_dialogue_to_evidence(cue_dialogue: str, locomo_item: dict) -> str:
     """Cognitive evidence: cue_dialogue with A/B replaced by speaker names."""
-    from build_conv import map_speaker, parse_ab_dialogue
-
     conv = locomo_item.get("conversation") or {}
-    speaker_a = conv.get("speaker_a", "A")
-    speaker_b = conv.get("speaker_b", "B")
-    turns = map_speaker(parse_ab_dialogue(cue_dialogue or ""), speaker_a, speaker_b)
-    return "\n".join(f"{t['speaker']}: {t['text'].strip()}" for t in turns if t.get("text"))
+    speaker_a = str(conv.get("speaker_a") or "A")
+    speaker_b = str(conv.get("speaker_b") or "B")
+    try:
+        from build_conv import map_speaker, parse_ab_dialogue
+
+        turns = map_speaker(parse_ab_dialogue(cue_dialogue or ""), speaker_a, speaker_b)
+        return "\n".join(f"{t['speaker']}: {t['text'].strip()}" for t in turns if t.get("text"))
+    except ImportError:
+        lines = []
+        for raw_ln in str(cue_dialogue or "").splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if ln.startswith("A:"):
+                lines.append(f"{speaker_a}: {ln[2:].strip()}")
+            elif ln.startswith("B:"):
+                lines.append(f"{speaker_b}: {ln[2:].strip()}")
+            else:
+                lines.append(ln)
+        return "\n".join(lines)
 
 
 def _stitch_dialogue_for_plus(plus_item: dict, locomo_item: dict) -> tuple[str, list, str, str]:
@@ -182,20 +217,32 @@ def _process_locomo_plus(locomo_plus_path: str, locomo_path: str, plus_sample_si
         except Exception:
             input_prompt = ""
             dialogue_timestamps = []
+        cue_dialogue = plus.get("cue_dialogue", "")
         evidence_text = _cue_dialogue_to_evidence(
-            plus.get("cue_dialogue", ""),
+            cue_dialogue,
             locomo_item,
         )
+        raw_rel = (
+            plus.get("relation_type")
+            or plus.get("axis")
+            or plus.get("relation")
+            or plus.get("type")
+            or ""
+        )
+        relation_type = _normalize_relation_type(raw_rel)
         sample = {
             "input_prompt": input_prompt,
             "trigger": plus.get("trigger_query", ""),
             "evidence": evidence_text,
+            "cue_dialogue": cue_dialogue,
             "category": CATEGORY_SIXTH,
             "time_gap": plus.get("time_gap", ""),
             "turn_timestamps": [t.isoformat() for t in dialogue_timestamps],
             "speaker_a": speaker_a,
             "speaker_b": speaker_b,
         }
+        if relation_type:
+            sample["relation_type"] = relation_type
         out.append(sample)
     return out
 

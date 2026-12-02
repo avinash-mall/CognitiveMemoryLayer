@@ -128,3 +128,200 @@ def extract_pii_spans(text: str) -> list[tuple[int, int, str]]:
         seen.add(span)
         deduped.append(span)
     return deduped
+
+
+_FAST_STOP_ENTITIES = frozenset(
+    {
+        "the",
+        "this",
+        "that",
+        "these",
+        "those",
+        "here",
+        "there",
+        "when",
+        "where",
+        "what",
+        "which",
+        "who",
+        "why",
+        "how",
+        "today",
+        "yesterday",
+        "tomorrow",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "user",
+        "assistant",
+        "speaker",
+        "yeah",
+        "yes",
+        "hey",
+        "hello",
+        "thanks",
+        "well",
+        "actually",
+        "just",
+        "really",
+        "also",
+    }
+)
+
+_FAST_REL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:works?|working)\s+(?:at|for)\s+([A-Z][A-Za-z0-9&\.\-]*(?:\s+[A-Z][A-Za-z0-9&\.\-]*){0,3})"
+        ),
+        "WORKS_AT",
+    ),
+    (
+        re.compile(
+            r"\b(?:lives?|living|moved)\s+(?:in|to)\s+([A-Z][A-Za-z0-9\.\-]*(?:\s+[A-Z][A-Za-z0-9\.\-]*){0,2})"
+        ),
+        "LIVES_IN",
+    ),
+    (
+        re.compile(
+            r"\b(?:allergic|intolerant)\s+to\s+([a-zA-Z][a-zA-Z0-9\s\-]{2,28}?)(?:[.,;!?]|$)"
+        ),
+        "ALLERGIC_TO",
+    ),
+    (
+        re.compile(r"\b(?:prefers?|loves?|enjoys?)\s+([A-Z][A-Za-z0-9\s\-]{2,30}?)(?:[.,;!?]|$)"),
+        "PREFERS",
+    ),
+    (
+        re.compile(
+            r"\b(?:studying|studied|researching)\s+([A-Za-z][A-Za-z0-9\s\-]{2,30}?)(?:[.,;!?]|$)"
+        ),
+        "STUDIES",
+    ),
+)
+
+
+def extract_fast_entities_and_relations(
+    text: str,
+    *,
+    speaker: str | None = None,
+    metadata: dict | None = None,
+) -> tuple[list, list]:
+    """Fast deterministic System-1 entity & relation extraction for non-LLM / batch writes."""
+    from ..core.schemas import EntityMention, Relation
+
+    entities: list[EntityMention] = []
+    relations: list[Relation] = []
+    seen_ents: set[str] = set()
+
+    def _add_ent(raw_txt: str, etype: str = "CONCEPT") -> str | None:
+        clean = (raw_txt or "").strip(" ,.;:!?\"'()[]{}")
+        if len(clean) < 2 or len(clean) > 80:
+            return None
+        norm = normalize_entity_name(clean, etype)
+        if not norm or norm in _FAST_STOP_ENTITIES:
+            return None
+        key = norm.lower()
+        if key not in seen_ents:
+            seen_ents.add(key)
+            entities.append(EntityMention(text=clean, normalized=clean, entity_type=etype))
+        return clean
+
+    meta = metadata or {}
+    eff_speaker = str(speaker or meta.get("speaker") or "").strip()
+    if eff_speaker and eff_speaker.lower() not in (
+        "user",
+        "assistant",
+        "system",
+        "tool",
+        "speaker",
+    ):
+        _add_ent(eff_speaker, "PERSON")
+    subj_anchor = eff_speaker or "user"
+
+    for raw_e in meta.get("entities") or []:
+        if isinstance(raw_e, dict):
+            _add_ent(
+                str(raw_e.get("normalized") or raw_e.get("text") or ""),
+                str(raw_e.get("type") or raw_e.get("entity_type") or "CONCEPT"),
+            )
+        elif isinstance(raw_e, str):
+            _add_ent(raw_e, "CONCEPT")
+
+    for raw_r in meta.get("relations") or []:
+        if isinstance(raw_r, dict):
+            s = str(raw_r.get("subject") or "").strip()
+            p = str(raw_r.get("predicate") or "RELATED_TO").strip()
+            o = str(raw_r.get("object") or "").strip()
+            if s and o:
+                _add_ent(s, "CONCEPT")
+                _add_ent(o, "CONCEPT")
+                relations.append(
+                    Relation(
+                        subject=s[:120],
+                        predicate=p[:64] or "RELATED_TO",
+                        object=o[:120],
+                        confidence=float(raw_r.get("confidence", 0.85)),
+                    )
+                )
+
+    if not text:
+        return entities, relations
+
+    body = text
+    colon_idx = body.find(":")
+    if 0 < colon_idx < 28 and body[:colon_idx].strip().lower() == eff_speaker.lower():
+        body = body[colon_idx + 1 :].strip()
+
+    for m in re.finditer(r"\b([A-Z][a-zA-Z0-9&\.\-]+(?:\s+[A-Z][a-zA-Z0-9&\.\-]+){0,3})\b", body):
+        cand = m.group(1).strip()
+        if cand.lower() in _FAST_STOP_ENTITIES:
+            continue
+        if " " not in cand and m.start() == 0 and len(cand) <= 4:
+            continue
+        _add_ent(cand, "CONCEPT")
+        if len(entities) >= 12:
+            break
+
+    for pat, pred in _FAST_REL_PATTERNS:
+        for pm in pat.finditer(body):
+            obj_val = pm.group(1).strip(" ,.;:!?\"'")
+            if 2 <= len(obj_val) <= 60:
+                _add_ent(obj_val, "CONCEPT")
+                relations.append(
+                    Relation(
+                        subject=subj_anchor[:80],
+                        predicate=pred,
+                        object=obj_val[:80],
+                        confidence=0.8,
+                    )
+                )
+
+    if not relations and eff_speaker and entities:
+        for ent in entities[:4]:
+            if ent.normalized.lower() != eff_speaker.lower():
+                relations.append(
+                    Relation(
+                        subject=eff_speaker[:80],
+                        predicate="MENTIONED",
+                        object=ent.normalized[:80],
+                        confidence=0.72,
+                    )
+                )
+
+    return entities[:12], relations[:12]

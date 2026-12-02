@@ -117,14 +117,13 @@ class TestTimestampBackwardCompatibility:
 
         from src.memory.orchestrator import MemoryOrchestrator
         from src.memory.seamless_provider import SeamlessMemoryProvider
-        from src.memory.short_term import ShortTermMemory
         from src.memory.working.chunker import SemchunkChunker
         from src.memory.working.manager import WorkingMemoryManager
 
         # Check all key methods have optional timestamp parameter
         methods_to_check = [
             (MemoryOrchestrator, "write"),
-            (ShortTermMemory, "ingest_turn"),
+            (WorkingMemoryManager, "chunk_for_encoding"),
             (WorkingMemoryManager, "process_input"),
             (SemchunkChunker, "chunk"),
             (SeamlessMemoryProvider, "process_turn"),

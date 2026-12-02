@@ -221,7 +221,7 @@ async def test_dashboard_write_simulate_returns_chunk_decisions(
             _use_unified_write_path=lambda: False,
             _generate_key=lambda *_args: "pref:food",
         ),
-        short_term=SimpleNamespace(working=SimpleNamespace(chunker=_Chunker())),
+        working_memory=SimpleNamespace(chunker=_Chunker()),
     )
 
     result = await insights_routes.dashboard_write_simulate(

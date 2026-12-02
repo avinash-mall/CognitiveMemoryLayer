@@ -82,9 +82,14 @@ class EpisodeSampler:
         )
 
         if exclude_consolidated:
-            # Belt and braces for stores whose scan ignores the filter key.
+            # Belt and braces for stores whose scan ignores the filter key, plus sync with WindowedMicroSleepConsolidator.
             candidates = [
-                c for c in candidates if not (c.metadata and c.metadata.get("consolidated"))
+                c
+                for c in candidates
+                if not (
+                    c.metadata
+                    and (c.metadata.get("consolidated") or c.metadata.get("window_consolidated"))
+                )
             ]
 
         candidates = [

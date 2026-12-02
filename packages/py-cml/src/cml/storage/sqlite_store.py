@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -48,6 +49,7 @@ class SQLiteMemoryStore(MemoryStoreBase):
     def __init__(self, db_path: str = ":memory:") -> None:
         self.db_path = db_path
         self._db: aiosqlite.Connection | None = None
+        self._lock = asyncio.Lock()
 
     async def initialize(self) -> None:
         """Create tables and indexes."""
@@ -287,14 +289,24 @@ class SQLiteMemoryStore(MemoryStoreBase):
             if value:
                 _append_equality(field, value)
 
+        min_conf = filters.get("min_confidence")
+        if min_conf is not None:
+            query += " AND confidence >= ?"
+            params.append(float(min_conf))
+
         since = filters.get("since")
+        time_col = (
+            "COALESCE(valid_from, timestamp)"
+            if filters.get("time_basis") == "event"
+            else "timestamp"
+        )
         if since:
-            query += " AND timestamp >= ?"
+            query += f" AND {time_col} >= ?"
             params.append(self._dt_iso(since) if isinstance(since, datetime) else since)
 
         until = filters.get("until")
         if until:
-            query += " AND timestamp <= ?"
+            query += f" AND {time_col} <= ?"
             params.append(self._dt_iso(until) if isinstance(until, datetime) else until)
 
         if filters.get("exclude_expired"):
@@ -310,87 +322,115 @@ class SQLiteMemoryStore(MemoryStoreBase):
         assert self._db is not None
         now = datetime.now(UTC)
         ts = record.timestamp or now
-        # Resolve existing record by content_hash to avoid duplicates
-        self._db.row_factory = aiosqlite.Row
-        async with self._db.execute(
-            "SELECT id FROM memories WHERE tenant_id = ? AND content_hash = ? LIMIT 1",
-            (record.tenant_id, content_hash),
-        ) as cursor:
-            row = await cursor.fetchone()
-        if row is not None:
-            existing_id = UUID(row[0])
-            await self._db.execute(
-                """
-                UPDATE memories SET
-                    type = ?, status = ?, text = ?, key = ?, namespace = ?,
-                    embedding = ?, entities = ?, relations = ?, metadata = ?,
-                    context_tags = ?, confidence = ?, importance = ?,
-                    timestamp = ?, written_at = ?, version = version + 1,
-                    provenance = ?, source_session_id = ?, agent_id = ?
-                WHERE id = ?
-                """,
-                (
-                    record.type.value,
-                    MemoryStatus.ACTIVE.value,
-                    record.text,
-                    record.key,
-                    record.namespace,
-                    json.dumps(record.embedding) if record.embedding else None,
-                    json.dumps([e.model_dump() for e in record.entities]),
-                    json.dumps([r.model_dump() for r in record.relations]),
-                    json.dumps(record.metadata or {}),
-                    json.dumps(record.context_tags or []),
-                    record.confidence,
-                    record.importance,
-                    ts.isoformat(),
-                    now.isoformat(),
-                    record.provenance.model_dump_json(),
-                    record.source_session_id,
-                    record.agent_id,
-                    str(existing_id),
-                ),
-            )
-            await self._db.commit()
-            out = await self.get_by_id(existing_id)
-            if out is None:
-                raise RuntimeError("upsert update failed to return record")
-            return out
-        record_id = uuid4()
-        await self._db.execute(
-            """
-            INSERT INTO memories (
-                id, tenant_id, type, status, text, key, namespace, embedding,
-                entities, relations, metadata, context_tags, confidence, importance,
-                access_count, decay_rate, timestamp, written_at, content_hash,
-                version, provenance, source_session_id, agent_id, labile
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, ?, ?, ?, 0)
-            """,
-            (
-                str(record_id),
-                record.tenant_id,
-                record.type.value,
-                MemoryStatus.ACTIVE.value,
-                record.text,
-                record.key,
-                record.namespace,
-                json.dumps(record.embedding) if record.embedding else None,
-                json.dumps([e.model_dump() for e in record.entities]),
-                json.dumps([r.model_dump() for r in record.relations]),
-                json.dumps(record.metadata or {}),
-                json.dumps(record.context_tags or []),
-                record.confidence,
-                record.importance,
-                0.01,
-                ts.isoformat(),
-                now.isoformat(),
-                content_hash,
-                record.provenance.model_dump_json(),
-                record.source_session_id,
-                record.agent_id,
-            ),
+        raw_decay = getattr(record, "decay_rate", None)
+        decay_val = (
+            float(raw_decay)
+            if raw_decay is not None
+            else (0.0 if record.type == MemoryType.CONSTRAINT else 0.01)
         )
-        await self._db.commit()
-        out = await self.get_by_id(record_id)
+        valid_from_iso = self._dt_iso(getattr(record, "valid_from", None))
+        valid_to_iso = self._dt_iso(getattr(record, "valid_to", None))
+        sup_id_raw = getattr(record, "supersedes_id", None)
+        sup_id_str = str(sup_id_raw) if sup_id_raw else None
+
+        async with self._lock:
+            self._db.row_factory = aiosqlite.Row
+            row = None
+            if record.key:
+                async with self._db.execute(
+                    "SELECT id FROM memories WHERE tenant_id = ? AND key = ? AND status = ? LIMIT 1",
+                    (record.tenant_id, record.key, MemoryStatus.ACTIVE.value),
+                ) as cur_k:
+                    row = await cur_k.fetchone()
+            if row is None:
+                async with self._db.execute(
+                    "SELECT id FROM memories WHERE tenant_id = ? AND content_hash = ? LIMIT 1",
+                    (record.tenant_id, content_hash),
+                ) as cursor:
+                    row = await cursor.fetchone()
+            if row is not None:
+                existing_id = UUID(row[0])
+                await self._db.execute(
+                    """
+                    UPDATE memories SET
+                        type = ?, status = ?, text = ?, key = ?, namespace = ?,
+                        embedding = ?, entities = ?, relations = ?, metadata = ?,
+                        context_tags = ?, confidence = ?, importance = ?, decay_rate = ?,
+                        timestamp = ?, written_at = ?, valid_from = ?, valid_to = ?,
+                        supersedes_id = COALESCE(?, supersedes_id), content_hash = ?,
+                        version = version + 1, provenance = ?, source_session_id = ?, agent_id = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        record.type.value,
+                        MemoryStatus.ACTIVE.value,
+                        record.text,
+                        record.key,
+                        record.namespace,
+                        json.dumps(record.embedding) if record.embedding else None,
+                        json.dumps([e.model_dump() for e in record.entities]),
+                        json.dumps([r.model_dump() for r in record.relations]),
+                        json.dumps(record.metadata or {}),
+                        json.dumps(record.context_tags or []),
+                        record.confidence,
+                        record.importance,
+                        decay_val,
+                        ts.isoformat(),
+                        now.isoformat(),
+                        valid_from_iso,
+                        valid_to_iso,
+                        sup_id_str,
+                        content_hash,
+                        record.provenance.model_dump_json(),
+                        record.source_session_id,
+                        record.agent_id,
+                        str(existing_id),
+                    ),
+                )
+                await self._db.commit()
+                target_id = existing_id
+            else:
+                record_id = uuid4()
+                await self._db.execute(
+                    """
+                    INSERT INTO memories (
+                        id, tenant_id, type, status, text, key, namespace, embedding,
+                        entities, relations, metadata, context_tags, confidence, importance,
+                        access_count, decay_rate, timestamp, written_at, valid_from, valid_to,
+                        content_hash, version, supersedes_id, provenance,
+                        source_session_id, agent_id, labile
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 0)
+                    """,
+                    (
+                        str(record_id),
+                        record.tenant_id,
+                        record.type.value,
+                        MemoryStatus.ACTIVE.value,
+                        record.text,
+                        record.key,
+                        record.namespace,
+                        json.dumps(record.embedding) if record.embedding else None,
+                        json.dumps([e.model_dump() for e in record.entities]),
+                        json.dumps([r.model_dump() for r in record.relations]),
+                        json.dumps(record.metadata or {}),
+                        json.dumps(record.context_tags or []),
+                        record.confidence,
+                        record.importance,
+                        decay_val,
+                        ts.isoformat(),
+                        now.isoformat(),
+                        valid_from_iso,
+                        valid_to_iso,
+                        content_hash,
+                        sup_id_str,
+                        record.provenance.model_dump_json(),
+                        record.source_session_id,
+                        record.agent_id,
+                    ),
+                )
+                await self._db.commit()
+                target_id = record_id
+        out = await self.get_by_id(target_id)
         if out is None:
             raise RuntimeError("upsert failed to return record")
         return out
@@ -457,11 +497,17 @@ class SQLiteMemoryStore(MemoryStoreBase):
             "last_accessed_at",
             "confidence",
             "importance",
+            "decay_rate",
             "status",
             "metadata",
             "text",
+            "key",
+            "namespace",
             "embedding",
+            "valid_from",
             "valid_to",
+            "supersedes_id",
+            "labile",
             "entities",
             "relations",
             "context_tags",
@@ -479,18 +525,65 @@ class SQLiteMemoryStore(MemoryStoreBase):
             elif key in ("entities", "relations", "context_tags", "metadata"):
                 updates.append(f"{key} = ?")
                 params.append(json.dumps(v) if v else "[]" if key != "metadata" else "{}")
-            elif key in ("last_accessed_at", "valid_to") and isinstance(v, datetime):
+            elif key in ("last_accessed_at", "valid_from", "valid_to") and isinstance(v, datetime):
                 updates.append(f"{key} = ?")
                 params.append(v.isoformat())
+            elif key == "supersedes_id":
+                updates.append("supersedes_id = ?")
+                params.append(str(v) if v else None)
+            elif key == "labile":
+                updates.append("labile = ?")
+                params.append(1 if v else 0)
             else:
                 updates.append(f"{key} = ?")
                 params.append(v)
+        if not updates:
+            return rec
         if increment_version:
             updates.append("version = version + 1")
         params.append(str(record_id))
-        await self._db.execute(f"UPDATE memories SET {', '.join(updates)} WHERE id = ?", params)
-        await self._db.commit()
+        async with self._lock:
+            await self._db.execute(f"UPDATE memories SET {', '.join(updates)} WHERE id = ?", params)
+            await self._db.commit()
         return await self.get_by_id(record_id)
+
+    async def deactivate_constraints_by_key(
+        self,
+        tenant_id: str,
+        fact_key: str,
+        superseded_by_key: str | None = None,
+    ) -> int:
+        """Archive active episodic CONSTRAINT records matching *fact_key* (Postgres parity)."""
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_iso = datetime.now(UTC).isoformat()
+        async with self._lock:
+            self._db.row_factory = aiosqlite.Row
+            async with self._db.execute(
+                "SELECT id, metadata FROM memories WHERE tenant_id = ? AND key = ? AND type = ? AND status = ?",
+                (tenant_id, fact_key, MemoryType.CONSTRAINT.value, MemoryStatus.ACTIVE.value),
+            ) as cur:
+                rows = await cur.fetchall()
+            if not rows:
+                return 0
+            for r in rows:
+                meta = json.loads(r["metadata"] or "{}") if isinstance(r["metadata"], str) else {}
+                lineage = list(meta.get("supersession_lineage") or [])
+                lineage.append(
+                    {
+                        "superseded_at": now_iso,
+                        "superseded_by_key": superseded_by_key or fact_key,
+                    }
+                )
+                meta["supersession_lineage"] = lineage
+                meta["superseded"] = True
+                await self._db.execute(
+                    "UPDATE memories SET status = ?, valid_to = COALESCE(valid_to, ?), metadata = ?, version = version + 1 WHERE id = ?",
+                    (MemoryStatus.ARCHIVED.value, now_iso, json.dumps(meta), r["id"]),
+                )
+            await self._db.commit()
+            return sum(1 for _ in rows)
 
     async def vector_search(
         self,
@@ -499,24 +592,37 @@ class SQLiteMemoryStore(MemoryStoreBase):
         top_k: int = 10,
         context_filter: list[str] | None = None,
         filters: dict[str, Any] | None = None,
-        min_similarity: float = 0.0,
+        min_similarity: float = -1.0,
     ) -> list[MemoryRecord]:
+        eff_filters = dict(filters or {})
+        if "status" not in eff_filters:
+            eff_filters["status"] = [MemoryStatus.ACTIVE.value, MemoryStatus.SILENT.value]
+        if "exclude_expired" not in eff_filters:
+            eff_filters["exclude_expired"] = True
         rows = await self.scan(
             tenant_id=tenant_id,
-            filters=filters or {},
-            limit=5000,
+            filters=eff_filters,
+            limit=25000,
             offset=0,
         )
         scored: list[tuple[float, MemoryRecord]] = []
+        reactivated_ids: list[UUID] = []
         for rec in rows:
             if not rec.embedding:
                 continue
             if context_filter and not (set(rec.context_tags or []) & set(context_filter)):
                 continue
             sim = _cosine_similarity(embedding, rec.embedding)
+            if rec.status == MemoryStatus.SILENT:
+                if sim < 0.82:
+                    continue
+                rec.status = MemoryStatus.ACTIVE
+                reactivated_ids.append(rec.id)
             if sim >= min_similarity:
                 rec.metadata["_similarity"] = sim
                 scored.append((sim, rec))
+        for rid in reactivated_ids:
+            await self.update(rid, {"status": MemoryStatus.ACTIVE.value}, increment_version=False)
         scored.sort(key=lambda x: -x[0])
         return [rec for _, rec in scored[:top_k]]
 
@@ -619,11 +725,33 @@ class SQLiteMemoryStore(MemoryStoreBase):
         q = "SELECT * FROM memories WHERE tenant_id = ?"
         params: list[Any] = [tenant_id]
         q, params = self._apply_filters(q, params, filters)
-        q += " ORDER BY timestamp DESC LIMIT ? OFFSET ?"
+        order_clause = "timestamp DESC"
+        if order_by:
+            ob = order_by.strip().lower()
+            if ob in ("timestamp", "+timestamp", "timestamp asc", "asc"):
+                order_clause = "timestamp ASC"
+            elif ob in ("-importance", "importance desc"):
+                order_clause = "importance DESC, timestamp DESC"
+            elif ob in ("importance", "+importance"):
+                order_clause = "importance ASC"
+        q += f" ORDER BY {order_clause} LIMIT ? OFFSET ?"
         params.extend([limit, offset])
         async with self._db.execute(q, params) as cursor:
             rows = await cursor.fetchall()
-        return [self._row_to_record(dict(r)) for r in rows]
+        records = [self._row_to_record(dict(r)) for r in rows]
+        if filters:
+            ctx_tags = filters.get("context_tags")
+            if ctx_tags:
+                wanted = set(ctx_tags) if isinstance(ctx_tags, (list, set, tuple)) else {ctx_tags}
+                records = [r for r in records if set(r.context_tags or []) & wanted]
+            if filters.get("unconsolidated"):
+                records = [
+                    r
+                    for r in records
+                    if not (r.metadata or {}).get("consolidated")
+                    and not (r.metadata or {}).get("window_consolidated")
+                ]
+        return records
 
     async def count(
         self,
@@ -646,15 +774,30 @@ class SQLiteMemoryStore(MemoryStoreBase):
         filters: dict[str, Any],
     ) -> int:
         """Delete records matching filters. Returns count of deleted records."""
+        if not filters:
+            raise ValueError("delete_by_filter requires at least one filter criterion")
         if self._db is None:
             await self.initialize()
         assert self._db is not None
         q = "DELETE FROM memories WHERE tenant_id = ?"
         params: list[Any] = [tenant_id]
         q, params = self._apply_filters(q, params, filters)
-        cursor = await self._db.execute(q, params)
-        await self._db.commit()
+        async with self._lock:
+            cursor = await self._db.execute(q, params)
+            await self._db.commit()
         return cursor.rowcount if cursor.rowcount is not None else 0
+
+    async def count_references_to(self, record_id: UUID) -> int:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        rid = str(record_id)
+        async with self._db.execute(
+            "SELECT COUNT(*) FROM memories WHERE supersedes_id = ? OR provenance LIKE ?",
+            (rid, f"%{rid}%"),
+        ) as cur:
+            row = await cur.fetchone()
+        return int(row[0]) if row else 0
 
     def _row_to_record(self, row: dict[str, Any]) -> MemoryRecord:
         try:

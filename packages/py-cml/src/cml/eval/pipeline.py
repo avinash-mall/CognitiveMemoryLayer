@@ -12,7 +12,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from cml.eval.config import ensure_unified_eval_data
+from cml.eval.config import SUMMARY_FILENAME, ensure_unified_eval_data, resolve_summary_path
 from cml.eval.locomo import run_locomo_plus
 from cml.eval.report import generate_locomo_report
 from cml.eval.types import FullEvalConfig, LocomoEvalConfig
@@ -43,7 +43,7 @@ def _resolve_paths(repo_root: Path) -> _Paths:
         / "data"
         / "unified_input_samples_v2.json",
         out_dir=out_dir,
-        judge_summary=out_dir / "locomo_plus_qa_cml_judge_summary.json",
+        judge_summary=out_dir / SUMMARY_FILENAME,
         predictions_file=out_dir / "locomo_plus_qa_cml_predictions.json",
         state_file=out_dir / "run_full_eval_state.json",
     )
@@ -254,15 +254,22 @@ def run_full_eval(config: FullEvalConfig) -> int:
             )
             return 1
         if (health_body or {}).get("status") != "healthy":
-            _save_state(
-                paths.state_file,
-                last_completed_step=2,
-                failure_step=3,
-                failure_message="Health check returned unexpected body (expected status=healthy)",
-                step_count=step_count,
-                skip_docker=skip_docker,
-            )
-            return 1
+            if config.allow_degraded:
+                print(
+                    f"  Warning: health status is {(health_body or {}).get('status')!r}; "
+                    "continuing due to --allow-degraded.",
+                    flush=True,
+                )
+            else:
+                _save_state(
+                    paths.state_file,
+                    last_completed_step=2,
+                    failure_step=3,
+                    failure_message="Health check returned unexpected body (expected status=healthy)",
+                    step_count=step_count,
+                    skip_docker=skip_docker,
+                )
+                return 1
         _save_state(
             paths.state_file,
             last_completed_step=3,
@@ -284,6 +291,8 @@ def run_full_eval(config: FullEvalConfig) -> int:
             limit_samples=config.limit_samples,
             ingestion_workers=config.ingestion_workers,
             score_only=config.score_only,
+            skip_judge=config.skip_judge,
+            allow_degraded=config.allow_degraded,
             judge_model=llm_model,
             skip_ingestion=config.resume,
             skip_consolidation=config.resume,
@@ -360,27 +369,27 @@ def run_full_eval(config: FullEvalConfig) -> int:
             return 1
 
         method = f"CML+{llm_model}"
-        if not paths.judge_summary.exists():
+        resolved_summary = resolve_summary_path(paths.judge_summary)
+        if not resolved_summary.exists():
             _save_state(
                 paths.state_file,
                 last_completed_step=4,
                 failure_step=5,
-                failure_message="No judge summary found; evaluation may have failed before judge phase",
+                failure_message="No summary found; evaluation may have failed before summary phase",
                 step_count=step_count,
                 skip_docker=skip_docker,
             )
-            print("  No judge summary found.", file=sys.stderr, flush=True)
+            print("  No summary found.", file=sys.stderr, flush=True)
             return 1
 
         print(flush=True)
-        print(
-            generate_locomo_report(paths.judge_summary, method=method, no_title=False), flush=True
-        )
+        print(generate_locomo_report(resolved_summary, method=method, no_title=False), flush=True)
         print(flush=True)
         print(f"  Outputs: {paths.out_dir}", flush=True)
-        print(f"  - {paths.judge_summary.name}", flush=True)
+        print(f"  - {resolved_summary.name}", flush=True)
         print("  - locomo_plus_qa_cml_predictions.json", flush=True)
-        print("  - locomo_plus_qa_cml_judged.json", flush=True)
+        if not config.skip_judge:
+            print("  - locomo_plus_qa_cml_judged.json", flush=True)
 
         _save_state(
             paths.state_file,
@@ -431,6 +440,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run only Phase C (judge) and performance table; requires existing predictions JSON.",
     )
+    parser.add_argument(
+        "--skip-judge",
+        action="store_true",
+        help="Skip LLM-as-judge phase and emit retrieval/audit summary only.",
+    )
+    parser.add_argument(
+        "--allow-degraded",
+        action="store_true",
+        help="Allow evaluation to proceed if CML health or components report degraded status.",
+    )
     return parser.parse_args(argv)
 
 
@@ -443,6 +462,8 @@ def main(argv: list[str] | None = None) -> int:
         ingestion_workers=int(args.ingestion_workers),
         resume=bool(args.resume),
         score_only=bool(args.score_only),
+        skip_judge=bool(args.skip_judge),
+        allow_degraded=bool(args.allow_degraded),
     )
     try:
         return run_full_eval(cfg)

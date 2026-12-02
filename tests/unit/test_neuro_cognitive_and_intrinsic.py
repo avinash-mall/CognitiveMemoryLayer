@@ -38,8 +38,8 @@ from src.intrinsic import (
 )
 from src.memory.hippocampal.write_gate import WriteGate
 from src.memory.prospective import ProspectiveMemoryEngine
-from src.memory.short_term import ShortTermMemory
 from src.memory.somatic import SomaticMarkerAnalyzer
+from src.memory.working.manager import WorkingMemoryManager
 from src.memory.working.models import ChunkType, SemanticChunk, WorkingMemoryState
 from src.reconsolidation.conflict_detector import ConflictResult, ConflictType
 from src.reconsolidation.service import ReconsolidationService
@@ -128,10 +128,10 @@ class TestBaddeleyWorkingMemoryAndOverlay:
         assert any(e in c2.entities for e in ("Alice", "Seattle"))
 
     @pytest.mark.asyncio
-    async def test_short_term_memory_zero_latency_search(self):
-        stm = ShortTermMemory()
-        await stm.ingest_turn("t1", "s1", "Melanie adopted a golden retriever puppy named Sunny.")
-        hits = stm.search_working_memory("t1", "What puppy did Melanie adopt?")
+    async def test_working_memory_zero_latency_search(self):
+        wm = WorkingMemoryManager()
+        await wm.process_input("t1", "s1", "Melanie adopted a golden retriever puppy named Sunny.")
+        hits = wm.search_active_chunks("t1", "What puppy did Melanie adopt?")
         assert len(hits) >= 1
         chunk, score = hits[0]
         assert "Sunny" in chunk.text

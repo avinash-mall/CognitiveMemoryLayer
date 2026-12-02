@@ -137,6 +137,9 @@ async def write_memory_batch(
             {
                 "content": t.content,
                 "session_id": t.session_id,
+                "context_tags": t.context_tags,
+                "memory_type": t.memory_type,
+                "namespace": t.namespace,
                 "metadata": t.metadata,
                 "turn_id": t.turn_id,
                 "timestamp": t.timestamp,
@@ -154,6 +157,8 @@ async def write_memory_batch(
             turns_processed=result.get("turns_processed", 0),
             chunks_created=result.get("chunks_created", 0),
             message=result.get("message", "Batch write complete"),
+            eval_outcomes=result.get("eval_outcomes"),
+            eval_details=result.get("eval_details"),
         )
     except Exception as e:
         MEMORY_WRITES.labels(tenant_id=auth.tenant_id, status="error").inc()
@@ -222,6 +227,8 @@ async def _execute_read_memory(
         "until": body.until,
         "user_timezone": body.user_timezone,
     }
+    if body.namespace is not None:
+        read_kwargs["namespace"] = body.namespace
     if source_session_id is not None:
         read_kwargs["source_session_id"] = source_session_id
     packet = await orchestrator.read(**read_kwargs)
@@ -524,6 +531,7 @@ async def consolidate_windowed_endpoint(
         stats = await orchestrator.consolidate_windowed(
             tenant_id=auth.tenant_id,
             session_id=body.session_id,
+            namespace=body.namespace,
             max_episodes=body.max_episodes,
             use_llm=body.use_llm,
         )
@@ -611,6 +619,7 @@ async def read_memory_stream(
                 since=body.since,
                 until=body.until,
                 user_timezone=body.user_timezone,
+                namespace=body.namespace,
             )
             for mem in packet.all_memories:
                 item = _to_memory_item(mem)

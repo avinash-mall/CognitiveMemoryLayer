@@ -1,10 +1,10 @@
-"""Memory components: sensory, working, hippocampal, neocortical, orchestrator."""
+"""Memory components: working, hippocampal, neocortical, orchestrator."""
 
 __all__ = [
     "HippocampalStore",
     "MemoryOrchestrator",
     "NeocorticalStore",
-    "ShortTermMemory",
+    "WorkingMemoryManager",
 ]
 
 
@@ -22,8 +22,8 @@ def __getattr__(name: str):
         from .orchestrator import MemoryOrchestrator
 
         return MemoryOrchestrator
-    if name == "ShortTermMemory":
-        from .short_term import ShortTermMemory
+    if name == "WorkingMemoryManager":
+        from .working.manager import WorkingMemoryManager
 
-        return ShortTermMemory
+        return WorkingMemoryManager
     raise AttributeError(name)

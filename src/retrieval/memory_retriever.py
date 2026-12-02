@@ -89,7 +89,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         hippocampal: HippocampalStore,
         neocortical: NeocorticalStore,
         llm_client: LLMClient | None = None,
-        short_term: Any | None = None,
+        working_memory: Any | None = None,
         dmn_store: Any | None = None,
         procedural_engine: Any | None = None,
     ):
@@ -99,9 +99,12 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         self.reranker = MemoryReranker(config=_reranker_config_from_settings())
         self.packet_builder = MemoryPacketBuilder()
         self.llm_client = llm_client
-        self.short_term = short_term
+        self.working_memory = working_memory
         self.dmn_store = dmn_store
         self.procedural_engine = procedural_engine
+        from .associative_adapter import AssociativeResidualAdapter
+
+        self.associative_adapter = AssociativeResidualAdapter()
 
         # --- Stage 1 & 2 LLM_INTERNAL Retrieval Helper (Multi-angle HyDE + Judged Delivery) ---
         self._hyde_generator = None
@@ -149,14 +152,15 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         since: datetime | None,
         until: datetime | None,
         source_session_id: str | None,
+        namespace: str | None = None,
     ) -> None:
         """Inject API-level filters into planned retrieval steps."""
-        if not (memory_types or since or until or source_session_id):
+        if not (memory_types or since or until or source_session_id or namespace):
             return
         for step in plan.steps:
             if memory_types and not step.memory_types:
                 step.memory_types = memory_types
-            if since or until or source_session_id:
+            if since or until or source_session_id or namespace:
                 time_filter = step.time_filter or {}
                 if since:
                     time_filter["since"] = since
@@ -164,6 +168,8 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     time_filter["until"] = until
                 if source_session_id:
                     time_filter["source_session_id"] = source_session_id
+                if namespace:
+                    time_filter["namespace"] = namespace
                 step.time_filter = time_filter
 
     async def _prepare_plan_and_embedding(
@@ -177,6 +183,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         until: datetime | None = None,
         user_timezone: str | None = None,
         source_session_id: str | None = None,
+        namespace: str | None = None,
     ) -> tuple[Any, list[float] | None]:
         """Classify, plan, filter, and embed the query once."""
         analysis = await self.classifier.classify(query, recent_context=recent_context)
@@ -190,6 +197,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             since=since,
             until=until,
             source_session_id=source_session_id,
+            namespace=namespace,
         )
 
         query_embedding = None
@@ -213,22 +221,44 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         until: datetime | None = None,
         user_timezone: str | None = None,
         source_session_id: str | None = None,
+        working_memory_scope_id: str | None = None,
+        namespace: str | None = None,
     ) -> MemoryPacket:
         """Retrieve relevant memories across all Whole-Brain pathways. Holistic: tenant-only."""
         import asyncio
 
+        settings = get_settings()
+        wm_exec_slice: dict[str, Any] = {}
+        conditioned_query = query
+        effective_recent_context = recent_context
+        wm_scope = working_memory_scope_id or source_session_id
+        if (
+            self.working_memory is not None
+            and getattr(settings.features, "working_memory_context_binding_enabled", True)
+            and hasattr(self.working_memory, "condition_query")
+        ):
+            try:
+                (
+                    conditioned_query,
+                    wm_recent_ctx,
+                    wm_exec_slice,
+                ) = await self.working_memory.condition_query(tenant_id, query, scope_id=wm_scope)
+                if effective_recent_context is None and wm_recent_ctx:
+                    effective_recent_context = wm_recent_ctx
+            except Exception as exc_wm:
+                _logger.debug("working_memory_condition_failed", error=str(exc_wm))
+
         plan, query_embedding = await self._prepare_plan_and_embedding(
             tenant_id,
-            query,
-            recent_context=recent_context,
+            conditioned_query,
+            recent_context=effective_recent_context,
             memory_types=memory_types,
             since=since,
             until=until,
             user_timezone=user_timezone,
             source_session_id=source_session_id,
+            namespace=namespace,
         )
-
-        settings = get_settings()
         routing_intent = "single_hop"
         is_cognitive_cue = False
         try:
@@ -252,7 +282,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     query,
                     routing_intent=routing_intent,
                     is_cognitive_cue=is_cognitive_cue,
-                    recent_context=recent_context,
+                    recent_context=effective_recent_context,
                 )
                 ce_temperature = nstate.cross_encoder_temperature
                 ppr_damping = nstate.ppr_damping
@@ -288,6 +318,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     since=since,
                     until=until,
                     source_session_id=source_session_id,
+                    namespace=namespace,
                     keep_proustian=is_cognitive_cue,
                 )
             )
@@ -300,6 +331,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     damping=ppr_damping,
                     memory_types=memory_types,
                     source_session_id=source_session_id,
+                    namespace=namespace,
                 )
             )
 
@@ -333,6 +365,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 ppr_damping=ppr_damping,
                 memory_types=memory_types,
                 source_session_id=source_session_id,
+                namespace=namespace,
             )
             for rl in hyde_result_lists:
                 if rl:
@@ -471,15 +504,48 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             raw_results, enabled=not settings.features.graph_results_in_packet
         )
 
-        if self.short_term is not None and getattr(
+        if self.working_memory is not None and getattr(
             settings.features, "working_memory_context_binding_enabled", True
         ):
-            raw_results = self._overlay_working_memory(
-                tenant_id, query, raw_results, source_session_id=source_session_id
+            raw_results = await self._overlay_working_memory(
+                tenant_id, conditioned_query, raw_results, source_session_id=wm_scope
             )
+
+        # System-1 Query-Side Associative Residual Adapter (zero-LLM cue-trigger bridging)
+        assoc_meta: dict[str, Any] = {}
+        assoc_adapter = getattr(self, "associative_adapter", None)
+        if assoc_adapter is not None and query_embedding is not None:
+            try:
+                assoc_hits, assoc_meta = await assoc_adapter.augment_and_rescore(
+                    store=getattr(self.retriever.hippocampal, "store", None),
+                    tenant_id=tenant_id,
+                    query_embedding=query_embedding,
+                    candidates=raw_results,
+                    context_filter=context_filter,
+                    namespace=namespace,
+                    source_session_id=source_session_id,
+                    memory_types=memory_types,
+                    top_k=12 if is_cognitive_cue else 8,
+                )
+                if assoc_hits:
+                    existing_r_ids = {str(r.record.id) for r in raw_results}
+                    for ah in assoc_hits:
+                        if str(ah.record.id) not in existing_r_ids:
+                            existing_r_ids.add(str(ah.record.id))
+                            raw_results.append(ah)
+            except Exception as exc_assoc:
+                _logger.debug("associative_adapter_failed", error=str(exc_assoc))
 
         # Enforce explicit caller filters across all merged pathways
         # (including facts, working-memory overlay, Conway parents, and PPR/BM25).
+        if namespace:
+            ns_tag = f"ns:{namespace}"
+            raw_results = [
+                r
+                for r in raw_results
+                if getattr(r.record, "namespace", None) == namespace
+                or ns_tag in (getattr(r.record, "context_tags", None) or [])
+            ]
         if memory_types:
             allowed_types = {
                 str(mt.value if hasattr(mt, "value") else mt).lower() for mt in memory_types
@@ -510,8 +576,9 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             raw_results = filtered_time
 
         # Rerank a wider pool so Neocortical facts/constraints never starve Hippocampal episodes,
-        # then run Stage-2 LLM_INTERNAL Judged Delivery + Reality Monitoring before slot capping.
-        wide_cap = max(max_results + 25, 45)
+        # modulated by LC-NE recommended_candidate_pool, then run Stage-2 Judged Delivery.
+        neuro_pool = int(neuro_dict.get("candidate_pool") or 45)
+        wide_cap = max(max_results + 25, neuro_pool, 45)
         wide_reranked = await self.reranker.rerank(
             raw_results, query, max_results=wide_cap, ce_temperature=ce_temperature
         )
@@ -689,7 +756,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     MemoryType.PROCEDURE,
                 ):
                     return False
-                if m.record.type == MemoryType.CONSTRAINT:
+                if m.record.type in (MemoryType.CONSTRAINT, MemoryType.GOTCHA):
                     # On Cognitive cues (or when promoted / high relevance), verbatim CONSTRAINT
                     # turns are genuine hippocampal dialogue episodes and must never be capped out.
                     return bool(
@@ -697,6 +764,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                         or meta.get("_llm_selected")
                         or meta.get("_proustian_promoted")
                         or meta.get("_hyde_promoted")
+                        or meta.get("_associative_boosted")
                         or m.relevance_score >= 0.72
                     )
                 return True
@@ -705,15 +773,15 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             constraints_pool = [
                 m
                 for m in wide_reranked
-                if m.record.type == MemoryType.CONSTRAINT
+                if m.record.type in (MemoryType.CONSTRAINT, MemoryType.GOTCHA)
                 and not _is_pure_episode(m)
-                and m.relevance_score >= 0.60
+                and m.relevance_score >= 0.58
             ]
             atomic_facts_pool = [
                 m
                 for m in wide_reranked
                 if not _is_pure_episode(m)
-                and m.record.type != MemoryType.CONSTRAINT
+                and m.record.type not in (MemoryType.CONSTRAINT, MemoryType.GOTCHA)
                 and not _is_chapter_gist_mem(m)
                 and m.relevance_score >= 0.58
             ]
@@ -724,8 +792,8 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 and not _is_raw_dialogue_dump_gist(m)
                 and m.relevance_score >= 0.62
             ]
-            c_cap = 2 if is_cognitive_cue else 1
-            f_cap = 2 if is_cognitive_cue else 4
+            c_cap = 6 if is_cognitive_cue else 4
+            f_cap = 3 if is_cognitive_cue else 4
             g_cap = 0 if is_cognitive_cue else 1
             chosen_aux = (
                 constraints_pool[:c_cap] + atomic_facts_pool[:f_cap] + chapter_gists_pool[:g_cap]
@@ -784,6 +852,27 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             if retrieval_meta is None:
                 retrieval_meta = {}
             retrieval_meta["llm_grounding"] = llm_grounding_info
+        if assoc_meta and (
+            assoc_meta.get("candidates_boosted") or assoc_meta.get("associative_hits")
+        ):
+            if retrieval_meta is None:
+                retrieval_meta = {}
+            retrieval_meta["associative_adapter"] = assoc_meta
+        if wm_exec_slice and (
+            wm_exec_slice.get("active_goals")
+            or wm_exec_slice.get("active_subtasks")
+            or wm_exec_slice.get("recent_errors")
+            or wm_exec_slice.get("recent_turns")
+        ):
+            if retrieval_meta is None:
+                retrieval_meta = {}
+            retrieval_meta["working_memory"] = {
+                "active_goals": wm_exec_slice.get("active_goals", []),
+                "active_subtasks": wm_exec_slice.get("active_subtasks", []),
+                "recent_errors": wm_exec_slice.get("recent_errors", []),
+                "active_entities": wm_exec_slice.get("active_entities", []),
+                "markdown_lines": wm_exec_slice.get("markdown_lines", []),
+            }
 
         # Attach Conway Tier-3 Persistent DMN Self-Profiles & Procedural Skill Playbooks
         dmn_lines: list[str] = []
@@ -856,7 +945,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             sufficiency=sufficiency,
         )
 
-    def _overlay_working_memory(
+    async def _overlay_working_memory(
         self,
         tenant_id: str,
         query: str,
@@ -864,8 +953,8 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         *,
         source_session_id: str | None = None,
     ) -> list[RetrievedMemory]:
-        """Overlay active Baddeley Working Memory slots with zero DB latency."""
-        if self.short_term is None or not hasattr(self.short_term, "search_working_memory"):
+        """Overlay active Baddeley Working Memory slots (hydrating Redis if cold)."""
+        if self.working_memory is None:
             return raw_results
         try:
             from uuid import uuid4
@@ -873,9 +962,16 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             from ..core.enums import MemorySource, MemoryType
             from ..core.schemas import MemoryRecord, Provenance
 
-            wm_hits = self.short_term.search_working_memory(
-                tenant_id, query, scope_id=source_session_id, top_k=3
-            )
+            if hasattr(self.working_memory, "asearch_active_chunks"):
+                wm_hits = await self.working_memory.asearch_active_chunks(
+                    tenant_id, query, scope_id=source_session_id, top_k=3
+                )
+            elif hasattr(self.working_memory, "search_active_chunks"):
+                wm_hits = self.working_memory.search_active_chunks(
+                    tenant_id, query, scope_id=source_session_id, top_k=3
+                )
+            else:
+                return raw_results
             if not wm_hits:
                 return raw_results
 
@@ -892,6 +988,11 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                         meta["_converging_sources"] = sorted(srcs)
                         meta["_coactivation_count"] = len(srcs)
                 else:
+                    src = (
+                        MemorySource.AGENT_INFERRED
+                        if chunk.source_role in ("assistant", "tool", "system")
+                        else MemorySource.USER_EXPLICIT
+                    )
                     rec = MemoryRecord(
                         id=uuid4(),
                         tenant_id=tenant_id,
@@ -902,7 +1003,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                         confidence=chunk.confidence,
                         importance=chunk.salience,
                         timestamp=chunk.timestamp,
-                        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+                        provenance=Provenance(source=src),
                         metadata={
                             **dict(chunk.metadata or {}),
                             "working_memory_overlay": True,

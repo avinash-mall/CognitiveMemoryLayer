@@ -81,6 +81,7 @@ def build_read_body(
     until: datetime | None = None,
     response_format: Literal["packet", "list", "llm_context"] = "packet",
     user_timezone: str | None = None,
+    namespace: str | None = None,
 ) -> dict[str, Any]:
     return _dump_request(
         ReadRequest,
@@ -93,6 +94,7 @@ def build_read_body(
         until=until,
         format=response_format,
         user_timezone=user_timezone,
+        namespace=namespace,
     )
 
 
@@ -105,6 +107,7 @@ def build_read_stream_body(
     since: datetime | None = None,
     until: datetime | None = None,
     user_timezone: str | None = None,
+    namespace: str | None = None,
 ) -> dict[str, Any]:
     return _dump_request(
         ReadRequest,
@@ -116,6 +119,7 @@ def build_read_stream_body(
         since=since,
         until=until,
         user_timezone=user_timezone,
+        namespace=namespace,
     )
 
 
@@ -209,12 +213,14 @@ def require_reset_confirmation(confirm: bool) -> dict[str, bool]:
 def build_consolidate_windowed_body(
     *,
     session_id: str | None = None,
+    namespace: str | None = None,
     max_episodes: int = 2000,
     use_llm: bool | None = None,
 ) -> dict[str, Any]:
     return _dump_request(
         WindowConsolidateRequest,
         session_id=session_id,
+        namespace=namespace,
         max_episodes=max_episodes,
         use_llm=use_llm,
     )

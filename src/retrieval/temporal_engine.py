@@ -76,7 +76,13 @@ class HippocampalTimeCellEngine:
         selected = anchored[:max_items]
         lines = ["## Computed Event Timeline & Calendar Deltas\n"]
         for idx, (_dt, label, spk, txt) in enumerate(selected, start=1):
-            spk_p = f"{spk}: " if spk else ""
+            t_low = txt.lstrip().lower()
+            s_low = spk.lower() if spk else ""
+            spk_p = (
+                f"{spk}: "
+                if spk and not t_low.startswith((f"{s_low}:", f"({s_low})", f"{s_low} said"))
+                else ""
+            )
             lines.append(f"{idx}. [{label}] {spk_p}{txt}\n")
 
         earliest_dt, earliest_lbl, _, _ = selected[0]

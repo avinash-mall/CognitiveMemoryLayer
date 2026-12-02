@@ -194,6 +194,7 @@ class AsyncCognitiveMemoryLayer:
         until: datetime | None = None,
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
+        namespace: str | None = None,
     ) -> ReadResponse:
         """Retrieve memories by query."""
         self._ensure_same_loop()
@@ -206,6 +207,7 @@ class AsyncCognitiveMemoryLayer:
             until=until,
             response_format=response_format,
             user_timezone=user_timezone,
+            namespace=namespace,
         )
         return ReadResponse(**(await self._transport.request("POST", "/memory/read", json=body)))
 
@@ -491,13 +493,17 @@ class AsyncCognitiveMemoryLayer:
         self,
         *,
         session_id: str | None = None,
+        namespace: str | None = None,
         max_episodes: int = 2000,
         use_llm: bool | None = None,
     ) -> WindowConsolidateResponse:
         """Run Windowed Micro-Sleep Consolidation (Hyperedges, Proustian Cues, Conway, DMN)."""
         self._ensure_same_loop()
         body = ep.build_consolidate_windowed_body(
-            session_id=session_id, max_episodes=max_episodes, use_llm=use_llm
+            session_id=session_id,
+            namespace=namespace,
+            max_episodes=max_episodes,
+            use_llm=use_llm,
         )
         return WindowConsolidateResponse(
             **(await self._transport.request("POST", "/memory/consolidate_windowed", json=body))
@@ -1207,6 +1213,7 @@ class AsyncNamespacedClient:
         )
 
     async def read(self, query: str, **kwargs: Any) -> ReadResponse:
+        kwargs.setdefault("namespace", self._namespace)
         return await self._parent.read(query, **kwargs)
 
     async def search(self, query: str, **kwargs: Any) -> ReadResponse:
@@ -1240,6 +1247,7 @@ class AsyncNamespacedClient:
         return await self._parent.get_context(query, **kwargs)
 
     async def consolidate_windowed(self, **kwargs: Any) -> WindowConsolidateResponse:
+        kwargs.setdefault("namespace", self._namespace)
         return await self._parent.consolidate_windowed(**kwargs)
 
     async def feedback(self, outcome_reward: float, **kwargs: Any) -> FeedbackResponse:

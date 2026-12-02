@@ -68,6 +68,8 @@ _ALLOWED_MEMORY_TYPES = frozenset(
         "knowledge",
         "observation",
         "plan",
+        "state_transition",
+        "gotcha",
     }
 )
 
@@ -133,20 +135,18 @@ EXCLUDE from entities and relations: system prompts, role instructions (e.g. "Yo
 - "object" (string)
 - "confidence" (float 0.0-1.0)
 
-**constraints**: array of objects with constraint_type, subject, description, scope, confidence
+**constraints**: array of objects with constraint_type ("causal"|"state"|"goal"|"value"|"policy"|"preference"), subject, description, scope, confidence
 **facts**: array of objects with key (format: user:{{category}}:{{predicate}}), category, predicate, value, confidence, and optionally valid_from / valid_to — ISO dates (YYYY-MM-DD) bounding when the fact *held*, not when it was said. Set valid_to only when the text says the fact stopped being true ("I was vegetarian until June 2024" -> valid_to 2024-06-30; "I stopped running in 2023" -> valid_to 2023-12-31). Set valid_from when the text says when it started ("I've been vegan since March 2022" -> valid_from 2022-03-01). Omit both when the text gives no such bound.
 **salience**: float 0.0-1.0
 **importance**: float 0.0-1.0
-**memory_type**: string — MUST be one of: episodic_event, semantic_fact, preference, task_state, procedure, constraint, hypothesis, conversation, message, tool_result, reasoning_step, scratch, knowledge, observation, plan. Classify by content: preferences/likes -> preference; rules/policies/never-do -> constraint; factual statements -> semantic_fact; events/what happened -> episodic_event; instructions/how-to -> procedure; uncertain inferences -> hypothesis; task progress -> task_state; etc.
+**memory_type**: string — MUST be one of: episodic_event, semantic_fact, preference, task_state, procedure, constraint, hypothesis, conversation, message, tool_result, reasoning_step, scratch, knowledge, observation, plan, state_transition, gotcha. Classify by content: preferences/likes -> preference; rules/policies/never-do -> constraint; environment failure traps/dead-ends -> gotcha; action->state outcomes -> state_transition; factual statements -> semantic_fact; events/what happened -> episodic_event; instructions/how-to -> procedure; uncertain inferences -> hypothesis; task progress -> task_state; etc.
 **confidence**: float 0.0-1.0 — how certain is this information (explicit vs inferred)
 **context_tags**: optional array of strings, e.g. ["personal","dietary","work"] — categorize the content
 **decay_rate**: optional float 0.01-0.5 — how fast to forget (0.01=stable, 0.1=medium, 0.5=ephemeral); omit for default 0.01
 **pii_spans**: optional array of objects with start, end, pii_type - only if PII detected
-**contains_secrets**: optional boolean
 **speaker**: optional string — who stated this ("user", "assistant", or a named person)
-**causal_chain**: optional string — if this fact was caused by another event, describe the causal link (e.g. "cousin's diabetes diagnosis → user cut sugary drinks")
-**event_date**: optional string — if a time reference is mentioned, resolve to ISO date (YYYY-MM-DD). Convert relative references ("yesterday", "last week") using the session date if available.
-**prospective_implications**: optional array of 2-4 strings — future scenarios where this memory would be relevant to a future query or decision. Focus on behavioral constraints, recommendations, and implicit needs. Example: for "I cut sugary drinks", generate ["Dietary recommendations should exclude high-sugar options", "User avoids sugary beverages for health reasons"]
+**causal_chain**: optional string — if this fact was caused by another event, describe the causal link (e.g. "cousin's diabetes diagnosis -> user cut sugary drinks")
+**event_date**: optional string — if a time reference is mentioned, resolve to ISO date (YYYY-MM-DD). Convert relative references ("yesterday", "last week") using the session date if available.{prospective_schema}
 
 ### Few-shot example
 Input: "I live in Paris and work at Google. My friend Anna prefers Italian food."
@@ -208,11 +208,21 @@ class UnifiedWritePathExtractor:
 
     def __init__(self, llm_client: LLMClient) -> None:
         self._llm = llm_client
+        self.llm_client = llm_client
 
     @staticmethod
     def _default_result(chunk: SemanticChunk) -> UnifiedExtractionResult:
         salience = getattr(chunk, "salience", 0.5) or 0.5
         return UnifiedExtractionResult(salience=salience, importance=0.5)
+
+    @staticmethod
+    def _prospective_enabled() -> bool:
+        try:
+            from ..core.config import get_settings
+
+            return bool(get_settings().features.prospective_indexing_enabled)
+        except Exception:
+            return False
 
     async def extract(self, chunk: SemanticChunk) -> UnifiedExtractionResult:
         """Extract constraints, facts, salience, importance, and optionally PII in one LLM call."""
@@ -222,8 +232,18 @@ class UnifiedWritePathExtractor:
 
         chunk_type = getattr(chunk, "chunk_type", None)
         chunk_type_str = str(chunk_type) if chunk_type else "statement"
+        prospective_schema = (
+            "\n**prospective_implications**: optional array of 2-4 strings — future scenarios where "
+            "this memory would be relevant to a future query or decision."
+            if self._prospective_enabled()
+            else ""
+        )
 
-        prompt = _UNIFIED_PROMPT.format(text=text.strip(), chunk_type=chunk_type_str)
+        prompt = _UNIFIED_PROMPT.format(
+            text=text.strip(),
+            chunk_type=chunk_type_str,
+            prospective_schema=prospective_schema,
+        )
         try:
             raw = await self._llm.complete_json(prompt, temperature=0.0)
         except Exception as exc:
@@ -253,6 +273,11 @@ class UnifiedWritePathExtractor:
             f"[{i}] (chunk_type: {getattr(c, 'chunk_type', 'statement')})\n{getattr(c, 'text', '').strip()}"
             for i, c in enumerate(chunks)
         )
+        prospective_line = (
+            '- "prospective_implications": optional array of 2-4 future scenario strings\n'
+            if self._prospective_enabled()
+            else ""
+        )
         batch_prompt = (
             "### Task\n"
             "Analyze each numbered text chunk from a user conversation. Extract structured information.\n"
@@ -260,12 +285,14 @@ class UnifiedWritePathExtractor:
             "### Schema per chunk\n"
             '- "entities": array of {text, normalized, type} where type is PERSON|LOCATION|ORGANIZATION|DATE|TIME|MONEY|PRODUCT|EVENT|CONCEPT|PREFERENCE|ATTRIBUTE\n'
             '- "relations": array of {subject, predicate, object, confidence}; predicate in snake_case\n'
-            '- "constraints": array of {constraint_type, subject, description, scope[], confidence}\n'
-            '- "facts": array of {key, category, predicate, value, confidence} (key MUST be user:{{category}}:{{predicate}})\n'
+            '- "constraints": array of {constraint_type ("causal"|"state"|"goal"|"value"|"policy"|"preference"), subject, description, scope[], confidence}\n'
+            '- "facts": array of {key, category, predicate, value, confidence, valid_from?, valid_to?} (key MUST be user:{{category}}:{{predicate}}; valid_from/valid_to ISO YYYY-MM-DD when bounded)\n'
             "- salience, importance: float 0-1\n"
-            '- "memory_type": string - one of episodic_event, semantic_fact, preference, task_state, procedure, constraint, hypothesis, conversation, message, tool_result, reasoning_step, scratch, knowledge, observation, plan\n'
+            '- "memory_type": string - one of episodic_event, semantic_fact, preference, task_state, procedure, constraint, hypothesis, conversation, message, tool_result, reasoning_step, scratch, knowledge, observation, plan, state_transition, gotcha\n'
             "- confidence: float 0-1; context_tags: optional array of strings; decay_rate: optional float 0.01-0.5\n"
-            "- pii_spans: array of {start, end, pii_type} if any; contains_secrets: bool\n\n"
+            '- "speaker": optional string; "causal_chain": optional string ("cause -> effect"); "event_date": optional ISO YYYY-MM-DD\n'
+            + prospective_line
+            + "- pii_spans: array of {start, end, pii_type} if any\n\n"
             + sections
             + "\n\nReturn a JSON object mapping each index (string key) to its result.\n"
             "Return ONLY valid JSON, no markdown or explanation."
@@ -442,6 +469,19 @@ class UnifiedWritePathExtractor:
         raw_causal = data.get("causal_chain")
         if isinstance(raw_causal, str) and raw_causal.strip():
             causal_chain = raw_causal.strip()
+            for sep in ("→", "->"):
+                if sep in causal_chain:
+                    parts = [p.strip() for p in causal_chain.split(sep, 1)]
+                    if len(parts) == 2 and parts[0] and parts[1]:
+                        relations.append(
+                            Relation(
+                                subject=parts[0][:80],
+                                predicate="CAUSED",
+                                object=parts[1][:80],
+                                confidence=0.85,
+                            )
+                        )
+                    break
 
         event_date: str | None = None
         raw_event_date = data.get("event_date")

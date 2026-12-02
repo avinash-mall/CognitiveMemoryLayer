@@ -320,18 +320,25 @@ class NeocorticalStore:
 
     async def _sync_fact_to_graph(self, tenant_id: str, fact: SemanticFact) -> None:
         """Sync a fact to the knowledge graph as a relation. Partition by tenant."""
-        # Use the category (e.g. VALUE, PREFERENCE) as the Neo4j relationship type —
-        # fact.predicate is a hash fragment that can contain colons and fails validation.
         rel_type = fact.category.value.upper()
+        props: dict[str, Any] = {
+            "confidence": fact.confidence,
+            "fact_id": fact.id,
+            "predicate": fact.predicate,
+            "is_current": bool(fact.is_current),
+            "evidence_ids": list(fact.evidence_ids or []),
+        }
+        if fact.valid_to is not None:
+            props["valid_to"] = (
+                fact.valid_to.isoformat()
+                if hasattr(fact.valid_to, "isoformat")
+                else str(fact.valid_to)
+            )
         await self.graph.merge_edge(
             tenant_id,
             tenant_id,
             subject=fact.subject,
             predicate=rel_type,
             object=str(fact.value),
-            properties={
-                "confidence": fact.confidence,
-                "fact_id": fact.id,
-                "predicate": fact.predicate,
-            },
+            properties=props,
         )

@@ -13,7 +13,7 @@ from ..utils.logging_config import get_logger
 if TYPE_CHECKING:
     from .hippocampal.store import HippocampalStore
     from .neocortical.store import NeocorticalStore
-    from .short_term import ShortTermMemory
+    from .working.manager import WorkingMemoryManager
 
 logger = get_logger(__name__)
 
@@ -46,9 +46,30 @@ class WritePathConfig:
 class WritePipelineMixin:
     """Write-path phase methods mixed into MemoryOrchestrator."""
 
-    short_term: ShortTermMemory
+    working_memory: WorkingMemoryManager
     hippocampal: HippocampalStore
     neocortical: NeocorticalStore
+
+    @staticmethod
+    def _resolve_turn_role(
+        context_tags: list[str] | None,
+        metadata: dict[str, Any] | None,
+        memory_type: Any | None,
+    ) -> str:
+        meta = metadata or {}
+        for k in ("source_role", "role"):
+            val = meta.get(k)
+            if isinstance(val, str) and val.strip():
+                return val.strip().lower()
+        tags = {str(t).lower() for t in (context_tags or []) if t}
+        if "assistant_response" in tags or "assistant" in tags:
+            return "assistant"
+        mtype_str = str(getattr(memory_type, "value", memory_type) or "").lower()
+        if mtype_str == "tool_result" or "tool" in tags:
+            return "tool"
+        if "system" in tags:
+            return "system"
+        return "user"
 
     async def _phase_ingest(
         self,
@@ -57,17 +78,25 @@ class WritePipelineMixin:
         session_id: str | None,
         turn_id: str | None,
         timestamp: datetime | None,
+        role: str = "user",
     ) -> list:
-        """STM ingestion: return chunks for encoding."""
-        stm_result = await self.short_term.ingest_turn(
+        """Working-memory pre-gate chunking + read-only coreference preview."""
+        import hashlib
+
+        eff_turn_id = turn_id
+        if not eff_turn_id and content:
+            digest = hashlib.sha256(
+                f"{tenant_id}:{session_id or ''}:{content[:256]}".encode()
+            ).hexdigest()[:10]
+            eff_turn_id = f"turn_{digest}"
+        return await self.working_memory.chunk_for_encoding(
             tenant_id=tenant_id,
             scope_id=session_id or tenant_id,
             text=content,
-            turn_id=turn_id,
-            role="user",
+            turn_id=eff_turn_id,
+            role=role,
             timestamp=timestamp,
         )
-        return stm_result.get("chunks_for_encoding", [])
 
     async def _phase_unified_extraction(self, chunks: list, wpc: WritePathConfig) -> list | None:
         """Run unified extractor when LLM path enabled (with optional Thalamic Surprise Triage)."""
@@ -109,6 +138,8 @@ class WritePipelineMixin:
         chunks: list,
         unified_results: list | None,
         wpc: WritePathConfig,
+        *,
+        fast_only: bool = False,
     ) -> None:
         """Deactivate previous episodic constraints by fact key (supersession)."""
         if not wpc.constraint_extraction or not chunks:
@@ -147,8 +178,9 @@ class WritePipelineMixin:
             "causal": FactCategory.CAUSAL,
             "policy": FactCategory.POLICY,
         }
-        llm_client = getattr(
-            getattr(self.hippocampal, "unified_extractor", None), "llm_client", None
+        ue = getattr(self.hippocampal, "unified_extractor", None)
+        llm_client = (
+            None if fast_only else (getattr(ue, "llm_client", None) or getattr(ue, "_llm", None))
         )
         for nc in new_constraints:
             cat = cat_map.get((nc.constraint_type or "").lower())
@@ -169,7 +201,10 @@ class WritePipelineMixin:
                         scope=getattr(old, "context_tags", None) or [],
                     )
                     if await ConstraintExtractor.detect_supersession(
-                        old_obj, nc, llm_client=llm_client
+                        old_obj,
+                        nc,
+                        llm_client=llm_client,
+                        allow_heuristic=True,
                     ):
                         await self.neocortical.facts.invalidate_fact(
                             tenant_id, old.key, reason="superseded"
@@ -257,14 +292,18 @@ class WritePipelineMixin:
 
             if all_fact_pairs:
 
-                async def _store_one(fact: Any, evidence: list[str]) -> None:
+                async def _store_one(fact: Any, evidence: list[str], ns_tag: str | None) -> None:
                     try:
+                        ftags = list(getattr(fact, "context_tags", None) or [])
+                        if ns_tag and ns_tag not in ftags:
+                            ftags.append(ns_tag)
                         await self.neocortical.store_fact(
                             tenant_id=tenant_id,
                             key=fact.key,
                             value=fact.value,
                             confidence=fact.confidence,
                             evidence_ids=evidence,
+                            context_tags=ftags or None,
                             valid_from=getattr(fact, "valid_from", None) or timestamp,
                             valid_to=getattr(fact, "valid_to", None),
                         )
@@ -275,7 +314,9 @@ class WritePipelineMixin:
                             exc_info=True,
                         )
 
-                await asyncio.gather(*[_store_one(f, e) for f, e in all_fact_pairs])
+                rec_ns = getattr(stored[0], "namespace", None) if stored else None
+                ns_marker = f"ns:{rec_ns}" if rec_ns else None
+                await asyncio.gather(*[_store_one(f, e, ns_marker) for f, e in all_fact_pairs])
         except Exception:
             logger.warning("write_time_facts_skipped", exc_info=True)
 
@@ -315,16 +356,20 @@ class WritePipelineMixin:
                         constraint_pairs.append((constraint, fact_key, evidence_c))
 
             if constraint_pairs:
+                rec_ns_c = getattr(stored[0], "namespace", None) if stored else None
 
                 async def _store_constraint(c: Any, fk: str, ev: list[str]) -> bool:
                     try:
+                        ctags = list(c.scope or [])
+                        if rec_ns_c and f"ns:{rec_ns_c}" not in ctags:
+                            ctags.append(f"ns:{rec_ns_c}")
                         await self.neocortical.store_fact(
                             tenant_id=tenant_id,
                             key=fk,
                             value=c.description,
                             confidence=c.confidence,
                             evidence_ids=ev,
-                            context_tags=c.scope,
+                            context_tags=ctags,
                             valid_from=timestamp,
                         )
                         return True

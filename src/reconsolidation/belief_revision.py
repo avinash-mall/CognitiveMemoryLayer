@@ -84,18 +84,10 @@ class BeliefRevisionEngine:
             ctype = self._extract_constraint_type(old_memory)
 
         if conflict.conflict_type == ConflictType.TEMPORAL_CHANGE:
-            if ctype in self._VOLATILE_CONSTRAINT_TYPES:
-                return self._plan_time_slice(
-                    old_memory, conflict, new_info_type, tenant_id, evidence_id
-                )
             return self._plan_time_slice(
                 old_memory, conflict, new_info_type, tenant_id, evidence_id
             )
         if conflict.conflict_type == ConflictType.CORRECTION:
-            if ctype in self._STABLE_CONSTRAINT_TYPES:
-                return self._plan_correction(
-                    old_memory, conflict, new_info_type, tenant_id, evidence_id
-                )
             return self._plan_correction(
                 old_memory, conflict, new_info_type, tenant_id, evidence_id
             )
@@ -187,11 +179,14 @@ class BeliefRevisionEngine:
                         tenant_id=tenant_id,
                         context_tags=old_memory.context_tags,
                         source_session_id=old_memory.source_session_id,
+                        namespace=old_memory.namespace,
                         type=new_type,
                         text=conflict.new_statement,
                         key=old_memory.key,
                         confidence=conflict.confidence,
                         importance=old_memory.importance,
+                        valid_from=now,
+                        supersedes_id=old_memory.id,
                         provenance=Provenance(
                             source=MemorySource.RECONSOLIDATION,
                             evidence_refs=[evidence_id] if evidence_id else [],
@@ -255,16 +250,23 @@ class BeliefRevisionEngine:
                         tenant_id=tenant_id,
                         context_tags=old_memory.context_tags,
                         source_session_id=old_memory.source_session_id,
+                        namespace=old_memory.namespace,
                         type=new_type,
                         text=conflict.new_statement,
                         key=old_memory.key,
                         confidence=0.95,
                         importance=old_memory.importance,
+                        valid_from=now,
+                        supersedes_id=old_memory.id,
                         provenance=Provenance(
                             source=MemorySource.USER_CONFIRMED,
                             evidence_refs=[evidence_id] if evidence_id else [],
                         ),
-                        metadata={"corrects": str(old_memory.id)},
+                        metadata={
+                            "corrects": str(old_memory.id),
+                            "supersedes": str(old_memory.id),
+                            "revision_type": "correction",
+                        },
                     ),
                     reason="Adding user's corrected information",
                 ),
@@ -310,6 +312,7 @@ class BeliefRevisionEngine:
                         tenant_id=tenant_id,
                         context_tags=old_memory.context_tags,
                         source_session_id=old_memory.source_session_id,
+                        namespace=old_memory.namespace,
                         type=MemoryType.HYPOTHESIS,
                         text=conflict.new_statement,
                         confidence=max(0.3, new_confidence - 0.2),
@@ -357,6 +360,7 @@ class BeliefRevisionEngine:
                         tenant_id=tenant_id,
                         context_tags=old_memory.context_tags,
                         source_session_id=old_memory.source_session_id,
+                        namespace=old_memory.namespace,
                         type=new_type,
                         text=conflict.new_statement,
                         confidence=conflict.confidence,
@@ -394,6 +398,7 @@ class BeliefRevisionEngine:
                         tenant_id=tenant_id,
                         context_tags=old_memory.context_tags,
                         source_session_id=old_memory.source_session_id,
+                        namespace=old_memory.namespace,
                         type=MemoryType.HYPOTHESIS,
                         text=conflict.new_statement,
                         confidence=min(0.5, conflict.confidence),

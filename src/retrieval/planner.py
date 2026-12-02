@@ -121,7 +121,21 @@ class RetrievalPlanner:
                     priority=0,
                 )
             )
-            parallel_groups = [[0, 1, 2]] if len(steps) == 3 else [[0, 1]]
+            steps.append(
+                RetrievalStep(
+                    source=RetrievalSource.CONSTRAINTS,
+                    query=analysis.original_query,
+                    top_k=6,
+                    priority=1,
+                    constraint_categories=analysis.constraint_dimensions
+                    or (
+                        ["goal", "state", "value", "causal", "policy"]
+                        if analysis.is_decision_query
+                        else []
+                    ),
+                )
+            )
+            parallel_groups = [list(range(len(steps)))]
 
         elif analysis.intent == QueryIntent.TEMPORAL_QUERY:
             time_filter = self._build_time_filter(analysis)

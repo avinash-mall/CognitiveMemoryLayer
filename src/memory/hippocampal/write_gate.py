@@ -61,8 +61,12 @@ class WriteGateConfig:
             self.secret_patterns = [
                 r"password\s*[:=]\s*\S+",
                 r"api[_-]?key\s*[:=]\s*\S+",
-                r"secret\s*[:=]\s*\S+",
-                r"token\s*[:=]\s*\S+",
+                r"\b(?:api[_-]?secret|client[_-]?secret|secret[_-]?key|jwt[_-]?secret)\s*[:=]\s*\S+",
+                r"\bsecret\s*=\s*\S+",
+                r"\bsecret\s*:\s*['\"]?[A-Za-z0-9_\-\./+=]{14,}",
+                r"\b(?:access[_-]?token|auth[_-]?token|bearer[_-]?token|refresh[_-]?token|api[_-]?token)\s*[:=]\s*\S+",
+                r"\btoken\s*=\s*\S+",
+                r"\btoken\s*:\s*['\"]?[A-Za-z0-9_\-\./+=]{14,}",
             ]
 
 
@@ -188,6 +192,56 @@ class WriteGate:
             return False
         return any(pattern.search(text) for pattern in self._pii_patterns)
 
+    _STATE_SHIFT_MARKERS: tuple[str, ...] = (
+        "no longer",
+        "anymore",
+        "stopped",
+        "quit",
+        "started",
+        "switched",
+        "moved to",
+        "changed my",
+        "used to",
+        "actually",
+        "instead",
+        "ever since",
+        "since my",
+        "since the",
+        "recovering from",
+    )
+
+    _SUBTLE_CUE_PATTERNS: tuple[re.Pattern[str], ...] = (
+        re.compile(
+            r"\b(?:ever since|because of|due to|after my|since my|made me|learned the hard way|"
+            r"allergic|intolerant|scared of|afraid of|terrified of|regret|traumatized)\b",
+            re.I,
+        ),
+        re.compile(
+            r"\b(?:no longer|stopped\s+\w+ing|quit\s+\w+ing|used to\s+\w+|switched to|"
+            r"recovering from|injured my|on a strict|taking a break from)\b",
+            re.I,
+        ),
+        re.compile(
+            r"\b(?:saving up for|working toward|preparing for|training for|studying for|"
+            r"hoping to|planning to|my goal is|aiming to)\b",
+            re.I,
+        ),
+        re.compile(
+            r"\b(?:i value|important to me|believe in|prioriti[sz]e|non-negotiable|"
+            r"personal rule|promised myself|vowed to|refuse to)\b",
+            re.I,
+        ),
+    )
+
+    @classmethod
+    def _has_implicit_constraint_or_shift(cls, text: str) -> bool:
+        if not text:
+            return False
+        lower = text.lower()
+        if any(m in lower for m in cls._STATE_SHIFT_MARKERS):
+            return True
+        return any(p.search(text) for p in cls._SUBTLE_CUE_PATTERNS)
+
     def _predict_importance(
         self,
         chunk: SemanticChunk,
@@ -195,8 +249,12 @@ class WriteGate:
         effective_chunk_type: ChunkType | None = None,
     ) -> float:
         _ = context, effective_chunk_type
-        # Upstream STM salience is the importance signal when no LLM result exists.
-        return max(0.0, min(1.0, chunk.salience))
+        # Upstream chunk salience is the baseline importance signal; subtle causal/state/goal/value
+        # disclosures phrased as casual statements get a floor so default thresholds never drop them.
+        base = max(0.0, min(1.0, chunk.salience))
+        if base >= 0.35 and self._has_implicit_constraint_or_shift(chunk.text):
+            return max(base, 0.58)
+        return base
 
     def _compute_novelty(
         self,
@@ -211,8 +269,20 @@ class WriteGate:
         if not existing_memories:
             return 1.0
 
-        # ponytail: Jaccard word-overlap novelty; the gate only sees texts today —
-        # to upgrade to embedding-cosine, return embeddings from scan_texts_for_gate.
+        has_cue_or_shift = self._has_implicit_constraint_or_shift(chunk.text)
+        polarity_tokens = {
+            "not",
+            "never",
+            "no",
+            "stopped",
+            "quit",
+            "anymore",
+            "instead",
+            "used",
+            "switched",
+            "former",
+            "now",
+        }
         chunk_words = set(chunk_text_lower.split())
         for mem in existing_memories:
             mem_text = (mem.get("text") or "").lower().strip()
@@ -222,8 +292,13 @@ class WriteGate:
             if chunk_words and mem_words:
                 overlap = len(chunk_words & mem_words) / len(chunk_words | mem_words)
                 if overlap > 0.8:
+                    # Never suppress polarity/state-shift updates ("I eat shellfish" -> "I no longer eat shellfish")
+                    if has_cue_or_shift or ((chunk_words ^ mem_words) & polarity_tokens):
+                        return 0.6
                     return 0.2
                 if overlap > 0.5:
+                    if has_cue_or_shift:
+                        return 0.7
                     return 0.5
         return 1.0
 
@@ -323,4 +398,6 @@ _MEMORY_TYPE_TO_CHUNK_TYPE: dict[str, ChunkType] = {
     "procedure": ChunkType.INSTRUCTION,
     "conversation": ChunkType.EVENT,
     "message": ChunkType.EVENT,
+    "state_transition": ChunkType.EVENT,
+    "gotcha": ChunkType.CONSTRAINT,
 }

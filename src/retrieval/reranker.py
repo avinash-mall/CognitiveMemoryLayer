@@ -10,8 +10,8 @@ from ..utils.retention import retention
 from ..utils.similarity import jaccard, word_set
 
 # Recency weights by memory type stability
-_STABLE_TYPES = {MemoryType.CONSTRAINT}
-_STABLE_CONSTRAINT_TYPES = {"value", "policy", "identity"}
+_STABLE_TYPES = {MemoryType.CONSTRAINT, MemoryType.GOTCHA}
+_STABLE_CONSTRAINT_TYPES = {"value", "policy", "identity", "causal", "gotcha"}
 _SEMI_STABLE_CONSTRAINT_TYPES = {"state", "goal"}
 
 
@@ -130,9 +130,11 @@ class MemoryReranker:
                             meta.get("_proustian_promoted")
                             or meta.get("_hyde_promoted")
                             or meta.get("_llm_selected")
+                            or meta.get("_associative_boosted")
+                            or mem.record.type in _STABLE_TYPES
                             or mem.retrieval_source in ("temporal_contiguity", "contiguity")
                         ):
-                            # Protect indirect cues & contiguity neighbours from literal-match drop
+                            # Protect indirect cues, stable constraints & contiguity neighbours from literal-match drop
                             base_scores[idx_pos] = max(base_scores[idx_pos], blended)
                         else:
                             # Soft floor so strong vector/BM25/PPR recall is re-ordered, never zeroed
@@ -146,12 +148,25 @@ class MemoryReranker:
 
         # Calibrated constraint boost: preserves TestRerankerConstraintWeights ordering on
         # small/comparable sets while preventing off-topic [Value]/[State] turns from dominating
-        # the top of every factual packet when Cross-Encoder scores them near zero.
+        # the top of every factual packet when both Cross-Encoder and associative relevance are low.
         for idx, mem in enumerate(memories):
-            if mem.record.type == MemoryType.CONSTRAINT:
+            if mem.record.type in _STABLE_TYPES:
+                meta_c = mem.record.metadata or {}
+                is_promoted_c = bool(
+                    meta_c.get("_proustian_promoted")
+                    or meta_c.get("_hyde_promoted")
+                    or meta_c.get("_llm_selected")
+                    or meta_c.get("_associative_boosted")
+                )
                 ce_val = breakdowns[idx].get("cross_encoder")
-                if (len(memories) > 6 and ce_val is not None and ce_val < 0.15) or (
-                    mem.retrieval_source == "constraints" and mem.relevance_score < 0.62
+                if not is_promoted_c and (
+                    (
+                        len(memories) > 6
+                        and ce_val is not None
+                        and ce_val < 0.10
+                        and mem.relevance_score < 0.68
+                    )
+                    or (mem.retrieval_source == "constraints" and mem.relevance_score < 0.60)
                 ):
                     boost = 0.0
                 else:
@@ -349,31 +364,6 @@ class MemoryReranker:
             "base_score": score,
             "notes": notes,
         }
-
-    def _apply_diversity(
-        self,
-        scored: list[tuple[float, RetrievedMemory]],
-        max_results: int,
-    ) -> list[tuple[float, RetrievedMemory]]:
-        """Apply MMR-style diversity selection."""
-        if len(scored) <= max_results:
-            return scored
-        selected: list[tuple[float, RetrievedMemory]] = []
-        candidates = list(scored)
-        while len(selected) < max_results and candidates:
-            if not selected:
-                selected.append(candidates.pop(0))
-            else:
-                best_idx = 0
-                best_mmr = float("-inf")
-                for i, (score, mem) in enumerate(candidates):
-                    max_sim = max(jaccard(mem.record.text, s[1].record.text) for s in selected)
-                    mmr = score - self.config.diversity_threshold * max_sim
-                    if mmr > best_mmr:
-                        best_mmr = mmr
-                        best_idx = i
-                selected.append(candidates.pop(best_idx))
-        return selected
 
     def _apply_diversity_with_indices(
         self,

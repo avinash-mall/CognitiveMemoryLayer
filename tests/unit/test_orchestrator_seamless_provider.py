@@ -225,7 +225,7 @@ class TestMemoryOrchestrator:
     def mock_dependencies(self):
         """Create mocked dependencies for orchestrator."""
         deps = {
-            "short_term": MagicMock(),
+            "working_memory": MagicMock(),
             "hippocampal": MagicMock(),
             "neocortical": MagicMock(),
             "retriever": MagicMock(),
@@ -235,14 +235,21 @@ class TestMemoryOrchestrator:
         }
 
         # Setup async mocks
-        deps["short_term"].ingest_turn = AsyncMock(
+        deps["working_memory"].chunk_for_encoding = AsyncMock(return_value=[])
+        deps["working_memory"].record_stored_records = AsyncMock(return_value=None)
+        deps["working_memory"].get_executive_slice = AsyncMock(
             return_value={
-                "tokens_buffered": 10,
-                "chunks_created": 1,
-                "all_chunks": [],
-                "chunks_for_encoding": [],
+                "recent_turns": [],
+                "active_goals": [],
+                "active_subtasks": [],
+                "recent_errors": [],
+                "active_entities": [],
+                "current_topic": None,
+                "recent_context": None,
+                "markdown_lines": [],
             }
         )
+        deps["working_memory"].clear_tenant = AsyncMock(return_value=0)
         deps["hippocampal"].unified_extractor = None
         deps["hippocampal"].encode_batch = AsyncMock(return_value=([], None, [], []))
         # Setup store mock for update operations and scan (used by get_session_context)
@@ -270,27 +277,21 @@ class TestMemoryOrchestrator:
 
     @pytest.mark.asyncio
     async def test_write_ingests_turn(self, orchestrator, mock_dependencies):
-        """Test that write calls short_term.ingest_turn."""
+        """Test that write calls working_memory.chunk_for_encoding."""
         result = await orchestrator.write(
             tenant_id="t1",
             content="I like pizza",
             session_id="s1",
         )
 
-        mock_dependencies["short_term"].ingest_turn.assert_called_once()
+        mock_dependencies["working_memory"].chunk_for_encoding.assert_called_once()
         assert "chunks_created" in result
 
     @pytest.mark.asyncio
     async def test_write_stores_via_hippocampal(self, orchestrator, mock_dependencies):
         """Test that write calls hippocampal.encode_batch when chunks exist."""
-        # Setup to return chunks for encoding (real SemanticChunk for constraint extractor)
-        mock_dependencies["short_term"].ingest_turn = AsyncMock(
-            return_value={
-                "tokens_buffered": 10,
-                "chunks_created": 1,
-                "all_chunks": [],
-                "chunks_for_encoding": [_make_semantic_chunk("Important information")],
-            }
+        mock_dependencies["working_memory"].chunk_for_encoding = AsyncMock(
+            return_value=[_make_semantic_chunk("Important information")]
         )
 
         await orchestrator.write(
@@ -360,14 +361,9 @@ class TestMemoryOrchestrator:
         stored_record.entities = [entity]
         stored_record.relations = [relation]
 
-        # STM returns chunks so encode_batch is invoked (real chunk for constraint extractor)
-        mock_dependencies["short_term"].ingest_turn = AsyncMock(
-            return_value={
-                "tokens_buffered": 10,
-                "chunks_created": 1,
-                "all_chunks": [],
-                "chunks_for_encoding": [_make_semantic_chunk("I live in Paris")],
-            }
+        # Working memory returns chunks so encode_batch is invoked
+        mock_dependencies["working_memory"].chunk_for_encoding = AsyncMock(
+            return_value=[_make_semantic_chunk("I live in Paris")]
         )
         mock_dependencies["hippocampal"].encode_batch = AsyncMock(
             return_value=([stored_record], None, [], [])
@@ -408,13 +404,8 @@ class TestMemoryOrchestrator:
         stored_record.entities = [entity]
         stored_record.relations = []
 
-        mock_dependencies["short_term"].ingest_turn = AsyncMock(
-            return_value={
-                "tokens_buffered": 5,
-                "chunks_created": 1,
-                "all_chunks": [],
-                "chunks_for_encoding": [_make_semantic_chunk("I visited Berlin")],
-            }
+        mock_dependencies["working_memory"].chunk_for_encoding = AsyncMock(
+            return_value=[_make_semantic_chunk("I visited Berlin")]
         )
         mock_dependencies["hippocampal"].encode_batch = AsyncMock(
             return_value=([stored_record], None, [], [])
@@ -442,13 +433,8 @@ class TestMemoryOrchestrator:
         stored_record.entities = []
         stored_record.relations = [relation]
 
-        mock_dependencies["short_term"].ingest_turn = AsyncMock(
-            return_value={
-                "tokens_buffered": 5,
-                "chunks_created": 1,
-                "all_chunks": [],
-                "chunks_for_encoding": [_make_semantic_chunk("I work at ACME")],
-            }
+        mock_dependencies["working_memory"].chunk_for_encoding = AsyncMock(
+            return_value=[_make_semantic_chunk("I work at ACME")]
         )
         mock_dependencies["hippocampal"].encode_batch = AsyncMock(
             return_value=([stored_record], None, [], [])
@@ -475,13 +461,8 @@ class TestMemoryOrchestrator:
         stored_record.entities = []
         stored_record.relations = []
 
-        mock_dependencies["short_term"].ingest_turn = AsyncMock(
-            return_value={
-                "tokens_buffered": 5,
-                "chunks_created": 1,
-                "all_chunks": [],
-                "chunks_for_encoding": [_make_semantic_chunk("Hello world")],
-            }
+        mock_dependencies["working_memory"].chunk_for_encoding = AsyncMock(
+            return_value=[_make_semantic_chunk("Hello world")]
         )
         mock_dependencies["hippocampal"].encode_batch = AsyncMock(
             return_value=([stored_record], None, [], [])
@@ -514,13 +495,8 @@ class TestMemoryOrchestrator:
 
         gate_result = {"decision": "store", "reason": "significant"}
 
-        mock_dependencies["short_term"].ingest_turn = AsyncMock(
-            return_value={
-                "tokens_buffered": 5,
-                "chunks_created": 1,
-                "all_chunks": [],
-                "chunks_for_encoding": [_make_semantic_chunk("I traveled to Tokyo")],
-            }
+        mock_dependencies["working_memory"].chunk_for_encoding = AsyncMock(
+            return_value=[_make_semantic_chunk("I traveled to Tokyo")]
         )
         mock_dependencies["hippocampal"].encode_batch = AsyncMock(
             return_value=([stored_record], [gate_result], [], [])

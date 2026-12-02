@@ -18,6 +18,8 @@ class RetrievalExplainMixin:
     reranker: MemoryReranker
     packet_builder: MemoryPacketBuilder
 
+    working_memory: Any | None
+
     async def _prepare_plan_and_embedding(
         self,
         tenant_id: str,
@@ -29,6 +31,7 @@ class RetrievalExplainMixin:
         until: datetime | None = None,
         user_timezone: str | None = None,
         source_session_id: str | None = None,
+        namespace: str | None = None,
     ) -> tuple[Any, list[float] | None]:
         raise NotImplementedError
 
@@ -44,17 +47,32 @@ class RetrievalExplainMixin:
         until: datetime | None = None,
         user_timezone: str | None = None,
         source_session_id: str | None = None,
+        namespace: str | None = None,
     ) -> dict[str, Any]:
         """Run retrieval with execution and reranker breakdowns for dashboard explain mode."""
+        wm_exec_slice: dict[str, Any] = {}
+        conditioned_query = query
+        eff_recent = recent_context
+        wm = getattr(self, "working_memory", None)
+        if wm is not None and hasattr(wm, "condition_query"):
+            try:
+                conditioned_query, wm_ctx, wm_exec_slice = await wm.condition_query(
+                    tenant_id, query, scope_id=source_session_id
+                )
+                if eff_recent is None and wm_ctx:
+                    eff_recent = wm_ctx
+            except Exception:
+                pass
         plan, query_embedding = await self._prepare_plan_and_embedding(
             tenant_id,
-            query,
-            recent_context=recent_context,
+            conditioned_query,
+            recent_context=eff_recent,
             memory_types=memory_types,
             since=since,
             until=until,
             user_timezone=user_timezone,
             source_session_id=source_session_id,
+            namespace=namespace,
         )
         raw_results = await self.retriever.retrieve(
             tenant_id,
@@ -69,7 +87,20 @@ class RetrievalExplainMixin:
             max_results=max_results,
         )
         packet = self.packet_builder.build(reranked, query)
-        packet.retrieval_meta = plan.analysis.metadata.get("retrieval_meta")
+        rmeta = dict(plan.analysis.metadata.get("retrieval_meta") or {})
+        if wm_exec_slice and (
+            wm_exec_slice.get("active_goals")
+            or wm_exec_slice.get("recent_errors")
+            or wm_exec_slice.get("recent_turns")
+        ):
+            rmeta["working_memory"] = {
+                "active_goals": wm_exec_slice.get("active_goals", []),
+                "active_subtasks": wm_exec_slice.get("active_subtasks", []),
+                "recent_errors": wm_exec_slice.get("recent_errors", []),
+                "active_entities": wm_exec_slice.get("active_entities", []),
+                "markdown_lines": wm_exec_slice.get("markdown_lines", []),
+            }
+        packet.retrieval_meta = rmeta or None
         llm_context = self.packet_builder.to_llm_context(packet, max_tokens=3000)
 
         results = [

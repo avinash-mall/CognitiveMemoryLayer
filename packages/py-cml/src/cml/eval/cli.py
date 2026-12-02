@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from cml.eval.config import find_repo_root
+from cml.eval.config import SUMMARY_FILENAME, find_repo_root
 
 
 def _import_eval_module(name: str):
@@ -69,6 +69,12 @@ def _add_run_full_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--ingestion-workers", type=int, default=5)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--score-only", action="store_true")
+    parser.add_argument("--skip-judge", action="store_true")
+    parser.add_argument(
+        "--allow-degraded",
+        action="store_true",
+        help="Allow evaluation to proceed if CML health or components report degraded status",
+    )
 
 
 def _add_run_locomo_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -83,9 +89,16 @@ def _add_run_locomo_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     parser.add_argument("--max-results", type=int, default=25)
     parser.add_argument("--limit-samples", type=int, default=None)
+    parser.add_argument("--tenant-prefix", type=str, default=None)
     parser.add_argument("--skip-ingestion", action="store_true")
     parser.add_argument("--skip-consolidation", action="store_true")
+    parser.add_argument("--skip-judge", action="store_true")
     parser.add_argument("--score-only", action="store_true")
+    parser.add_argument(
+        "--allow-degraded",
+        action="store_true",
+        help="Allow evaluation to proceed if CML health or components report degraded status",
+    )
     parser.add_argument(
         "--judge-model",
         type=str,
@@ -112,9 +125,7 @@ def _add_report_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument(
         "--summary",
         type=Path,
-        default=default_out_dir / "locomo_plus_qa_cml_judge_summary.json"
-        if default_out_dir is not None
-        else None,
+        default=default_out_dir / SUMMARY_FILENAME if default_out_dir is not None else None,
     )
     parser.add_argument("--method", type=str, default="CML")
     parser.add_argument("--no-title", action="store_true")
@@ -126,9 +137,7 @@ def _add_compare_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument(
         "--summary",
         type=Path,
-        default=default_out_dir / "locomo_plus_qa_cml_judge_summary.json"
-        if default_out_dir is not None
-        else None,
+        default=default_out_dir / SUMMARY_FILENAME if default_out_dir is not None else None,
     )
     parser.add_argument("--method", type=str, default="CML")
 
@@ -176,6 +185,8 @@ def main(argv: list[str] | None = None) -> int:
                 str(args.ingestion_workers),
                 *(["--resume"] if args.resume else []),
                 *(["--score-only"] if args.score_only else []),
+                *(["--skip-judge"] if args.skip_judge else []),
+                *(["--allow-degraded"] if args.allow_degraded else []),
             ]
         )
 
@@ -200,9 +211,16 @@ def main(argv: list[str] | None = None) -> int:
                     if args.limit_samples is not None
                     else []
                 ),
+                *(
+                    ["--tenant-prefix", str(args.tenant_prefix)]
+                    if args.tenant_prefix is not None
+                    else []
+                ),
                 *(["--skip-ingestion"] if args.skip_ingestion or args.resume else []),
                 *(["--skip-consolidation"] if args.skip_consolidation or args.resume else []),
+                *(["--skip-judge"] if args.skip_judge else []),
                 *(["--score-only"] if args.score_only else []),
+                *(["--allow-degraded"] if args.allow_degraded else []),
                 "--judge-model",
                 str(args.judge_model),
                 *(["--verbose"] if args.verbose else []),

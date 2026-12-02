@@ -1,6 +1,6 @@
 """Evaluation helpers and CLI for CML."""
 
-from cml.eval.types import FullEvalConfig, LocomoEvalConfig
+from cml.eval.types import EvalPipelineConfig, FullEvalConfig, LocomoConfig, LocomoEvalConfig
 
 
 def compare_locomo_scores(*args, **kwargs):
@@ -34,7 +34,9 @@ def validate_outputs(*args, **kwargs):
 
 
 __all__ = [
+    "EvalPipelineConfig",
     "FullEvalConfig",
+    "LocomoConfig",
     "LocomoEvalConfig",
     "compare_locomo_scores",
     "generate_locomo_report",

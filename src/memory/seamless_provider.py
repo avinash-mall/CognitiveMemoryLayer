@@ -59,7 +59,10 @@ class SeamlessMemoryProvider:
         """
         # Step 1: Retrieve relevant context BEFORE response (always sync)
         memory_context, injected_memories = await self._retrieve_context(
-            tenant_id, user_message, user_timezone=user_timezone
+            tenant_id,
+            user_message,
+            user_timezone=user_timezone,
+            session_id=session_id,
         )
 
         stored_count = 0
@@ -71,7 +74,9 @@ class SeamlessMemoryProvider:
                 tenant_id=tenant_id,
                 content=user_message,
                 session_id=session_id,
+                turn_id=turn_id,
                 context_tags=["conversation", "user_input"],
+                metadata={"source_role": "user"},
                 timestamp=timestamp,
             )
             stored_count += write_result.get("chunks_created", 0) or (
@@ -106,14 +111,18 @@ class SeamlessMemoryProvider:
         tenant_id: str,
         message: str,
         user_timezone: str | None = None,
+        session_id: str | None = None,
     ) -> tuple[str, list[RetrievedMemory]]:
         """Retrieve and format memories for injection."""
-        packet = await self.orchestrator.read(
-            tenant_id=tenant_id,
-            query=message,
-            max_results=10,
-            user_timezone=user_timezone,
-        )
+        read_kwargs: dict = {
+            "tenant_id": tenant_id,
+            "query": message,
+            "max_results": 10,
+            "user_timezone": user_timezone,
+        }
+        if session_id is not None:
+            read_kwargs["working_memory_scope_id"] = session_id
+        packet = await self.orchestrator.read(**read_kwargs)
         # Filter by relevance and format for LLM
         filtered = [m for m in packet.all_memories if m.relevance_score >= self.relevance_threshold]
         context_str = self._format_for_injection(packet, filtered)
@@ -126,10 +135,13 @@ class SeamlessMemoryProvider:
     ) -> str:
         """Build a context string from filtered memories (respects max_context_tokens)."""
         max_chars = self.max_context_tokens * 4  # rough: 4 chars per token
-        if not memories:
+        wm_lines = (
+            (getattr(packet, "retrieval_meta", None) or {}).get("working_memory") or {}
+        ).get("markdown_lines")
+        if not memories and not wm_lines and not getattr(packet, "warnings", None):
             return ""
 
-        # Build a minimal packet with only filtered memories for consistent formatting
+        # Build a packet with filtered memories while preserving warnings & retrieval_meta
         from ..core.enums import MemoryType
 
         facts = [m for m in memories if m.record.type == MemoryType.SEMANTIC_FACT]
@@ -156,6 +168,9 @@ class SeamlessMemoryProvider:
             preferences=preferences,
             procedures=procedures,
             constraints=constraints,
+            warnings=list(getattr(packet, "warnings", None) or []),
+            open_questions=list(getattr(packet, "open_questions", None) or []),
+            retrieval_meta=dict(getattr(packet, "retrieval_meta", None) or {}) or None,
         )
 
         from ..retrieval.packet_builder import MemoryPacketBuilder
@@ -175,12 +190,15 @@ class SeamlessMemoryProvider:
     ) -> dict:
         """Store assistant response and run reconsolidation."""
 
-        # Store assistant response
+        # Store assistant response with explicit assistant role & turn_id
+        assistant_turn_id = f"{turn_id}:assistant" if turn_id else None
         write_result = await self.orchestrator.write(
             tenant_id=tenant_id,
             content=assistant_response,
             session_id=session_id,
+            turn_id=assistant_turn_id,
             context_tags=["conversation", "assistant_response"],
+            metadata={"source_role": "assistant"},
             timestamp=timestamp,
         )
 

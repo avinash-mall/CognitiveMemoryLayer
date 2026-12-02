@@ -92,7 +92,12 @@ class ForgettingWorker:
         operations = self.policy.plan_operations(scores)
 
         duplicates = self.interference.detect_duplicates(memories)
-        dup_operations = self._plan_duplicate_resolution(duplicates)
+        mem_types_by_id = {
+            str(m.id): (m.type.value if hasattr(m.type, "value") else str(m.type)) for m in memories
+        }
+        dup_operations = self._plan_duplicate_resolution(
+            duplicates, mem_types_by_id=mem_types_by_id
+        )
         operations.extend(dup_operations)
 
         result = await self.executor.execute(operations, dry_run=dry_run)
@@ -149,10 +154,13 @@ class ForgettingWorker:
     def _plan_duplicate_resolution(
         self,
         duplicates: list[InterferenceResult],
+        *,
+        mem_types_by_id: dict[str, str] | None = None,
     ) -> list[ForgettingOperation]:
         """Plan operations to resolve duplicates (keep one, delete other)."""
         operations: list[ForgettingOperation] = []
         resolved_ids: set[str] = set()
+        protected = self.scorer._PROTECTED_TYPES
 
         for dup in duplicates:
             if dup.memory_id in resolved_ids or dup.interfering_memory_id in resolved_ids:
@@ -163,6 +171,8 @@ class ForgettingWorker:
                 )
             else:
                 to_delete = dup.interfering_memory_id
+            if mem_types_by_id and mem_types_by_id.get(str(to_delete)) in protected:
+                continue
             operations.append(
                 ForgettingOperation(
                     action=ForgettingAction.DELETE,

@@ -31,6 +31,9 @@ class MemoryType(StrEnum):
     KNOWLEDGE = "knowledge"  # General world knowledge
     OBSERVATION = "observation"  # Agent observations
     PLAN = "plan"  # Agent plans/goals
+    # Differentiated cognitive & environment experience types
+    STATE_TRANSITION = "state_transition"  # Environment state-action-outcome dynamics
+    GOTCHA = "gotcha"  # Environment failure traps, UI dead-ends, or verified counter-premises
 
 
 class MemoryStatus(StrEnum):

@@ -24,7 +24,6 @@ from src.core.enums import MemorySource, MemoryType
 from src.core.schemas import MemoryRecord, Provenance
 from src.extraction.write_time_facts import WriteTimeFactExtractor, _derive_predicate
 from src.memory.neocortical.schemas import FactCategory, SemanticFact
-from src.memory.sensory.buffer import SensoryBuffer
 from src.memory.working.models import ChunkType, SemanticChunk
 from src.retrieval.planner import RetrievalPlan, RetrievalPlanner, RetrievalSource, RetrievalStep
 from src.retrieval.query_types import QueryAnalysis, QueryIntent
@@ -467,35 +466,6 @@ class TestTimezoneAwareTemporalQueries:
 
         assert len(captured_analysis) == 1
         assert captured_analysis[0].user_timezone == "Europe/London"
-
-
-# ═══════════════════════════════════════════════════════════════════
-# Phase 5.1: Sensory buffer token ID storage
-# ═══════════════════════════════════════════════════════════════════
-
-
-class TestSensoryBufferTokenStorage:
-    @pytest.mark.asyncio
-    async def test_ingest_returns_token_count(self):
-        buf = SensoryBuffer()
-        count = await buf.ingest("Hello world")
-        assert count > 0
-
-    @pytest.mark.asyncio
-    async def test_tokens_stored_as_ints(self):
-        buf = SensoryBuffer()
-        await buf.ingest("Hello")
-        tokens = await buf.get_recent()
-        for bt in tokens:
-            assert isinstance(bt.token_id, int)
-
-    @pytest.mark.asyncio
-    async def test_get_text_returns_decoded_string(self):
-        buf = SensoryBuffer()
-        await buf.ingest("Hello world")
-        text = await buf.get_text()
-        # tiktoken might split differently, but joined text should contain originals
-        assert "Hello" in text or "hello" in text.lower()
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -593,6 +593,7 @@ class ReadMemoryRequest(BaseModel):
     user_timezone: str | None = (
         None  # IANA timezone (e.g. "America/New_York") for "today"/"yesterday"
     )
+    namespace: str | None = None
 
 
 class FactItem(BaseModel):
@@ -630,6 +631,7 @@ class WindowConsolidateRequest(BaseModel):
     """Request to run Windowed Micro-Sleep Consolidation on a tenant/session."""
 
     session_id: str | None = None
+    namespace: str | None = None
     max_episodes: int = Field(default=2000, ge=1, le=20_000)
     use_llm: bool | None = None
 

@@ -45,6 +45,8 @@ class ReconsolidationService:
         llm_client: Any | None = None,
         fact_extractor: Any | None = None,
         redis_client: Any | None = None,
+        embedding_client: Any | None = None,
+        neocortical_store: Any | None = None,
     ):
         self.store = memory_store
         self.labile_tracker = LabileStateTracker(redis_client=redis_client)
@@ -53,6 +55,8 @@ class ReconsolidationService:
 
         self.revision_engine = BeliefRevisionEngine()
         self.fact_extractor = fact_extractor
+        self.embedding_client = embedding_client
+        self.neocortical_store = neocortical_store
 
     # Maximum memories to run LLM conflict detection against per new fact.
     # Memories are ranked by word-overlap similarity to the new fact before
@@ -234,6 +238,27 @@ class ReconsolidationService:
 
                 if plan.strategy == RevisionStrategy.TIME_SLICE and plan_old_id and plan_new_id:
                     await self._backpatch_lineage_id(plan_old_id, plan_new_id)
+                    await self._sync_neocortical_revision(
+                        tenant_id=tenant_id,
+                        old_memory=memory,
+                        new_memory_id=plan_new_id,
+                        new_statement=conflict.new_statement,
+                        relation_type="SUPERSEDES",
+                        reason=conflict.conflict_type.value,
+                    )
+                elif (
+                    plan.strategy == RevisionStrategy.ADD_HYPOTHESIS
+                    and conflict.conflict_type.value != "none"
+                    and plan_new_id
+                ):
+                    await self._sync_neocortical_revision(
+                        tenant_id=tenant_id,
+                        old_memory=memory,
+                        new_memory_id=plan_new_id,
+                        new_statement=conflict.new_statement,
+                        relation_type="CONTRADICTS",
+                        reason=conflict.conflict_type.value,
+                    )
 
         await self.labile_tracker.release_labile(tenant_id, scope_id, turn_id)
         if retrieved_memories:
@@ -294,14 +319,66 @@ class ReconsolidationService:
         user_message: str,
         assistant_response: str,
     ) -> list[dict[str, Any]]:
-        """Extract facts from conversation turn."""
+        """Extract facts and constraints from conversation turn."""
         if self.fact_extractor:
             text = f"User: {user_message}\nAssistant: {assistant_response}"
-            facts = await self.fact_extractor.extract(text)
-            return [{"text": f.text, "type": getattr(f, "type", "semantic_fact")} for f in facts]
+            extracted = await self.fact_extractor.extract(text)
+            if isinstance(extracted, list):
+                return [
+                    {"text": f.text, "type": getattr(f, "type", "semantic_fact")}
+                    for f in extracted
+                    if getattr(f, "text", None)
+                ]
+            # UnifiedExtractionResult from UnifiedWritePathExtractor
+            out: list[dict[str, Any]] = []
+            for f in getattr(extracted, "facts", None) or []:
+                val = str(getattr(f, "value", "") or "").strip()
+                key = str(getattr(f, "key", "") or "").strip()
+                if val:
+                    out.append(
+                        {
+                            "text": f"{key}: {val}" if key else val,
+                            "type": "semantic_fact",
+                        }
+                    )
+            for c in getattr(extracted, "constraints", None) or []:
+                desc = str(getattr(c, "description", "") or "").strip()
+                if desc:
+                    out.append(
+                        {
+                            "text": desc,
+                            "type": "constraint",
+                            "constraint_type": getattr(c, "constraint_type", "value"),
+                            "subject": getattr(c, "subject", "user"),
+                            "scope": getattr(c, "scope", []),
+                        }
+                    )
+            if out:
+                return out
 
-        # BUG-09: include assistant_response in fallback; split on . ! ? ;
-        facts = []
+        from ..extraction.constraint_extractor import ConstraintExtractor
+        from ..memory.working.models import ChunkType, SemanticChunk
+
+        facts: list[dict[str, Any]] = []
+        if user_message:
+            ce = ConstraintExtractor()
+            u_chunk = SemanticChunk(
+                id="reconsolidation_turn",
+                text=user_message,
+                chunk_type=ChunkType.STATEMENT,
+            )
+            for c in ce.extract(u_chunk):
+                facts.append(
+                    {
+                        "text": c.description,
+                        "type": "constraint",
+                        "constraint_type": c.constraint_type,
+                        "subject": c.subject,
+                        "scope": c.scope,
+                    }
+                )
+
+        # Include user + assistant response in fallback; split on . ! ? ;
         combined = f"{user_message} {assistant_response or ''}".strip()
         for sentence in re.split(r"[.!?;]+", combined):
             sentence = sentence.strip()
@@ -318,6 +395,10 @@ class ReconsolidationService:
                     "i work",
                     "i like",
                     "i prefer",
+                    "i no longer",
+                    "i stopped",
+                    "i switched",
+                    "actually",
                 ]
             ):
                 facts.append(
@@ -325,7 +406,7 @@ class ReconsolidationService:
                         "text": sentence,
                         "type": (
                             "semantic_fact"
-                            if "my name" in lower or "i live" in lower
+                            if "my name" in lower or "i live" in lower or "i work" in lower
                             else "preference"
                         ),
                     }
@@ -341,6 +422,9 @@ class ReconsolidationService:
         try:
             if op.op_type == OperationType.ADD:
                 if op.new_record:
+                    if op.new_record.embedding is None and self.embedding_client is not None:
+                        emb_res = await self.embedding_client.embed(op.new_record.text)
+                        op.new_record.embedding = emb_res.embedding
                     record = await self.store.upsert(op.new_record)
                     return True, str(record.id) if record else None
                 return True, None
@@ -385,6 +469,64 @@ class ReconsolidationService:
                 "backpatch_lineage_failed",
                 extra={"old_id": old_id, "new_id": new_id},
             )
+
+    async def _sync_neocortical_revision(
+        self,
+        *,
+        tenant_id: str,
+        old_memory: MemoryRecord,
+        new_memory_id: str,
+        new_statement: str,
+        relation_type: str,
+        reason: str,
+    ) -> None:
+        """Propagate formal AGM belief revision (SUPERSEDES / CONTRADICTS) to Neocortical facts & graph."""
+        if self.neocortical_store is None:
+            return
+        old_id_str = str(old_memory.id)
+        try:
+            facts_store = getattr(self.neocortical_store, "facts", None)
+            if relation_type == "SUPERSEDES" and facts_store is not None:
+                if old_memory.key and hasattr(facts_store, "invalidate_fact"):
+                    await facts_store.invalidate_fact(
+                        tenant_id, old_memory.key, reason=f"reconsolidation_{reason}"
+                    )
+                    if hasattr(self.neocortical_store, "store_fact"):
+                        await self.neocortical_store.store_fact(
+                            tenant_id=tenant_id,
+                            key=old_memory.key,
+                            value=new_statement,
+                            confidence=0.9,
+                            evidence_ids=[new_memory_id],
+                        )
+            graph_store = getattr(self.neocortical_store, "graph", None)
+            if graph_store is not None:
+                if hasattr(graph_store, "record_belief_revision"):
+                    await graph_store.record_belief_revision(
+                        tenant_id=tenant_id,
+                        scope_id=tenant_id,
+                        old_id=old_id_str,
+                        new_id=new_memory_id,
+                        relation_type=relation_type,
+                        reason=reason,
+                        namespace=old_memory.namespace,
+                    )
+                elif hasattr(graph_store, "merge_edge"):
+                    await graph_store.merge_edge(
+                        tenant_id=tenant_id,
+                        scope_id=tenant_id,
+                        subject=f"episode:{new_memory_id}",
+                        predicate=relation_type,
+                        object=f"episode:{old_id_str}",
+                        properties={
+                            "confidence": 0.95 if relation_type == "SUPERSEDES" else 0.65,
+                            "reason": reason,
+                            "is_current": True,
+                        },
+                        namespace=old_memory.namespace,
+                    )
+        except Exception as exc:
+            logger.debug("neocortical_revision_sync_failed", extra={"error": str(exc)})
 
     async def _set_db_labile(self, memory_ids: list[Any], labile: bool) -> None:
         """Best-effort persistence of labile flag in the backing episodic store."""

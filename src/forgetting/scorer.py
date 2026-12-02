@@ -61,9 +61,11 @@ class ScorerConfig:
     type_bonuses: dict[str, float] = field(
         default_factory=lambda: {
             MemoryType.CONSTRAINT.value: 1.0,
+            MemoryType.GOTCHA.value: 1.0,
             MemoryType.PREFERENCE.value: 0.8,
             MemoryType.SEMANTIC_FACT.value: 0.7,
             MemoryType.PROCEDURE.value: 0.6,
+            MemoryType.STATE_TRANSITION.value: 0.55,
             MemoryType.EPISODIC_EVENT.value: 0.3,
             MemoryType.HYPOTHESIS.value: 0.2,
             MemoryType.TASK_STATE.value: 0.1,
@@ -163,6 +165,7 @@ class RelevanceScorer:
     _PROTECTED_TYPES = frozenset(
         {
             MemoryType.CONSTRAINT.value,
+            MemoryType.GOTCHA.value,
             MemoryType.PREFERENCE.value,
             MemoryType.PROCEDURE.value,
         }
@@ -180,15 +183,13 @@ class RelevanceScorer:
     ) -> str:
         """Suggest forgetting action based on score.
 
-        Constraints, preferences, and procedures are protected from deletion
-        and compression — they can only decay or be kept. This prevents
-        safety-critical information (allergies, policies) from being lost.
+        Constraints, gotchas, preferences, and procedures are shielded from confidence
+        erosion, compression, and deletion — only explicit belief revision / supersession
+        deactivates them.
         """
         _ = text
         if memory_type in self._PROTECTED_TYPES:
-            if score >= self.config.decay_threshold:
-                return "keep"
-            return "decay"
+            return "keep"
         if score >= self.config.keep_threshold:
             return "keep"
         if score >= self.config.decay_threshold:

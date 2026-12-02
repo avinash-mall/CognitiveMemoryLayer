@@ -49,17 +49,17 @@ client is constructed. This is the mode the hermetic unit suite runs in.
 
 | Field | Source | Notes |
 |-------|--------|-------|
-| entities / relations | — | Not extracted; the graph stays empty |
-| constraints | `ConstraintExtractor` regex patterns + chunk-type map | Single constraint per chunk; scope from chunk entities |
+| entities / relations | `extract_fast_entities_and_relations` (`src/utils/ner.py`) | Deterministic proper-noun + predicate extraction + caller `metadata["relations"]` passthrough |
+| constraints | `ConstraintExtractor` 4-axis regex heuristics + chunk-type map | `causal`, `state`, `goal`, `value`, `policy`, `preference`; shielded at `decay_rate=0.0` (`0.001` for `state`) |
 | facts | `WriteTimeFactExtractor` regex families | preference / identity / location / occupation |
-| importance | Upstream chunk salience | Clamped to [0,1] |
-| memory_type | Write-gate chunk_type map | Full coverage |
-| context_tags | Caller-provided only | No inference |
+| importance | Upstream chunk salience + implicit cue floor | Boosts subtle causal/state/goal/value disclosures |
+| memory_type | Write-gate chunk_type map + high-confidence constraint promotion | Includes `state_transition` and `gotcha` |
+| context_tags | Caller-provided (+ `ns:{namespace}` on semantic facts when namespaced) | Strict namespace isolation |
 | confidence | Chunk confidence | No inference |
-| decay_rate | Type default | No inference |
+| decay_rate | `0.0` for verified constraints/gotchas, `0.001` for `state`, `0.01` default | Protects long-horizon constraints |
 | PII detection | Regex pattern table (`src/utils/ner.py`) | Typed spans, no model |
-| novelty | Jaccard word overlap | See `WriteGate._compute_novelty` |
-| contains_secrets | Regex patterns in write gate | Deterministic |
+| novelty | Polarity/state-shift-aware Jaccard word overlap | Never drops state reversals (`no longer`, `stopped`, `switched`) |
+| contains_secrets | Tightened secret key/token regex patterns in write gate | Avoids conversational false positives |
 
 Consolidation produces no gists in this mode (`GistExtractor.extract_gist` returns `[]`
 without an LLM); forgetting compression falls back to deterministic truncation.
@@ -203,9 +203,11 @@ Security behavior:
   `sweeps_run`, `tasks_enqueued`, `consolidations_run` and `pending_tasks`. Counts rather
   than config, because the scheduler previously had no caller and reading the
   configuration would have said it was enabled.
-- `ReadMemoryRequest.max_results` max is `50`.
+- `ReadMemoryRequest.max_results` max is `50`; optional `namespace` strictly isolates retrieval across episodic vectors, BM25, graph, and semantic facts.
 - `ReadMemoryRequest.format` supports `packet`, `list`, and `llm_context`.
-- `ReadMemoryResponse` includes optional `retrieval_meta`.
+- `ReadMemoryResponse` includes optional `retrieval_meta` (including `working_memory`, `associative_adapter`, `neuromodulation`, and `llm_grounding`).
+- `WriteBatchTurn` accepts optional `namespace`, `memory_type`, and `context_tags`; when `X-Eval-Mode: true` is sent on `POST /memory/write_batch`, `WriteBatchResponse` includes `eval_outcomes` and per-turn `eval_details`.
+- `WindowConsolidateRequest` (`POST /memory/consolidate_windowed`) accepts optional `namespace`, `session_id`, `max_episodes`, and `use_llm`.
 - Streaming read (`/memory/read/stream`) emits item events and a final `done` event with summary metadata.
 - `POST /session/create` stores session metadata in Redis when available; if Redis is unavailable it still returns a session id, but no Redis-backed session record is created.
 
@@ -213,40 +215,37 @@ Security behavior:
 
 For `POST /memory/write` and write steps in `/memory/turn`:
 
-1. STM ingest and chunking (`short_term.ingest_turn`)
+1. Working-memory pre-gate chunking & read-only coreference preview (`working_memory.chunk_for_encoding` — unredacted/rejected text never enters working memory)
 2. Optional unified extraction (LLM path)
-3. Constraint supersession/deactivation by key
+3. Constraint supersession/deactivation by key (`_phase_deactivate_constraints`, using fast deterministic reversal checks when `eval_mode=True` or LLM is off)
 4. Batched encode/store in hippocampal store
-   - write gate decision (`store`, `skip`, `redact_and_store`)
-   - redaction
+   - write gate decision (`store`, `skip`, `redact_and_store`) with cue/state-shift protection
+   - PII redaction
    - batch embed
-   - batch entity/relation extraction
+   - LLM or fast deterministic entity/relation + 4-axis constraint extraction + `decay_rate=0.0` shielding
    - bounded upsert
-5. Best-effort graph sync to Neo4j
-6. Write-time facts to semantic store
-7. Write-time constraints to semantic store
+5. Post-gate executive working-memory update (`working_memory.record_stored_records`, persisted to Redis + L1 cache with active goals, sub-tasks, and recent tool/env errors)
+6. Best-effort graph sync to Neo4j + write-time facts & constraints to semantic store
 
 Key behavior:
 
-- Memory type may come from API override, LLM extraction, or gate mapping.
-- Constraints can supersede previous constraints and invalidate older semantic facts.
+- Memory type may come from API override (`state_transition`, `gotcha`, `procedure`, `constraint`, etc.), LLM extraction, high-confidence constraint promotion, or gate mapping.
+- Reconsolidation and supersession propagate formal AGM belief revision (`supersedes_id`, `valid_to`, `:SUPERSEDES` / `:CONTRADICTS` graph edges, and `invalidate_fact`).
 - Request metadata is merged with system metadata (request metadata wins on key conflicts).
 
 ## Read Pipeline (Current Execution Order)
 
-1. Query classification (`QueryClassifier`) + System 1 routing (`LayaSystem1Engine`)
-   - LLM classification when `FEATURES__USE_LLM_ENABLED` (default `true`) and an `LLM_INTERNAL__*` OpenAI-compatible client is configured
-   - regex intent/constraint heuristics otherwise (and always applied on top)
-2. Retrieval plan generation (`RetrievalPlanner`) with guaranteed dense vector coverage
-3. Stage-1 Multi-Angle Expansion & 4-Pathway Ecphory (`MemoryRetriever` + `RetrievalAugmentersMixin`)
-   - concurrent Dense `pgvector` + conjunction-boosted IDF `tsvector` BM25 + `<5ms` Cortical Hypergraph PPR + Grounded Proustian Cue Pointers
-   - multi-angle query expansion (`FEATURES__LLM_MULTI_ANGLE_EXPANSION_ENABLED`, default `true`), non-hub entity-bridge boosting, and `±2` post-merge conversational contiguity
-4. Wide Reranking (`MemoryReranker`) + Stage-2 Judged Delivery (`HyDEGenerator.evaluate_candidates_and_grounding`)
-   - CUDA true-logit Cross-Encoder + relevance/recency/confidence/diversity over wide candidate pool
-   - batched `LLM_INTERNAL` candidate selection (`FEATURES__LLM_JUDGED_DELIVERY_ENABLED`, default `true`), optional 2nd-hop bridge fetch, and CA1 evidence-grounding verdict (`supported` | `inferable` | `speaker_swap` | `unsupported_premise`)
-5. Packet build (`MemoryPacketBuilder`)
-   - CLS stratified slot allocation (prioritizing verbatim episodes and atomic facts while capping long chapter gists)
-   - CA1 speaker-attribution & presupposition warnings, deterministic Hippocampal Time Cell deltas, DMN self-profiles, and conflict/supersession suppression
+1. Executive Working Memory query conditioning (`working_memory.condition_query` resolves deictics against active entities and supplies `recent_context` + active goals/subtasks/errors)
+2. Query classification (`QueryClassifier`) + System 1 routing (`LayaSystem1Engine`)
+3. Retrieval plan generation (`RetrievalPlanner`) with guaranteed dense vector + 4-axis `CONSTRAINTS` coverage across all intents
+4. Stage-1 Multi-Angle Expansion, 4-Pathway Ecphory & System-1 Associative Residual Adapter (`MemoryRetriever` + `AssociativeResidualAdapter`)
+   - concurrent Dense `pgvector` (`exclude_expired=True`) + conjunction-boosted IDF `tsvector` BM25 + `<5ms` Cortical Hypergraph PPR + typed case-insensitive Neo4j multi-hop spreading activation + Grounded Proustian Cue Pointers
+   - `AssociativeResidualAdapter` (`src/retrieval/associative_adapter.py`): zero-LLM query-side low-rank residual projection + cortical Proustian bridge transport `s(q, m) = cos(q, m) + alpha * r_assoc(q, m)` over frozen memory embeddings
+   - multi-angle query expansion (`FEATURES__LLM_MULTI_ANGLE_EXPANSION_ENABLED`, default `true`, with `skip_expansion=True` on sub-queries), non-hub entity-bridge boosting, and `±2` post-merge conversational contiguity
+5. Wide Reranking (`MemoryReranker`) + Stage-2 Judged Delivery (`HyDEGenerator.evaluate_candidates_and_grounding`)
+6. Packet build (`MemoryPacketBuilder`)
+   - Unified `## Active User Constraints (Must Follow)` hard invariant block across all 4 cognitive axes (`[Causal]`, `[State]`, `[Goal]`, `[Value]`, `[Policy]`, `[Gotcha]`) + `## Active Working Memory` slice
+   - CLS stratified slot allocation, CA1 speaker-attribution & presupposition warnings, deterministic Hippocampal Time Cell deltas, DMN self-profiles, and contested/superseded conflict surfacing
 
 Temporal behavior:
 

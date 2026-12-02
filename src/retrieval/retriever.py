@@ -68,6 +68,8 @@ class HybridRetriever(GraphExpansionMixin):
         context_filter: list[str] | None = None,
         query_embedding: list[float] | None = None,
         debug: bool = False,
+        *,
+        skip_expansion: bool = False,
     ) -> list[RetrievedMemory]:
         """Execute a retrieval plan with enforced timeouts. Holistic: tenant-only."""
         from ..core.config import get_settings
@@ -187,7 +189,7 @@ class HybridRetriever(GraphExpansionMixin):
                         skip_remaining = True
 
         # AUD-07: Post-retrieval graph expansion from derived seeds and domain anchors
-        if not any(s.source == RetrievalSource.GRAPH for s in plan.steps):
+        if not skip_expansion and not any(s.source == RetrievalSource.GRAPH for s in plan.steps):
             derived_seeds = self._derive_graph_seeds(all_results)
             if derived_seeds:
                 graph_step = RetrievalStep(
@@ -314,11 +316,18 @@ class HybridRetriever(GraphExpansionMixin):
                         "associative_expansion_failed", extra={"error": str(e)}, exc_info=True
                     )
 
-        await self._expand_temporal_contiguity(tenant_id, all_results)
-        await self._resolve_prospective_parents(tenant_id, all_results, query_embedding)
-        await self._expand_second_hop_recollection(
-            tenant_id, plan, all_results, query_embedding, plan_start, plan_budget, timeouts_enabled
-        )
+        if not skip_expansion:
+            await self._expand_temporal_contiguity(tenant_id, all_results)
+            await self._resolve_prospective_parents(tenant_id, all_results, query_embedding)
+            await self._expand_second_hop_recollection(
+                tenant_id,
+                plan,
+                all_results,
+                query_embedding,
+                plan_start,
+                plan_budget,
+                timeouts_enabled,
+            )
 
         elapsed_ms = (time.perf_counter() - plan_start) * 1000
         plan.analysis.metadata["retrieval_meta"] = {
@@ -565,15 +574,13 @@ class HybridRetriever(GraphExpansionMixin):
         query_embedding: list[float] | None = None,
     ) -> list[dict[str, Any]]:
         """Retrieve via vector similarity search. Holistic: tenant-only."""
-        filters = None
-        if step.time_filter or step.memory_types or step.min_confidence > 0:
-            filters = {}
-            if step.time_filter:
-                filters.update(step.time_filter)
-            if step.memory_types:
-                filters["type"] = step.memory_types
-            if step.min_confidence > 0:
-                filters["min_confidence"] = step.min_confidence
+        filters: dict[str, Any] = {"exclude_expired": True}
+        if step.time_filter:
+            filters.update(step.time_filter)
+        if step.memory_types:
+            filters["type"] = step.memory_types
+        if step.min_confidence > 0:
+            filters["min_confidence"] = step.min_confidence
         records = await self.hippocampal.search(
             tenant_id,
             query=step.query or "",
@@ -610,14 +617,14 @@ class HybridRetriever(GraphExpansionMixin):
         """
         results: list[dict[str, Any]] = []
 
-        # 1. Vector search for episodic constraint records
+        # 1. Vector search for episodic constraint & environment gotcha records
         constraint_filters: dict[str, Any] = {
-            "type": [MemoryType.CONSTRAINT.value],
+            "type": [MemoryType.CONSTRAINT.value, MemoryType.GOTCHA.value],
             "status": "active",
             "exclude_expired": True,
         }
         if step.time_filter:
-            for k in ("since", "until", "source_session_id", "time_basis"):
+            for k in ("since", "until", "source_session_id", "namespace", "time_basis"):
                 if k in step.time_filter:
                     constraint_filters[k] = step.time_filter[k]
         try:
@@ -683,9 +690,8 @@ class HybridRetriever(GraphExpansionMixin):
 
             existing_texts = {str(r.get("text", "")) for r in results}
             for fact in facts:
-                # Skip garbage facts: value must be a meaningful phrase (>3 words)
                 fact_val = str(fact.value).strip() if fact.value else ""
-                if len(fact_val.split()) < 4:
+                if len(fact_val) < 3:
                     continue
                 fact_category = getattr(fact, "category", None)
                 cat_label = (
@@ -794,10 +800,12 @@ class HybridRetriever(GraphExpansionMixin):
 
         metadata: dict[str, Any] = {}
         if mem_type == MemoryType.CONSTRAINT and cat_value:
+            ev_list = [str(eid) for eid in evidence_ids if eid]
             metadata["constraints"] = [
                 {
                     "constraint_type": cat_value,
-                    "evidence_ids": list(evidence_ids),
+                    "evidence_ids": ev_list,
+                    "provenance": ev_list,
                 }
             ]
         if valid_from:

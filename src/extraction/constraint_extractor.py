@@ -54,6 +54,7 @@ _HEURISTIC_CONSTRAINT_PATTERNS: tuple[tuple[str, float, tuple[str, ...]], ...] =
             r"\bpersonal rules?\b",
             r"\bresearch ethics?\b",
             r"\bpolicy\b",
+            r"\bnon-negotiable\b",
         ),
     ),
     (
@@ -62,14 +63,19 @@ _HEURISTIC_CONSTRAINT_PATTERNS: tuple[tuple[str, float, tuple[str, ...]], ...] =
         (
             r"\bi\s+value\b",
             r"\bimportant to me\b",
+            r"\bmatters? to me\b",
             r"\bi\s+believe in\b",
             r"\bi\s+prioriti[sz]e\b",
             r"\babove convenience\b",
+            r"\bcare deeply about\b",
+            r"\bcommitted to\b",
+            r"\bpromised myself\b",
+            r"\bvowed to\b",
         ),
     ),
     (
         "state",
-        0.8,
+        0.82,
         (
             r"\bi'?m currently\b",
             r"\bright now\b",
@@ -77,17 +83,29 @@ _HEURISTIC_CONSTRAINT_PATTERNS: tuple[tuple[str, float, tuple[str, ...]], ...] =
             r"\bi'?m worried\b",
             r"\bi'?m dealing with\b",
             r"\bi'?m mentoring\b",
+            r"\bi\s+no\s+longer\b",
+            r"\bi\s+(?:stopped|quit)\s+\w+ing\b",
+            r"\bi'?m recovering from\b",
+            r"\btaking a break from\b",
+            r"\bon a strict\b",
         ),
     ),
     (
         "causal",
-        0.8,
+        0.84,
         (
             r"\bbecause of\b",
             r"\bthe reason i\b",
             r"\bdue to\b",
             r"\bin order to\b",
             r"\bso that\b",
+            r"\bever since\b",
+            r"\bafter my\b",
+            r"\bsince my\b",
+            r"\ballergic to\b",
+            r"\bintolerant to\b",
+            r"\b(?:scared|afraid|terrified) of\b",
+            r"\blearned the hard way\b",
         ),
     ),
     (
@@ -96,9 +114,15 @@ _HEURISTIC_CONSTRAINT_PATTERNS: tuple[tuple[str, float, tuple[str, ...]], ...] =
         (
             r"\bi'?m trying to\b",
             r"\bmy goal is to\b",
+            r"\bmy goal is\b",
             r"\bi'?m working toward\b",
             r"\bi plan to\b",
+            r"\bi'?m planning to\b",
             r"\bi aim to\b",
+            r"\bsaving up for\b",
+            r"\bpreparing for\b",
+            r"\btraining for\b",
+            r"\bstudying for\b",
             r"\bpublication target\b",
             r"\bworking toward\b",
             r"\btarget\b",
@@ -188,8 +212,10 @@ class ConstraintExtractor:
         old: ConstraintObject,
         new: ConstraintObject,
         llm_client=None,
+        *,
+        allow_heuristic: bool = False,
     ) -> bool:
-        """Return True when NEW supersedes OLD (type/scope pre-filters + LLM)."""
+        """Return True when NEW supersedes OLD (type/scope pre-filters + LLM or fast reversal check)."""
         if old.constraint_type != new.constraint_type:
             return False
         if old.status != "active":
@@ -200,7 +226,9 @@ class ConstraintExtractor:
             return False
 
         if llm_client is None:
-            return False
+            if not allow_heuristic:
+                return False
+            return ConstraintExtractor._heuristic_supersedes(old, new)
 
         try:
             payload = await llm_client.complete_json(
@@ -211,7 +239,66 @@ class ConstraintExtractor:
             confidence = float(payload.get("confidence", 0.0))
             return supersedes and confidence >= 0.55
         except Exception:
+            return ConstraintExtractor._heuristic_supersedes(old, new) if allow_heuristic else False
+
+    @staticmethod
+    def _heuristic_supersedes(old: ConstraintObject, new: ConstraintObject) -> bool:
+        """Fast zero-LLM supersession check for explicit state/belief reversals."""
+        old_txt = (old.description or "").strip().lower()
+        new_txt = (new.description or "").strip().lower()
+        if not old_txt or not new_txt or old_txt == new_txt:
             return False
+        reversal_cues = (
+            "no longer",
+            "anymore",
+            "stopped",
+            "quit",
+            "switched to",
+            "instead of",
+            "changed my",
+            "used to",
+            "moved to",
+            "now i",
+            "actually",
+        )
+        if not any(cue in new_txt for cue in reversal_cues):
+            return False
+        stop_words = {
+            "i",
+            "am",
+            "is",
+            "are",
+            "was",
+            "were",
+            "the",
+            "a",
+            "an",
+            "to",
+            "for",
+            "of",
+            "in",
+            "on",
+            "at",
+            "my",
+            "me",
+            "now",
+            "no",
+            "not",
+            "longer",
+            "anymore",
+            "stopped",
+            "quit",
+            "used",
+            "actually",
+            "instead",
+        }
+        old_tokens = {w for w in re.findall(r"[a-z0-9]{3,}", old_txt) if w not in stop_words}
+        new_tokens = {w for w in re.findall(r"[a-z0-9]{3,}", new_txt) if w not in stop_words}
+        if old_tokens and new_tokens and (old_tokens & new_tokens):
+            return True
+        old_scope = set(normalize_scope_values(list(old.scope or [])))
+        new_scope = set(normalize_scope_values(list(new.scope or [])))
+        return bool(old_scope and new_scope and (old_scope & new_scope))
 
     @staticmethod
     def constraint_fact_key(constraint: ConstraintObject) -> str:
@@ -243,10 +330,14 @@ class ConstraintExtractor:
         return None
 
     def _extract_scope(self, text: str, chunk_entities: list[str] | None = None) -> list[str]:
-        _ = text
         out: list[str] = []
         if chunk_entities:
             out.extend([str(e).strip() for e in chunk_entities if str(e).strip()])
+        if not out and text:
+            proper = re.findall(r"\b[A-Z][a-zA-Z0-9]{2,}\b", text)
+            out.extend(
+                p for p in proper if p.lower() not in {"the", "this", "that", "actually", "right"}
+            )
         return normalize_scope_values(out)[:8]
 
     @staticmethod

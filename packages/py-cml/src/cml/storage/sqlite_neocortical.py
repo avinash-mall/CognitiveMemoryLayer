@@ -114,22 +114,45 @@ class SQLiteGraphStore(GraphStoreBase):
         scope_id: str,
         edges: list[dict[str, Any]],
     ) -> list[str]:
+        if not edges:
+            return []
+        db = await self._db()
+        now = datetime.now(UTC).isoformat()
         ids: list[str] = []
         for e in edges:
             subj = str(e.get("subject") or "").strip()
-            pred = str(e.get("predicate") or "RELATED_TO").strip()
+            pred = str(e.get("predicate") or "RELATED_TO").strip().upper().replace(" ", "_")
             obj = str(e.get("object") or "").strip()
-            if subj and obj:
-                eid = await self.merge_edge(
-                    tenant_id,
-                    scope_id,
-                    subj,
-                    pred,
-                    obj,
-                    properties=e.get("properties"),
-                    namespace=e.get("namespace"),
+            if not (subj and obj):
+                continue
+            ns = e.get("namespace")
+            node_props = json.dumps({"namespace": ns} if ns is not None else {})
+            for ent in (subj, obj):
+                nid = f"{tenant_id}:{scope_id}:{ent.lower()}"
+                await db.execute(
+                    """
+                    INSERT INTO graph_nodes (id, tenant_id, scope_id, entity, entity_type, properties, updated_at)
+                    VALUES (?, ?, ?, ?, 'ENTITY', ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at
+                    """,
+                    (nid, tenant_id, scope_id, ent, node_props, now),
                 )
-                ids.append(eid)
+            eid = f"{tenant_id}:{scope_id}:{subj.lower()}:{pred}:{obj.lower()}"
+            e_props = dict(e.get("properties") or {})
+            if ns is not None:
+                e_props["namespace"] = ns
+            await db.execute(
+                """
+                INSERT INTO graph_edges (id, tenant_id, scope_id, subject, predicate, object, properties, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    properties = excluded.properties,
+                    updated_at = excluded.updated_at
+                """,
+                (eid, tenant_id, scope_id, subj, pred, obj, json.dumps(e_props), now),
+            )
+            ids.append(eid)
+        await db.commit()
         return ids
 
     async def get_entity_facts(
@@ -153,17 +176,85 @@ class SQLiteGraphStore(GraphStoreBase):
             rows = await cur.fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
+            pred = str(r["predicate"] or "")
+            if pred.upper() in ("SUPERSEDES", "CONTRADICTS"):
+                continue
             props = json.loads(r["properties"] or "{}")
+            if props.get("is_current") is False:
+                continue
             out.append(
                 {
                     "subject": r["subject"],
-                    "predicate": r["predicate"],
+                    "predicate": pred,
                     "object": r["object"],
                     "properties": props,
+                    "relation_properties": props,
                     "evidence_ids": props.get("evidence_ids", []),
                 }
             )
         return out
+
+    async def record_belief_revision(
+        self,
+        tenant_id: str,
+        scope_id: str,
+        old_id: str,
+        new_id: str,
+        relation_type: str = "SUPERSEDES",
+        reason: str = "",
+        namespace: str | None = None,
+    ) -> str:
+        rel_clean = "CONTRADICTS" if str(relation_type).upper() == "CONTRADICTS" else "SUPERSEDES"
+        now = datetime.now(UTC).isoformat()
+        edge_id = await self.merge_edge(
+            tenant_id=tenant_id,
+            scope_id=scope_id,
+            subject=f"episode:{new_id}",
+            predicate=rel_clean,
+            object=f"episode:{old_id}",
+            properties={
+                "confidence": 0.95 if rel_clean == "SUPERSEDES" else 0.65,
+                "reason": reason,
+                "is_current": True,
+                "valid_from": now,
+            },
+            namespace=namespace,
+        )
+        if rel_clean == "SUPERSEDES":
+            db = await self._db()
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT subject, predicate, object, properties FROM graph_edges WHERE tenant_id = ? AND scope_id = ?",
+                (tenant_id, scope_id),
+            ) as cur:
+                rows = await cur.fetchall()
+            for r in rows:
+                pred = str(r["predicate"] or "").upper()
+                if pred in ("SUPERSEDES", "CONTRADICTS"):
+                    continue
+                props = json.loads(r["properties"] or "{}")
+                eids = props.get("evidence_ids") or []
+                if len(eids) == 1 and str(eids[0]) == str(old_id):
+                    props["is_current"] = False
+                    props["valid_to"] = props.get("valid_to") or now
+                    props["superseded_by"] = new_id
+                    await db.execute(
+                        """
+                        UPDATE graph_edges SET properties = ?, updated_at = ?
+                        WHERE tenant_id = ? AND scope_id = ? AND subject = ? AND predicate = ? AND object = ?
+                        """,
+                        (
+                            json.dumps(props),
+                            now,
+                            tenant_id,
+                            scope_id,
+                            r["subject"],
+                            r["predicate"],
+                            r["object"],
+                        ),
+                    )
+            await db.commit()
+        return edge_id
 
     async def get_entity_facts_batch(
         self,
@@ -196,18 +287,33 @@ class SQLiteGraphStore(GraphStoreBase):
         if not rows or not seed_entities:
             return []
 
-        adj: dict[str, list[str]] = defaultdict(list)
+        adj: dict[str, list[tuple[str, float]]] = defaultdict(list)
         display_name: dict[str, str] = {}
         edge_evidence: dict[str, list[str]] = defaultdict(list)
+        edge_weights = {
+            "CAUSED": 1.35,
+            "CAUSAL": 1.35,
+            "TRANSITIONS_VIA": 1.30,
+            "GOAL": 1.25,
+            "STATE": 1.25,
+            "VALUE": 1.25,
+            "POLICY": 1.25,
+        }
         for r in rows:
+            pred = str(r["predicate"] or "").upper()
+            if pred in ("SUPERSEDES", "CONTRADICTS"):
+                continue
+            props = json.loads(r["properties"] or "{}")
+            if props.get("is_current") is False:
+                continue
             s = str(r["subject"])
             o = str(r["object"])
             sl, ol = s.lower(), o.lower()
             display_name[sl] = s
             display_name[ol] = o
-            adj[sl].append(ol)
-            adj[ol].append(sl)
-            props = json.loads(r["properties"] or "{}")
+            w = edge_weights.get(pred, 1.0)
+            adj[sl].append((ol, w))
+            adj[ol].append((sl, w))
             for eid in props.get("evidence_ids", []) or []:
                 edge_evidence[sl].append(str(eid))
                 edge_evidence[ol].append(str(eid))
@@ -224,9 +330,9 @@ class SQLiteGraphStore(GraphStoreBase):
                 nbrs = adj.get(u)
                 if not nbrs:
                     continue
-                share = damping * mass / len(nbrs)
-                for v in nbrs:
-                    nxt[v] = nxt.get(v, 0.0) + share
+                total_w = sum(w for _, w in nbrs) or 1.0
+                for v, w in nbrs:
+                    nxt[v] = nxt.get(v, 0.0) + damping * mass * (w / total_w)
             scores = nxt
 
         ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
@@ -306,9 +412,11 @@ class SQLiteFactStore:
         db = await self._db()
         db.row_factory = aiosqlite.Row
         cat, subject, predicate = _infer_category_subject_predicate(key)
-        now = datetime.now(UTC).isoformat()
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat()
         val_json = json.dumps(value)
         vtype = "list" if isinstance(value, list) else "string"
+        already_expired = bool(valid_to is not None and valid_to < now_dt)
 
         async with db.execute(
             "SELECT * FROM semantic_facts WHERE tenant_id = ? AND key = ? AND is_current = 1 LIMIT 1",
@@ -316,44 +424,54 @@ class SQLiteFactStore:
         ) as cur:
             existing = await cur.fetchone()
 
+        supersedes_id: str | None = None
+        new_ver = 1
         if existing is not None:
             ex = dict(existing)
             prev_ev = json.loads(ex.get("evidence_ids") or "[]")
             merged_ev = list(dict.fromkeys(prev_ev + list(evidence_ids or [])))
             new_ver = int(ex.get("version") or 1) + 1
+            if ex.get("value_json") == val_json and not already_expired:
+                await db.execute(
+                    """
+                    UPDATE semantic_facts SET
+                        confidence = ?, evidence_count = ?, evidence_ids = ?,
+                        valid_from = ?, valid_to = ?, updated_at = ?, version = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        confidence,
+                        len(merged_ev) or 1,
+                        json.dumps(merged_ev),
+                        valid_from.isoformat() if valid_from else ex.get("valid_from"),
+                        valid_to.isoformat() if valid_to else ex.get("valid_to"),
+                        now,
+                        new_ver,
+                        ex["id"],
+                    ),
+                )
+                await db.commit()
+                got = await self.get_fact(tenant_id, key, include_historical=True)
+                assert got is not None
+                return got
+            # Value changed (or explicitly expired): archive prior row and create versioned lineage
+            supersedes_id = str(ex["id"])
+            end_iso = (valid_from or now_dt).isoformat()
             await db.execute(
-                """
-                UPDATE semantic_facts SET
-                    value_json = ?, confidence = ?, evidence_count = ?, evidence_ids = ?,
-                    valid_from = ?, valid_to = ?, updated_at = ?, version = ?
-                WHERE id = ?
-                """,
-                (
-                    val_json,
-                    confidence,
-                    len(merged_ev) or 1,
-                    json.dumps(merged_ev),
-                    valid_from.isoformat() if valid_from else ex.get("valid_from"),
-                    valid_to.isoformat() if valid_to else ex.get("valid_to"),
-                    now,
-                    new_ver,
-                    ex["id"],
-                ),
+                "UPDATE semantic_facts SET is_current = 0, valid_to = COALESCE(valid_to, ?), updated_at = ? WHERE id = ?",
+                (end_iso, now, ex["id"]),
             )
-            await db.commit()
-            got = await self.get_fact(tenant_id, key)
-            assert got is not None
-            return got
 
         fid = str(uuid4())
         ev_list = list(evidence_ids or [])
+        is_curr_int = 0 if already_expired else 1
         await db.execute(
             """
             INSERT INTO semantic_facts (
                 id, tenant_id, category, key, subject, predicate, value_json, value_type,
                 context_tags, confidence, evidence_count, evidence_ids, valid_from, valid_to,
-                is_current, created_at, updated_at, version
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1)
+                is_current, created_at, updated_at, version, supersedes_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 fid,
@@ -370,12 +488,15 @@ class SQLiteFactStore:
                 json.dumps(ev_list),
                 valid_from.isoformat() if valid_from else None,
                 valid_to.isoformat() if valid_to else None,
+                is_curr_int,
                 now,
                 now,
+                new_ver,
+                supersedes_id,
             ),
         )
         await db.commit()
-        got = await self.get_fact(tenant_id, key)
+        got = await self.get_fact(tenant_id, key, include_historical=True)
         assert got is not None
         return got
 
@@ -388,10 +509,12 @@ class SQLiteFactStore:
         db = await self._db()
         db.row_factory = aiosqlite.Row
         sql = "SELECT * FROM semantic_facts WHERE tenant_id = ? AND key = ?"
+        params: list[Any] = [tenant_id, key]
         if not include_historical:
-            sql += " AND is_current = 1"
+            sql += " AND is_current = 1 AND (valid_to IS NULL OR valid_to >= ?)"
+            params.append(datetime.now(UTC).isoformat())
         sql += " ORDER BY version DESC LIMIT 1"
-        async with db.execute(sql, (tenant_id, key)) as cur:
+        async with db.execute(sql, params) as cur:
             row = await cur.fetchone()
         return self._row_to_fact(dict(row)) if row else None
 
@@ -405,10 +528,13 @@ class SQLiteFactStore:
         db = await self._db()
         db.row_factory = aiosqlite.Row
         sql = "SELECT * FROM semantic_facts WHERE tenant_id = ? AND category = ?"
+        params: list[Any] = [tenant_id, category.value]
         if current_only:
-            sql += " AND is_current = 1"
+            sql += " AND is_current = 1 AND (valid_to IS NULL OR valid_to >= ?)"
+            params.append(datetime.now(UTC).isoformat())
         sql += " ORDER BY confidence DESC, updated_at DESC LIMIT ?"
-        async with db.execute(sql, (tenant_id, category.value, limit)) as cur:
+        params.append(limit)
+        async with db.execute(sql, params) as cur:
             rows = await cur.fetchall()
         return [self._row_to_fact(dict(r)) for r in rows]
 
@@ -425,10 +551,12 @@ class SQLiteFactStore:
         db.row_factory = aiosqlite.Row
         placeholders = ", ".join("?" for _ in categories)
         sql = f"SELECT * FROM semantic_facts WHERE tenant_id = ? AND category IN ({placeholders})"
+        params: list[Any] = [tenant_id, *[c.value for c in categories]]
         if current_only:
-            sql += " AND is_current = 1"
+            sql += " AND is_current = 1 AND (valid_to IS NULL OR valid_to >= ?)"
+            params.append(datetime.now(UTC).isoformat())
         sql += " ORDER BY confidence DESC LIMIT ?"
-        params: list[Any] = [tenant_id, *[c.value for c in categories], limit]
+        params.append(limit)
         async with db.execute(sql, params) as cur:
             rows = await cur.fetchall()
         return [self._row_to_fact(dict(r)) for r in rows]
@@ -436,9 +564,10 @@ class SQLiteFactStore:
     async def get_tenant_profile(self, tenant_id: str) -> dict[str, Any]:
         db = await self._db()
         db.row_factory = aiosqlite.Row
+        now_iso = datetime.now(UTC).isoformat()
         async with db.execute(
-            "SELECT * FROM semantic_facts WHERE tenant_id = ? AND is_current = 1 ORDER BY confidence DESC LIMIT 200",
-            (tenant_id,),
+            "SELECT * FROM semantic_facts WHERE tenant_id = ? AND is_current = 1 AND (valid_to IS NULL OR valid_to >= ?) ORDER BY confidence DESC LIMIT 200",
+            (tenant_id, now_iso),
         ) as cur:
             rows = await cur.fetchall()
         grouped: dict[str, dict[str, Any]] = defaultdict(dict)
@@ -462,9 +591,10 @@ class SQLiteFactStore:
         ]
         if not tokens:
             return []
+        now_iso = datetime.now(UTC).isoformat()
         async with db.execute(
-            "SELECT * FROM semantic_facts WHERE tenant_id = ? AND is_current = 1 LIMIT 1000",
-            (tenant_id,),
+            "SELECT * FROM semantic_facts WHERE tenant_id = ? AND is_current = 1 AND (valid_to IS NULL OR valid_to >= ?) LIMIT 1000",
+            (tenant_id, now_iso),
         ) as cur:
             rows = await cur.fetchall()
         scored: list[tuple[float, SemanticFact]] = []
@@ -479,6 +609,36 @@ class SQLiteFactStore:
                 scored.append((score, fact))
         scored.sort(key=lambda x: x[0], reverse=True)
         return [f for _, f in scored[:limit]]
+
+    async def get_fact_lineage(self, tenant_id: str, key: str) -> list[SemanticFact]:
+        db = await self._db()
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM semantic_facts WHERE tenant_id = ? AND key = ? ORDER BY version ASC",
+            (tenant_id, key),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [self._row_to_fact(dict(r)) for r in rows]
+
+    async def get_superseded_chain(self, tenant_id: str, fact_id: str) -> list[SemanticFact]:
+        db = await self._db()
+        db.row_factory = aiosqlite.Row
+        chain: list[SemanticFact] = []
+        cur_id: str | None = fact_id
+        seen: set[str] = set()
+        while cur_id and cur_id not in seen:
+            seen.add(cur_id)
+            async with db.execute(
+                "SELECT * FROM semantic_facts WHERE tenant_id = ? AND id = ? LIMIT 1",
+                (tenant_id, cur_id),
+            ) as cur:
+                row = await cur.fetchone()
+            if not row:
+                break
+            fact = self._row_to_fact(dict(row))
+            chain.append(fact)
+            cur_id = fact.supersedes_id
+        return chain
 
     async def search_facts_batch(
         self,

@@ -140,6 +140,7 @@ class MemoryRecordCreate(BaseModel):
     confidence: float = 0.5
     importance: float = 0.5
     decay_rate: float | None = None
+    supersedes_id: UUID | None = None
     provenance: Provenance
 
 

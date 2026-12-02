@@ -36,7 +36,7 @@ class MemoryPacketBuilder:
                 packet.preferences.append(mem)
             elif mem_type == MemoryType.PROCEDURE:
                 packet.procedures.append(mem)
-            elif mem_type == MemoryType.CONSTRAINT:
+            elif mem_type in (MemoryType.CONSTRAINT, MemoryType.GOTCHA):
                 packet.constraints.append(mem)
             else:
                 packet.recent_episodes.append(mem)
@@ -172,6 +172,16 @@ class MemoryPacketBuilder:
                     conflicts.append(f"Conflicting facts for {key}")
             elif key:
                 fact_values[key] = fact.record.text
+        for mem in packet.all_memories:
+            meta = getattr(mem.record, "metadata", None) or {}
+            if meta.get("contested") and meta.get("contested_by"):
+                conflicts.append(
+                    f"Contested belief: '{mem.record.text[:100]}' vs '{str(meta['contested_by'])[:100]}'"
+                )
+            elif meta.get("contradicts"):
+                conflicts.append(
+                    f"Hypothesis contradicts memory {meta['contradicts']}: '{mem.record.text[:100]}'"
+                )
         return conflicts
 
     def to_llm_context(
@@ -201,16 +211,38 @@ class MemoryPacketBuilder:
         return source_label(mem.record)
 
     @staticmethod
+    def _clean_fact_or_constraint_text(raw_text: str) -> str:
+        """Strip internal hashed semantic-fact prefixes (e.g. 'alice:value:wants_x_809c8c: ...')."""
+        import re
+
+        txt = (raw_text or "").strip()
+        if not txt:
+            return ""
+        # Clean 'subject:category:predicate_hash: value' or 'predicate_809c8c: value'
+        txt = re.sub(
+            r"^(?:[a-z0-9_]+:){1,3}[a-z0-9_]+(?:_[0-9a-f]{6,16})?:\s*",
+            "",
+            txt,
+            flags=re.I,
+        )
+        txt = re.sub(r"^[a-z0-9_]+_[0-9a-f]{6,16}:\s*", "", txt, flags=re.I)
+        return txt.strip()
+
+    @staticmethod
     def _constraint_provenance(mem: RetrievedMemory) -> str:
         """Extract compact provenance string from a constraint memory."""
         meta = mem.record.metadata or {}
+        if mem.record.type == MemoryType.GOTCHA:
+            turn_id = meta.get("source_turn_id") or meta.get("trajectory_id") or ""
+            src = f" (from {turn_id})" if turn_id else ""
+            return f"[Gotcha]{src}"
         # Check for structured constraints in metadata
         constraints_meta = meta.get("constraints", [])
         if constraints_meta and isinstance(constraints_meta, list):
             first = constraints_meta[0] if constraints_meta else {}
             ctype = first.get("constraint_type", "")
-            prov = first.get("provenance", [])
-            prov_str = ", ".join(prov) if prov else ""
+            prov = first.get("provenance") or first.get("evidence_ids") or []
+            prov_str = ", ".join(str(p) for p in prov[:3]) if prov else ""
             label = f"[{ctype.title()}]" if ctype else ""
             src = f" (from {prov_str})" if prov_str else ""
             return f"{label}{src}"
@@ -259,12 +291,9 @@ class MemoryPacketBuilder:
         sections: list[str] = []
         used = 0
 
-        # 1. Constraints first (reserved budget; never truncate mid-constraint)
+        # 1. Hard Invariant Constraints Block (reserved budget; all 4 axes + policy/gotcha enforced)
         if packet.constraints:
-            must_follow = []
-            consider = []
-            # Keep constraints focused so off-topic [Value] turns don't crowd factual context
-            c_slice_cap = 6
+            c_slice_cap = 8
             try:
                 from ..core.laya_system1 import LayaSystem1Engine
 
@@ -272,41 +301,40 @@ class MemoryPacketBuilder:
                     packet.query
                     and not LayaSystem1Engine.classify_query_routing(packet.query).is_cognitive_cue
                 ):
-                    c_slice_cap = 3
+                    c_slice_cap = 5
             except Exception:
                 pass
-            for c in packet.constraints[:c_slice_cap]:
-                meta = c.record.metadata or {}
-                cmeta = meta.get("constraints", [])
-                ctype = cmeta[0].get("constraint_type", "") if cmeta else ""
-                if ctype in ("value", "policy", "preference"):
-                    must_follow.append(c)
-                else:
-                    consider.append(c)
 
-            constraint_lines: list[str] = []
-            if must_follow:
-                constraint_lines.append("## Constraints (Must Follow)\n")
-                for c in must_follow:
-                    prov = self._constraint_provenance(c)
-                    line = f'- Earlier you said: "{c.record.text}" {prov}\n'
-                    if (
-                        used + sum(len(x) for x in constraint_lines) + len(line)
-                        <= constraint_budget
+            visible_constraints = [
+                c
+                for c in packet.constraints
+                if not (c.record.metadata or {}).get("proustian_cue_pointer")
+            ][:c_slice_cap]
+            if not visible_constraints:
+                visible_constraints = list(packet.constraints[:c_slice_cap])
+
+            constraint_lines: list[str] = [
+                "## Active User Constraints (Must Follow)\n",
+                "Do NOT violate or contradict these active causal, state, goal, value, or policy constraints when answering:\n",
+            ]
+            added_any_c = False
+            for c in visible_constraints:
+                prov = self._constraint_provenance(c)
+                clean_c_txt = self._clean_fact_or_constraint_text(c.record.text)
+                line = f'- Earlier you said: "{clean_c_txt}" {prov}\n'
+                if used + sum(len(x) for x in constraint_lines) + len(line) <= constraint_budget:
+                    constraint_lines.append(line)
+                    added_any_c = True
+                elif not added_any_c:
+                    # Under ultra-tight token budgets, drop the subtitle so the first constraint still fits
+                    constraint_lines = ["## Active User Constraints (Must Follow)\n"]
+                    if used + len(constraint_lines[0]) + len(line) <= max(
+                        constraint_budget, len(constraint_lines[0]) + len(line)
                     ):
                         constraint_lines.append(line)
-            if consider:
-                constraint_lines.append("## Other Constraints to Consider\n")
-                for c in consider:
-                    prov = self._constraint_provenance(c)
-                    line = f'- You also mentioned: "{c.record.text}" {prov}\n'
-                    if (
-                        used + sum(len(x) for x in constraint_lines) + len(line)
-                        <= constraint_budget
-                    ):
-                        constraint_lines.append(line)
+                        added_any_c = True
 
-            if constraint_lines:
+            if added_any_c:
                 block = "".join(constraint_lines) + "\n"
                 sections.append(block)
                 used += len(block)
@@ -322,6 +350,24 @@ class MemoryPacketBuilder:
                 sections.append(s)
                 used += len(s)
                 remaining -= len(s)
+
+        # 1.75. Active Working Memory (active goals, sub-tasks, recent tool/env errors, session turns)
+        wm_meta = (getattr(packet, "retrieval_meta", None) or {}).get("working_memory") or {}
+        wm_md_lines = list(wm_meta.get("markdown_lines") or [])
+        if wm_md_lines and remaining > 120:
+            wm_header = "## Active Working Memory\n"
+            wm_kept: list[str] = []
+            for wline in wm_md_lines[:6]:
+                ln_fmt = f"{wline}\n" if not str(wline).endswith("\n") else str(wline)
+                if len(wm_header) + sum(len(x) for x in wm_kept) + len(ln_fmt) <= min(
+                    remaining, 900
+                ):
+                    wm_kept.append(ln_fmt)
+            if wm_kept:
+                wm_block = wm_header + "".join(wm_kept) + "\n"
+                sections.append(wm_block)
+                used += len(wm_block)
+                remaining -= len(wm_block)
 
         # 2. Facts (prioritize crisp atomic facts; cap long Chapter Summaries so episodes keep budget)
         if packet.facts and remaining > 100:
@@ -341,7 +387,7 @@ class MemoryPacketBuilder:
             ordered_facts = atomic_f[:8] + chapter_f[:2]
             for f in ordered_facts[:10]:
                 conf = f"[{f.record.confidence:.0%}]" if f.record.confidence < 1.0 else ""
-                ftxt = str(f.record.text or "")
+                ftxt = self._clean_fact_or_constraint_text(str(f.record.text or ""))
                 if ftxt.startswith("[Chapter Summary") and len(ftxt) > 380:
                     ftxt = ftxt[:377].rstrip() + "..."
                 line = f"- {ftxt}{self._source_label(f)} {conf}\n"

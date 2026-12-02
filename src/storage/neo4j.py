@@ -360,21 +360,36 @@ class Neo4jGraphStore(GraphStoreBase):
         grounding.
         """
         fallback_query = """
+        WITH [s IN $seeds | toLower(s)] AS seed_lowers
         MATCH (seed:Entity)
         WHERE seed.tenant_id = $tenant_id
           AND seed.scope_id = $scope_id
-          AND seed.entity IN $seeds
+          AND toLower(seed.entity) IN seed_lowers
 
         MATCH path = (seed)-[*1..2]-(related:Entity)
-        WHERE related.tenant_id = $tenant_id AND related.scope_id = $scope_id
+        WHERE related.tenant_id = $tenant_id
+          AND related.scope_id = $scope_id
+          AND ALL(rel IN relationships(path) WHERE
+              NOT type(rel) IN ['SUPERSEDES', 'CONTRADICTS']
+              AND coalesce(rel.is_current, true) = true
+          )
 
         WITH related,
              min(length(path)) AS min_distance,
-             count(path) AS path_count
+             sum(
+                 reduce(w = 1.0, rel IN relationships(path) |
+                     w * CASE
+                         WHEN type(rel) IN ['CAUSED', 'CAUSAL'] THEN 1.35
+                         WHEN type(rel) = 'TRANSITIONS_VIA' THEN 1.30
+                         WHEN type(rel) IN ['GOAL', 'STATE', 'VALUE', 'POLICY'] THEN 1.25
+                         ELSE 1.0
+                     END
+                 )
+             ) AS weighted_paths
 
         RETURN related.entity AS entity,
                related.entity_type AS entity_type,
-               1.0 / (min_distance + 1) * path_count AS score,
+               (1.0 / (min_distance + 1)) * weighted_paths AS score,
                properties(related) AS properties
         ORDER BY score DESC
         LIMIT $top_k
@@ -493,19 +508,73 @@ class Neo4jGraphStore(GraphStoreBase):
                 records = await result.data()
                 return list(records) if records else []
 
+    async def record_belief_revision(
+        self,
+        tenant_id: str,
+        scope_id: str,
+        old_id: str,
+        new_id: str,
+        relation_type: str = "SUPERSEDES",
+        reason: str = "",
+        namespace: str | None = None,
+    ) -> str:
+        """Record formal AGM belief-revision edge (:SUPERSEDES or :CONTRADICTS) and expire single-evidence edges."""
+        rel_clean = "CONTRADICTS" if str(relation_type).upper() == "CONTRADICTS" else "SUPERSEDES"
+        now = datetime.now(UTC).isoformat()
+        edge_id = await self.merge_edge(
+            tenant_id=tenant_id,
+            scope_id=scope_id,
+            subject=f"episode:{new_id}",
+            predicate=rel_clean,
+            object=f"episode:{old_id}",
+            properties={
+                "confidence": 0.95 if rel_clean == "SUPERSEDES" else 0.65,
+                "reason": reason,
+                "is_current": True,
+                "valid_from": now,
+            },
+            namespace=namespace,
+        )
+        if rel_clean == "SUPERSEDES":
+            invalidate_query = """
+            MATCH (a:Entity {tenant_id: $tenant_id, scope_id: $scope_id})-[r]->(b:Entity {tenant_id: $tenant_id, scope_id: $scope_id})
+            WHERE NOT type(r) IN ['SUPERSEDES', 'CONTRADICTS']
+              AND r.evidence_ids IS NOT NULL
+              AND size(r.evidence_ids) = 1
+              AND r.evidence_ids[0] = $old_id
+            SET r.is_current = false,
+                r.valid_to = coalesce(r.valid_to, $now),
+                r.superseded_by = $new_id
+            """
+            try:
+                async with self.driver.session() as session:
+                    await session.run(
+                        invalidate_query,
+                        tenant_id=tenant_id,
+                        scope_id=scope_id,
+                        old_id=old_id,
+                        new_id=new_id,
+                        now=now,
+                    )
+            except Exception as exc:
+                logger.debug("neo4j_supersede_edge_invalidation_failed", extra={"error": str(exc)})
+        return edge_id
+
     async def get_entity_facts(
         self,
         tenant_id: str,
         scope_id: str,
         entity: str,
     ) -> list[dict[str, Any]]:
-        """Get all facts (relations) about an entity."""
+        """Get all current facts (relations) about an entity."""
         query = """
         MATCH (e:Entity {
             tenant_id: $tenant_id,
-            scope_id: $scope_id,
-            entity: $entity
+            scope_id: $scope_id
         })-[r]-(other:Entity)
+        WHERE toLower(e.entity) = toLower($entity)
+          AND NOT type(r) IN ['SUPERSEDES', 'CONTRADICTS']
+          AND coalesce(r.is_current, true) = true
         RETURN type(r) AS predicate,
                CASE
                    WHEN startNode(r) = e THEN 'outgoing'
@@ -532,17 +601,7 @@ class Neo4jGraphStore(GraphStoreBase):
         scope_id: str,
         entity_names: list[str],
     ) -> dict[str, list[dict[str, Any]]]:
-        """Get relations for multiple entities in one Cypher round-trip.
-
-        Uses ``UNWIND`` to match all requested entities in a single query,
-        then groups the results by entity name in Python.
-
-        Returns a mapping ``entity_name -> list[relation_dict]`` where each
-        relation dict has the same shape as :meth:`get_entity_facts` output
-        (``predicate``, ``direction``, ``related_entity``, ``related_type``,
-        ``relation_properties``).  Entities with no relations are absent
-        from the dict; callers should use ``.get(name, [])``.
-        """
+        """Get current relations for multiple entities in one Cypher round-trip."""
         if not entity_names:
             return {}
 
@@ -550,9 +609,11 @@ class Neo4jGraphStore(GraphStoreBase):
         UNWIND $entity_names AS entity_name
         MATCH (e:Entity {
             tenant_id: $tenant_id,
-            scope_id: $scope_id,
-            entity: entity_name
+            scope_id: $scope_id
         })-[r]-(other:Entity)
+        WHERE toLower(e.entity) = toLower(entity_name)
+          AND NOT type(r) IN ['SUPERSEDES', 'CONTRADICTS']
+          AND coalesce(r.is_current, true) = true
         RETURN entity_name,
                type(r) AS predicate,
                CASE

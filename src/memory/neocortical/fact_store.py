@@ -87,7 +87,16 @@ class SemanticFactStore:
                 )
             )
             if not include_historical:
-                q = q.where(SemanticFactModel.is_current.is_(True))
+                now = datetime.now(UTC).replace(tzinfo=None)
+                q = q.where(
+                    and_(
+                        SemanticFactModel.is_current.is_(True),
+                        or_(
+                            SemanticFactModel.valid_to.is_(None),
+                            SemanticFactModel.valid_to >= now,
+                        ),
+                    )
+                )
             q = q.order_by(SemanticFactModel.version.desc()).limit(1)
             result = await session.execute(q)
             model = result.scalar_one_or_none()
@@ -243,6 +252,7 @@ class SemanticFactStore:
             )
 
         fetch_limit = max(limit, min(limit * 3, 60)) if tokens else limit
+        now = datetime.now(UTC).replace(tzinfo=None)
         async with self.session_factory() as session:
             q = (
                 select(SemanticFactModel)
@@ -250,6 +260,10 @@ class SemanticFactStore:
                     and_(
                         SemanticFactModel.tenant_id == tenant_id,
                         SemanticFactModel.is_current.is_(True),
+                        or_(
+                            SemanticFactModel.valid_to.is_(None),
+                            SemanticFactModel.valid_to >= now,
+                        ),
                         or_(*clauses),
                     )
                 )
@@ -294,6 +308,13 @@ class SemanticFactStore:
         if not entity_names:
             return {}
 
+        from sqlalchemy import func
+
+        lower_to_orig = {e.strip().lower(): e for e in entity_names if e and e.strip()}
+        if not lower_to_orig:
+            return {}
+        now = datetime.now(UTC).replace(tzinfo=None)
+
         async with self.session_factory() as session:
             q = (
                 select(SemanticFactModel)
@@ -301,7 +322,11 @@ class SemanticFactStore:
                     and_(
                         SemanticFactModel.tenant_id == tenant_id,
                         SemanticFactModel.is_current.is_(True),
-                        SemanticFactModel.subject.in_(entity_names),
+                        or_(
+                            SemanticFactModel.valid_to.is_(None),
+                            SemanticFactModel.valid_to >= now,
+                        ),
+                        func.lower(SemanticFactModel.subject).in_(list(lower_to_orig.keys())),
                     )
                 )
                 .order_by(
@@ -313,11 +338,12 @@ class SemanticFactStore:
             result = await session.execute(q)
             rows = result.scalars().all()
 
-        # Group by subject and cap per entity
+        # Group by requested entity name (case-insensitive) and cap per entity
         grouped: dict[str, list[SemanticFact]] = {}
         for row in rows:
             fact = self._model_to_fact(row)
-            bucket = grouped.setdefault(fact.subject, [])
+            key_name = lower_to_orig.get((fact.subject or "").lower(), fact.subject)
+            bucket = grouped.setdefault(key_name, [])
             if len(bucket) < limit_per_entity:
                 bucket.append(fact)
         return grouped
@@ -575,13 +601,18 @@ class SemanticFactStore:
     ) -> SemanticFact:
         """Create new fact."""
         value_type = "str" if value is None else type(value).__name__.lower()
+        parsed_subject = "user"
+        if ":" in (key or ""):
+            prefix = key.split(":", 1)[0].strip()
+            if prefix:
+                parsed_subject = prefix
         fact = SemanticFact(
             id=str(uuid4()),
             tenant_id=tenant_id,
             context_tags=context_tags,
             category=category,
             key=key,
-            subject="user",
+            subject=parsed_subject,
             predicate=predicate,
             value=value,
             value_type=value_type,

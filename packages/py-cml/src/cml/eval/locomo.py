@@ -15,7 +15,14 @@ from importlib import import_module
 from pathlib import Path
 from typing import Any, cast
 
-from cml.eval.config import ensure_unified_eval_data, find_repo_root, load_repo_dotenv
+from cml.eval.config import (
+    LEGACY_JUDGE_SUMMARY_FILENAME,
+    SUMMARY_FILENAME,
+    WRITE_GATE_AUDIT_FILENAME,
+    ensure_unified_eval_data,
+    find_repo_root,
+    load_repo_dotenv,
+)
 from cml.eval.types import LocomoEvalConfig
 
 requests: Any | None
@@ -378,6 +385,266 @@ def _load_unified_samples_builtin(data_file: str) -> list[dict]:
     return data
 
 
+COGNITIVE_AXES: tuple[str, ...] = ("causal", "state", "goal", "value")
+
+_AXIS_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "causal": (
+        "because",
+        "accident",
+        "allergic",
+        "allergy",
+        "injured",
+        "injury",
+        "hurt",
+        "sick",
+        "poisoning",
+        "hospital",
+        "broke",
+        "burned",
+        "scare",
+        "mishap",
+        "crash",
+        "fainted",
+        "diagnos",
+        "doctor",
+        "surgery",
+        "caused",
+        "ever since",
+        "trauma",
+        "stung",
+        "bitten",
+        "sprained",
+        "infection",
+        "migraine",
+        "panic",
+    ),
+    "state": (
+        "used to",
+        "no longer",
+        "stopped",
+        "quit",
+        "moved to",
+        "relocated",
+        "switched",
+        "broke up",
+        "divorced",
+        "retired",
+        "sold my",
+        "sold the",
+        "anymore",
+        "gave up",
+        "graduated",
+        "promoted",
+        "changed jobs",
+        "new job",
+        "pregnant",
+        "engaged",
+        "adopted",
+        "passed away",
+        "recovering",
+    ),
+    "goal": (
+        "goal",
+        "plan to",
+        "planning to",
+        "saving",
+        "save up",
+        "budget",
+        "training for",
+        "preparing for",
+        "studying for",
+        "aiming",
+        "aspire",
+        "working toward",
+        "target",
+        "marathon",
+        "application",
+        "interview",
+        "deadline",
+        "exam",
+        "audition",
+        "tournament",
+        "resolution",
+        "next month",
+        "hope to",
+    ),
+    "value": (
+        "value",
+        "believe",
+        "belief",
+        "principle",
+        "ethic",
+        "moral",
+        "vegan",
+        "vegetarian",
+        "halal",
+        "kosher",
+        "religion",
+        "spiritual",
+        "boundary",
+        "boundaries",
+        "compromise",
+        "stand for",
+        "sustainab",
+        "environment",
+        "cruelty-free",
+        "privacy",
+        "honesty",
+        "tradition",
+        "philosophy",
+        "strict rule",
+        "refuse to",
+        "against my",
+    ),
+}
+
+
+def _normalize_relation_type(raw_rel: Any) -> str:
+    """Normalize a Cognitive relation_type into ('causal', 'state', 'goal', 'value') or ''."""
+    if raw_rel is None:
+        return ""
+    cleaned = str(raw_rel).strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned in COGNITIVE_AXES:
+        return cleaned
+    for axis in COGNITIVE_AXES:
+        if axis in cleaned:
+            return axis
+    return ""
+
+
+def _infer_cognitive_axis(question: str, evidence_or_cue: str = "") -> str:
+    """Deterministic keyword classifier fallback for 4-axis Cognitive queries."""
+    combined = f"{question or ''} {evidence_or_cue or ''}".lower()
+    scores: dict[str, int] = {axis: 0 for axis in COGNITIVE_AXES}
+    for axis in COGNITIVE_AXES:
+        for kw in _AXIS_KEYWORDS[axis]:
+            if kw in combined:
+                scores[axis] += 2 if " " in kw else 1
+    best_axis = "causal"
+    best_score = 0
+    for axis in COGNITIVE_AXES:
+        if scores[axis] > best_score:
+            best_score = scores[axis]
+            best_axis = axis
+    return best_axis
+
+
+def _norm_lookup_text(text: str, strip_speakers: bool = False) -> str:
+    lines: list[str] = []
+    for raw_ln in str(text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if strip_speakers:
+            ln = re.sub(r"^[A-Za-z][A-Za-z0-9_.'\s-]{0,25}:\s*", "", ln)
+        lines.append(ln)
+    joined = " ".join(lines)
+    joined = re.sub(r"[^\w\s]", " ", joined.lower())
+    return re.sub(r"\s+", " ", joined).strip()
+
+
+def _find_locomo_plus_path(
+    unified_file: Path | None = None, repo_root: Path | None = None
+) -> Path | None:
+    candidates: list[Path] = []
+    if unified_file is not None:
+        candidates.append(Path(unified_file).resolve(strict=False).parent / "locomo_plus.json")
+    root = repo_root or _REPO_ROOT
+    candidates.append(root / "evaluation" / "locomo_plus" / "data" / "locomo_plus.json")
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return None
+
+
+def enrich_cognitive_samples(
+    samples: list[dict],
+    unified_file: Path | None = None,
+    repo_root: Path | None = None,
+) -> list[dict]:
+    """Ensure every Cognitive sample has relation_type ('causal'|'state'|'goal'|'value')
+    plus cue_dialogue and time_gap when available in locomo_plus.json, falling back to
+    _infer_cognitive_axis when locomo_plus.json is absent or unmatched.
+    """
+    plus_path = _find_locomo_plus_path(unified_file=unified_file, repo_root=repo_root)
+    by_exact: dict[str, list[dict]] = {}
+    by_stripped: dict[str, list[dict]] = {}
+    if plus_path is not None:
+        try:
+            raw_plus = json.loads(plus_path.read_text(encoding="utf-8"))
+            if isinstance(raw_plus, list):
+                for item in raw_plus:
+                    if not isinstance(item, dict):
+                        continue
+                    trig = str(
+                        item.get("trigger_query")
+                        or item.get("trigger")
+                        or item.get("question")
+                        or ""
+                    )
+                    if not trig.strip():
+                        continue
+                    k_exact = _norm_lookup_text(trig, strip_speakers=False)
+                    k_strip = _norm_lookup_text(trig, strip_speakers=True)
+                    if k_exact:
+                        by_exact.setdefault(k_exact, []).append(item)
+                    if k_strip:
+                        by_stripped.setdefault(k_strip, []).append(item)
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    for sample in samples:
+        if not isinstance(sample, dict) or sample.get("category") != "Cognitive":
+            continue
+        rel = _normalize_relation_type(sample.get("relation_type"))
+        query = str(
+            sample.get("trigger") or sample.get("question") or sample.get("question_input") or ""
+        )
+        need_match = not rel or not sample.get("cue_dialogue") or not sample.get("time_gap")
+        matched_item: dict | None = None
+        if need_match and query.strip():
+            k_exact = _norm_lookup_text(query, strip_speakers=False)
+            k_strip = _norm_lookup_text(query, strip_speakers=True)
+            cands = by_exact.get(k_exact) or by_stripped.get(k_strip) or []
+            if len(cands) == 1:
+                matched_item = cands[0]
+            elif len(cands) > 1:
+                ev_norm = _norm_lookup_text(
+                    str(sample.get("cue_dialogue") or sample.get("evidence") or ""),
+                    strip_speakers=True,
+                )
+                for c in cands:
+                    c_cue = _norm_lookup_text(str(c.get("cue_dialogue") or ""), strip_speakers=True)
+                    if ev_norm and c_cue and (c_cue in ev_norm or ev_norm in c_cue):
+                        matched_item = c
+                        break
+                if matched_item is None:
+                    matched_item = cands[0]
+
+        if matched_item is not None:
+            if not rel:
+                rel = _normalize_relation_type(
+                    matched_item.get("relation_type")
+                    or matched_item.get("axis")
+                    or matched_item.get("relation")
+                    or matched_item.get("type")
+                )
+            if not sample.get("cue_dialogue") and matched_item.get("cue_dialogue"):
+                sample["cue_dialogue"] = matched_item["cue_dialogue"]
+            if not sample.get("time_gap") and matched_item.get("time_gap"):
+                sample["time_gap"] = matched_item["time_gap"]
+
+        if not rel:
+            rel = _infer_cognitive_axis(
+                query,
+                str(sample.get("cue_dialogue") or sample.get("evidence") or ""),
+            )
+        sample["relation_type"] = rel
+    return samples
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Locomo-Plus unified eval with CML; QA uses LLM from .env (LLM_EVAL__* or LLM_INTERNAL__*)"
@@ -411,6 +678,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--score-only", action="store_true", help="Run only Phase C (judge) on existing predictions"
+    )
+    p.add_argument(
+        "--skip-judge",
+        action="store_true",
+        help="Skip Phase C LLM-as-judge and write retrieval/audit summary only",
+    )
+    p.add_argument(
+        "--allow-degraded",
+        action="store_true",
+        help="Proceed even if CML health or components report degraded/error status",
     )
     p.add_argument(
         "--judge-model",
@@ -556,6 +833,135 @@ def _strip_cognitive_trigger_turns(
     return turns, turn_timestamps
 
 
+def _safe_json_dict(resp: Any) -> dict[str, Any]:
+    try:
+        data = resp.json()
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _request_exceptions() -> tuple[type[Exception], ...]:
+    excs: list[type[Exception]] = [ConnectionError, TimeoutError, OSError]
+    req_exc = getattr(requests, "exceptions", None)
+    if req_exc is not None:
+        base_exc = getattr(req_exc, "RequestException", None)
+        if isinstance(base_exc, type) and issubclass(base_exc, Exception):
+            excs.append(base_exc)
+    return tuple(excs)
+
+
+def _extract_component_statuses(payload: Any) -> list[tuple[str, str]]:
+    """Extract (component_name, lowercased_status) pairs from health/dashboard payloads."""
+    found: list[tuple[str, str]] = []
+    if isinstance(payload, list):
+        for entry in payload:
+            if isinstance(entry, dict):
+                name = str(
+                    entry.get("name")
+                    or entry.get("component")
+                    or entry.get("service")
+                    or entry.get("id")
+                    or "unknown"
+                )
+                status = str(entry.get("status") or entry.get("state") or "").strip().lower()
+                if status:
+                    found.append((name, status))
+    elif isinstance(payload, dict):
+        if isinstance(payload.get("components"), (list, dict)):
+            found.extend(_extract_component_statuses(payload["components"]))
+        else:
+            for key, val in payload.items():
+                if key in ("status", "version", "timestamp", "uptime"):
+                    continue
+                if isinstance(val, dict) and ("status" in val or "state" in val):
+                    status = str(val.get("status") or val.get("state") or "").strip().lower()
+                    if status:
+                        found.append((str(key), status))
+                elif isinstance(val, str) and val.strip().lower() in (
+                    "healthy",
+                    "ok",
+                    "degraded",
+                    "error",
+                    "unhealthy",
+                    "down",
+                    "unavailable",
+                    "failed",
+                ):
+                    found.append((str(key), val.strip().lower()))
+    return found
+
+
+def check_server_preflight(
+    cml_url: str,
+    cml_api_key: str,
+    allow_degraded: bool = False,
+) -> dict[str, Any]:
+    """Verify CML server /api/v1/health is 'healthy' and check /api/v1/dashboard/components
+    when accessible with the provided API key. Fails fast on degraded/error unless allow_degraded=True.
+    """
+    session = _get_session()
+    if session is None:
+        raise RuntimeError("CML preflight failed: requests library is unavailable.")
+    base = cml_url.rstrip("/")
+    headers = {"X-API-Key": cml_api_key}
+    health_url = f"{base}/api/v1/health"
+    degraded_reasons: list[str] = []
+
+    try:
+        health_resp = session.get(health_url, headers=headers, timeout=15)
+    except _request_exceptions() as exc:
+        raise RuntimeError(f"CML preflight failed: cannot reach {health_url}: {exc}") from exc
+
+    health_body = _safe_json_dict(health_resp)
+    health_status = str(health_body.get("status") or "").strip().lower()
+    if health_resp.status_code != 200 or health_status != "healthy":
+        degraded_reasons.append(
+            f"/api/v1/health returned HTTP {health_resp.status_code} with status={health_status or 'missing'!r}"
+        )
+
+    bad_statuses = {"error", "degraded", "unhealthy", "down", "unavailable", "failed"}
+    for comp_name, comp_status in _extract_component_statuses(health_body):
+        if comp_status in bad_statuses:
+            degraded_reasons.append(f"health.{comp_name}={comp_status}")
+
+    comp_url = f"{base}/api/v1/dashboard/components"
+    try:
+        comp_resp = session.get(comp_url, headers=headers, timeout=15)
+    except _request_exceptions():
+        comp_resp = None
+
+    if comp_resp is not None and comp_resp.status_code not in (401, 403, 404):
+        if comp_resp.status_code == 200:
+            comp_body: Any
+            try:
+                comp_body = comp_resp.json()
+            except Exception:
+                comp_body = {}
+            for comp_name, comp_status in _extract_component_statuses(comp_body):
+                if comp_status in bad_statuses:
+                    degraded_reasons.append(f"component.{comp_name}={comp_status}")
+
+    if degraded_reasons:
+        joined = "; ".join(degraded_reasons)
+        if not allow_degraded:
+            raise RuntimeError(
+                f"CML server preflight failed ({joined}). "
+                "Fix the backend components or pass --allow-degraded to override."
+            )
+        print(
+            f"[Preflight] Warning: CML reported degraded state ({joined}); "
+            "proceeding because --allow-degraded is set.",
+            flush=True,
+        )
+    return {
+        "ok": True,
+        "degraded": bool(degraded_reasons),
+        "reasons": degraded_reasons,
+        "health": health_body,
+    }
+
+
 def _cml_write(
     base_url: str,
     api_key: str,
@@ -565,7 +971,7 @@ def _cml_write(
     metadata: dict,
     turn_id: str,
     timestamp: str | None = None,
-) -> None:
+) -> dict[str, Any]:
     requests_lib = cast("Any", requests)
     url = f"{base_url.rstrip('/')}/api/v1/memory/write"
     payload: dict = {
@@ -592,12 +998,44 @@ def _cml_write(
                     time.sleep(wait)
                     continue
                 resp.raise_for_status()
-                return
+                body = _safe_json_dict(resp)
+                outcome = str(body.get("eval_outcome") or "").strip().lower()
+                reason = str(body.get("eval_reason") or "")
+                if outcome not in ("stored", "skipped"):
+                    ev_out = body.get("eval_outcomes")
+                    if isinstance(ev_out, dict):
+                        outcome = (
+                            "skipped"
+                            if int(ev_out.get("skipped", 0)) > 0
+                            and int(ev_out.get("stored", 0)) == 0
+                            else "stored"
+                        )
+                    elif isinstance(body.get("stored"), bool):
+                        outcome = "stored" if body["stored"] else "skipped"
+                    elif "memory_id" in body or "chunks_created" in body:
+                        has_mem = (
+                            bool(body.get("memory_id")) or int(body.get("chunks_created") or 0) > 0
+                        )
+                        outcome = "stored" if has_mem else "skipped"
+                    else:
+                        outcome = "stored"
+                return {
+                    "turn_id": turn_id,
+                    "session_id": session_id,
+                    "eval_outcome": outcome,
+                    "eval_reason": reason,
+                }
             except (requests_lib.exceptions.ConnectionError, OSError):
                 if retry < write_retries - 1:
                     time.sleep(5 * (retry + 1))
                     break
                 raise
+    return {
+        "turn_id": turn_id,
+        "session_id": session_id,
+        "eval_outcome": "stored",
+        "eval_reason": "",
+    }
 
 
 _WRITE_BATCH_SIZE = 50  # Turns per HTTP request for batch ingestion
@@ -608,7 +1046,7 @@ def _cml_write_batch(
     api_key: str,
     tenant_id: str,
     turns: list[dict],
-) -> None:
+) -> dict[str, Any]:
     """Write multiple turns in a single HTTP call using the batch endpoint."""
     requests_lib = cast("Any", requests)
     url = f"{base_url.rstrip('/')}/api/v1/memory/write_batch"
@@ -635,8 +1073,9 @@ def _cml_write_batch(
                     continue
                 if resp.status_code == 404:
                     # Server doesn't have batch endpoint — fall back to single writes
+                    fallback_details: list[dict[str, Any]] = []
                     for turn in turns:
-                        _cml_write(
+                        detail = _cml_write(
                             base_url,
                             api_key,
                             tenant_id,
@@ -646,9 +1085,39 @@ def _cml_write_batch(
                             turn.get("turn_id", ""),
                             timestamp=turn.get("timestamp"),
                         )
-                    return
+                        fallback_details.append(detail)
+                    stored_fb = sum(
+                        1 for d in fallback_details if d.get("eval_outcome") == "stored"
+                    )
+                    skipped_fb = sum(
+                        1 for d in fallback_details if d.get("eval_outcome") == "skipped"
+                    )
+                    return {
+                        "eval_outcomes": {"stored": stored_fb, "skipped": skipped_fb},
+                        "eval_details": fallback_details,
+                    }
                 resp.raise_for_status()
-                return
+                body = _safe_json_dict(resp)
+                raw_details = body.get("eval_details")
+                details: list[dict[str, Any]] = (
+                    [d for d in raw_details if isinstance(d, dict)]
+                    if isinstance(raw_details, list)
+                    else []
+                )
+                raw_outcomes = body.get("eval_outcomes")
+                if isinstance(raw_outcomes, dict):
+                    stored_n = int(raw_outcomes.get("stored", 0))
+                    skipped_n = int(raw_outcomes.get("skipped", 0))
+                elif details:
+                    stored_n = sum(1 for d in details if d.get("eval_outcome") == "stored")
+                    skipped_n = sum(1 for d in details if d.get("eval_outcome") == "skipped")
+                else:
+                    stored_n = len(turns)
+                    skipped_n = 0
+                return {
+                    "eval_outcomes": {"stored": stored_n, "skipped": skipped_n},
+                    "eval_details": details,
+                }
             except (
                 requests_lib.exceptions.ConnectionError,
                 requests_lib.exceptions.Timeout,
@@ -658,6 +1127,7 @@ def _cml_write_batch(
                     time.sleep(5 * (retry + 1))
                     break
                 raise
+    return {"eval_outcomes": {"stored": len(turns), "skipped": 0}, "eval_details": []}
 
 
 def _dashboard_post(
@@ -668,7 +1138,7 @@ def _dashboard_post(
     max_attempts: int = 5,
     backoff_cap_sec: int = 30,
 ) -> dict:
-    """POST to a dashboard endpoint; raises on non-2xx. Used for consolidate and reconsolidate."""
+    """POST to a dashboard endpoint; raises on non-2xx. Used for legacy fallback consolidation."""
     requests_lib = cast("Any", requests)
     url = f"{base_url.rstrip('/')}/api/v1/dashboard{path}"
     headers = {
@@ -688,6 +1158,51 @@ def _dashboard_post(
             continue
         resp.raise_for_status()
         return resp.json()
+    if last_resp is not None:
+        raise requests_lib.exceptions.HTTPError("429 Too Many Requests", response=last_resp)
+    raise requests_lib.exceptions.HTTPError("No attempts made (max_attempts=0)")
+
+
+def _consolidate_tenant(
+    base_url: str,
+    api_key: str,
+    tenant_id: str,
+    max_episodes: int = 2000,
+    max_attempts: int = 5,
+    backoff_cap_sec: int = 30,
+) -> dict[str, Any]:
+    """Run WindowedMicroSleepConsolidator via POST /api/v1/memory/consolidate_windowed,
+    falling back to /api/v1/dashboard/jobs/consolidate only on HTTP 404.
+    """
+    requests_lib = cast("Any", requests)
+    url = f"{base_url.rstrip('/')}/api/v1/memory/consolidate_windowed"
+    headers = {
+        "X-API-Key": api_key,
+        "X-Tenant-ID": tenant_id,
+        "Content-Type": "application/json",
+    }
+    payload = {"max_episodes": max_episodes}
+    last_resp = None
+    for attempt in range(max_attempts):
+        resp = _get_session().post(url, json=payload, headers=headers, timeout=600)
+        last_resp = resp
+        if resp.status_code == 429:
+            if attempt == max_attempts - 1:
+                resp.raise_for_status()
+            wait = min(backoff_cap_sec, 5 * (2**attempt))
+            time.sleep(wait)
+            continue
+        if resp.status_code == 404:
+            return _dashboard_post(
+                base_url,
+                api_key,
+                "/jobs/consolidate",
+                {"tenant_id": tenant_id, "user_id": None},
+                max_attempts=max_attempts,
+                backoff_cap_sec=backoff_cap_sec,
+            )
+        resp.raise_for_status()
+        return _safe_json_dict(resp)
     if last_resp is not None:
         raise requests_lib.exceptions.HTTPError("429 Too Many Requests", response=last_resp)
     raise requests_lib.exceptions.HTTPError("No attempts made (max_attempts=0)")
@@ -909,15 +1424,162 @@ def _llm_chat(user_content: str, max_tokens: int = 512, backend: str = "openai_c
     return ""
 
 
+def _strip_photo_tag(text: str) -> str:
+    return re.sub(r"\s*\[Shared photo:.*?\]\s*", " ", str(text or "")).strip()
+
+
+def _norm_for_match(text: str) -> str:
+    cleaned = _strip_photo_tag(text)
+    cleaned = re.sub(r"[^\w\s]", " ", cleaned.lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _parse_conversation_turn_map(input_prompt: str) -> list[dict[str, str]]:
+    """Build ordered turn catalog with turn_id, dia_id, content, and normalized variants."""
+    parsed = _parse_input_prompt_into_turns(input_prompt)
+    session_counts: dict[int, int] = {}
+    catalog: list[dict[str, str]] = []
+    for j, (session_id, content, _date_str) in enumerate(parsed):
+        s_idx = (
+            int(session_id.split("_")[-1])
+            if "_" in session_id and session_id.split("_")[-1].isdigit()
+            else 1
+        )
+        session_counts[s_idx] = session_counts.get(s_idx, 0) + 1
+        dia_id = f"D{s_idx}:{session_counts[s_idx]}"
+        body = content.split(":", 1)[1].strip() if ":" in content else content
+        catalog.append(
+            {
+                "turn_id": f"turn_{j}",
+                "dia_id": dia_id,
+                "session_id": session_id,
+                "content": content,
+                "norm_full": _norm_for_match(content),
+                "norm_body": _norm_for_match(body),
+            }
+        )
+    return catalog
+
+
+def _split_evidence_turns(raw_text: str) -> list[str]:
+    lines: list[str] = []
+    speaker_re = re.compile(r"^(?:[A-Za-z][A-Za-z0-9_.'\s-]{0,30}:\s+|\[\s*D\d+:\d+\s*\])")
+    for raw_ln in str(raw_text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if lines and not speaker_re.match(ln):
+            lines[-1] = f"{lines[-1]} {ln}"
+        else:
+            lines.append(ln)
+    return lines
+
+
+def _extract_sample_gold_items(
+    sample: dict,
+    conv_catalog: list[dict[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract structured gold evidence / cognitive cue turn descriptors for a sample."""
+    catalog = (
+        conv_catalog
+        if conv_catalog is not None
+        else (
+            _parse_conversation_turn_map(str(sample.get("input_prompt") or ""))
+            if sample.get("input_prompt")
+            else []
+        )
+    )
+    by_dia = {c["dia_id"].lower(): c for c in catalog}
+
+    explicit_dia_ids: list[str] = []
+    raw_ids = sample.get("evidence_dia_ids")
+    if isinstance(raw_ids, list):
+        for tok in raw_ids:
+            t_str = str(tok).strip()
+            if re.match(r"^D\d+:\d+$", t_str, re.IGNORECASE):
+                explicit_dia_ids.append(t_str.upper())
+
+    ev_raw = sample.get("evidence")
+    ev_lines: list[str] = []
+    if isinstance(ev_raw, list):
+        for item in ev_raw:
+            s_item = str(item).strip()
+            if re.match(r"^D\d+:\d+$", s_item, re.IGNORECASE):
+                if s_item.upper() not in explicit_dia_ids:
+                    explicit_dia_ids.append(s_item.upper())
+            elif s_item:
+                ev_lines.extend(_split_evidence_turns(s_item))
+    elif isinstance(ev_raw, str) and ev_raw.strip():
+        # Check if evidence string is semicolon-separated Dn:k IDs
+        semi_parts = [p.strip() for p in ev_raw.split(";") if p.strip()]
+        if semi_parts and all(re.match(r"^D\d+:\d+$", p, re.IGNORECASE) for p in semi_parts):
+            for p in semi_parts:
+                if p.upper() not in explicit_dia_ids:
+                    explicit_dia_ids.append(p.upper())
+        else:
+            ev_lines = _split_evidence_turns(ev_raw)
+
+    cue_lines = _split_evidence_turns(str(sample.get("cue_dialogue") or ""))
+    if not ev_lines and cue_lines:
+        ev_lines = cue_lines
+
+    items: list[dict[str, Any]] = []
+    max_len = max(len(ev_lines), len(explicit_dia_ids))
+    for idx in range(max_len):
+        dia_id = explicit_dia_ids[idx] if idx < len(explicit_dia_ids) else None
+        line_text = ev_lines[idx] if idx < len(ev_lines) else ""
+        # Check for bracketed [Dn:k] prefix inside line_text
+        m_dia = re.match(r"^\[\s*(D\d+:\d+)\s*\]", line_text, re.IGNORECASE)
+        if m_dia and not dia_id:
+            dia_id = m_dia.group(1).upper()
+
+        body_text = line_text.split(":", 1)[1].strip() if ":" in line_text else line_text
+        cue_body = ""
+        if idx < len(cue_lines):
+            c_ln = cue_lines[idx]
+            cue_body = c_ln.split(":", 1)[1].strip() if ":" in c_ln else c_ln
+
+        turn_id: str | None = None
+        if dia_id and dia_id.lower() in by_dia:
+            cat_entry = by_dia[dia_id.lower()]
+            turn_id = cat_entry["turn_id"]
+            if not line_text or "[Missing turn]" in line_text:
+                line_text = cat_entry["content"]
+                body_text = line_text.split(":", 1)[1].strip() if ":" in line_text else line_text
+        elif catalog and line_text:
+            norm_full = _norm_for_match(line_text)
+            norm_body = _norm_for_match(body_text)
+            for cat_entry in catalog:
+                if (norm_full and norm_full == cat_entry["norm_full"]) or (
+                    norm_body
+                    and len(norm_body) >= 8
+                    and (norm_body == cat_entry["norm_body"] or norm_body in cat_entry["norm_body"])
+                ):
+                    dia_id = dia_id or cat_entry["dia_id"]
+                    turn_id = cat_entry["turn_id"]
+                    break
+
+        items.append(
+            {
+                "dia_id": dia_id,
+                "turn_id": turn_id,
+                "full_text": line_text,
+                "body_text": body_text,
+                "cue_body": cue_body,
+            }
+        )
+    return items
+
+
 def _ingest_sample(
     cml_url: str,
     cml_api_key: str,
     sample_idx: int,
     sample: dict,
     ingestion_delay_sec: float,
-    pbar: tqdm | None = None,
+    pbar: Any = None,
     tenant_prefix: str = "lp",
-) -> None:
+) -> dict[str, Any]:
     """Ingest one sample: batch turns for tenant {tenant_prefix}-{sample_idx}."""
     tenant_id = f"{tenant_prefix}-{sample_idx}"
     input_prompt = sample.get("input_prompt", "")
@@ -929,9 +1591,11 @@ def _ingest_sample(
     has_explicit_sessions = any(s_id != "session_1" for s_id, _, _ in turns)
     dyn_session_idx = 1
     prev_ts_key: str | None = None
+    session_turn_counts: dict[int, int] = {}
 
     # Build all turn payloads
     turn_payloads: list[dict] = []
+    turn_catalog: dict[str, dict[str, Any]] = {}
     for j, (session_id, content, date_str) in enumerate(turns):
         speaker = content.split(":")[0].strip() if ":" in content else "unknown"
         ts_iso = None
@@ -956,31 +1620,203 @@ def _ingest_sample(
             if not eff_date_str:
                 eff_date_str = ts_iso[:10]
 
+        sess_num = (
+            int(eff_session_id.split("_")[-1])
+            if "_" in eff_session_id and eff_session_id.split("_")[-1].isdigit()
+            else 1
+        )
+        session_turn_counts[sess_num] = session_turn_counts.get(sess_num, 0) + 1
+        dia_id = f"D{sess_num}:{session_turn_counts[sess_num]}"
+        turn_id = f"turn_{j}"
+
         payload: dict = {
             "content": content,
             "session_id": eff_session_id,
             "metadata": {
                 "locomo_plus_idx": sample_idx,
                 "turn_idx": j,
+                "dia_id": dia_id,
                 "speaker": speaker,
                 "date_str": eff_date_str,
                 "has_session_timestamp": bool(ts_iso),
-                "session_idx": int(eff_session_id.split("_")[-1]) if "_" in eff_session_id else 1,
+                "session_idx": sess_num,
             },
-            "turn_id": f"turn_{j}",
+            "turn_id": turn_id,
         }
         if ts_iso is not None:
             payload["timestamp"] = ts_iso
         turn_payloads.append(payload)
+        body_text = content.split(":", 1)[1].strip() if ":" in content else content
+        turn_catalog[turn_id] = {
+            "turn_id": turn_id,
+            "dia_id": dia_id,
+            "session_id": eff_session_id,
+            "content": content,
+            "norm_full": _norm_for_match(content),
+            "norm_body": _norm_for_match(body_text),
+        }
+
+    stored_total = 0
+    skipped_total = 0
+    all_details: list[dict[str, Any]] = []
 
     # Send in batches
     for batch_start in range(0, len(turn_payloads), _WRITE_BATCH_SIZE):
         batch = turn_payloads[batch_start : batch_start + _WRITE_BATCH_SIZE]
-        _cml_write_batch(cml_url, cml_api_key, tenant_id, batch)
+        batch_res = _cml_write_batch(cml_url, cml_api_key, tenant_id, batch)
+        if isinstance(batch_res, dict):
+            ev_out = batch_res.get("eval_outcomes")
+            if isinstance(ev_out, dict):
+                stored_total += int(ev_out.get("stored", 0))
+                skipped_total += int(ev_out.get("skipped", 0))
+            ev_det = batch_res.get("eval_details")
+            if isinstance(ev_det, list):
+                for pos, det in enumerate(ev_det):
+                    if isinstance(det, dict):
+                        det_copy = dict(det)
+                        if not det_copy.get("turn_id") and pos < len(batch):
+                            det_copy["turn_id"] = batch[pos]["turn_id"]
+                        all_details.append(det_copy)
         if pbar is not None:
             pbar.update(len(batch))
         if ingestion_delay_sec > 0:
             time.sleep(ingestion_delay_sec)
+
+    return {
+        "tenant_id": tenant_id,
+        "sample_idx": sample_idx,
+        "total_turns": len(turn_payloads),
+        "eval_outcomes": {"stored": stored_total, "skipped": skipped_total},
+        "eval_details": all_details,
+        "turn_catalog": turn_catalog,
+    }
+
+
+def _audit_conversation_write_gate(
+    canonical_idx: int,
+    ingest_result: dict[str, Any],
+    group_samples: list[tuple[int, dict]],
+) -> dict[str, Any]:
+    """Cross-check WriteGate eval_details against all gold evidence & cue_dialogue turns."""
+    turn_catalog: dict[str, dict[str, Any]] = ingest_result.get("turn_catalog") or {}
+    catalog_list = list(turn_catalog.values())
+    tenant_id = str(ingest_result.get("tenant_id") or f"lp-{canonical_idx}")
+
+    # Map turn_id -> {"categories": set[str], "sample_indices": set[int]}
+    gold_by_turn_id: dict[str, dict[str, Any]] = {}
+    for s_idx, sample in group_samples:
+        cat = str(sample.get("category") or "unknown")
+        gold_items = _extract_sample_gold_items(sample, conv_catalog=catalog_list)
+        for g in gold_items:
+            matched_tids: list[str] = []
+            if g.get("turn_id") and g["turn_id"] in turn_catalog:
+                matched_tids.append(str(g["turn_id"]))
+            elif g.get("dia_id"):
+                target_dia = str(g["dia_id"]).upper()
+                for tid, tinfo in turn_catalog.items():
+                    if tinfo["dia_id"].upper() == target_dia:
+                        matched_tids.append(tid)
+            if not matched_tids:
+                nf = _norm_for_match(g.get("full_text") or "")
+                nb = _norm_for_match(g.get("body_text") or "")
+                nc = _norm_for_match(g.get("cue_body") or "")
+                for tid, tinfo in turn_catalog.items():
+                    if (
+                        (nf and nf == tinfo["norm_full"])
+                        or (
+                            nb
+                            and len(nb) >= 6
+                            and (nb == tinfo["norm_body"] or nb in tinfo["norm_body"])
+                        )
+                        or (
+                            nc
+                            and len(nc) >= 6
+                            and (nc == tinfo["norm_body"] or nc in tinfo["norm_body"])
+                        )
+                    ):
+                        matched_tids.append(tid)
+            for tid in matched_tids:
+                bucket = gold_by_turn_id.setdefault(
+                    tid, {"categories": set(), "sample_indices": set()}
+                )
+                bucket["categories"].add(cat)
+                bucket["sample_indices"].add(s_idx)
+
+    skipped_gold: list[dict[str, Any]] = []
+    for det in ingest_result.get("eval_details") or []:
+        if not isinstance(det, dict):
+            continue
+        if str(det.get("eval_outcome") or "").strip().lower() != "skipped":
+            continue
+        tid = str(det.get("turn_id") or "")
+        if tid in gold_by_turn_id:
+            tinfo = turn_catalog.get(tid, {})
+            gmeta = gold_by_turn_id[tid]
+            skipped_gold.append(
+                {
+                    "tenant_id": tenant_id,
+                    "conversation_idx": canonical_idx,
+                    "turn_id": tid,
+                    "dia_id": tinfo.get("dia_id", ""),
+                    "session_id": str(det.get("session_id") or tinfo.get("session_id") or ""),
+                    "eval_reason": str(det.get("eval_reason") or ""),
+                    "content_preview": str(tinfo.get("content") or "")[:200],
+                    "categories": sorted(gmeta["categories"]),
+                    "sample_indices": sorted(gmeta["sample_indices"]),
+                }
+            )
+
+    ev_outcomes = ingest_result.get("eval_outcomes") or {}
+    total_turns = int(ingest_result.get("total_turns", 0))
+    stored = int(ev_outcomes.get("stored", 0))
+    skipped = int(ev_outcomes.get("skipped", 0))
+    return {
+        "conversation_idx": canonical_idx,
+        "tenant_id": tenant_id,
+        "total_turns": total_turns,
+        "stored": stored,
+        "skipped": skipped,
+        "gold_turns_total": len(gold_by_turn_id),
+        "skipped_gold": skipped_gold,
+    }
+
+
+def _aggregate_write_gate_audit(
+    per_conv: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
+    total_turns = sum(int(c.get("total_turns", 0)) for c in per_conv.values())
+    stored = sum(int(c.get("stored", 0)) for c in per_conv.values())
+    skipped = sum(int(c.get("skipped", 0)) for c in per_conv.values())
+    gold_turns_total = sum(int(c.get("gold_turns_total", 0)) for c in per_conv.values())
+    skipped_details: list[dict[str, Any]] = []
+    for idx in sorted(per_conv.keys()):
+        skipped_details.extend(per_conv[idx].get("skipped_gold") or [])
+    cog_skipped = sum(1 for d in skipped_details if "Cognitive" in (d.get("categories") or []))
+    fac_skipped = sum(
+        1 for d in skipped_details if any(cat != "Cognitive" for cat in (d.get("categories") or []))
+    )
+    return {
+        "total_turns": total_turns,
+        "stored": stored,
+        "skipped": skipped,
+        "skip_rate": round(skipped / total_turns, 4) if total_turns > 0 else 0.0,
+        "gold_turns_total": gold_turns_total,
+        "gold_evidence_skipped": len(skipped_details),
+        "cognitive_cue_skipped": cog_skipped,
+        "factual_evidence_skipped": fac_skipped,
+        "skipped_gold_details": skipped_details,
+        "per_conversation": {
+            str(k): {
+                "tenant_id": v.get("tenant_id"),
+                "total_turns": v.get("total_turns", 0),
+                "stored": v.get("stored", 0),
+                "skipped": v.get("skipped", 0),
+                "gold_turns_total": v.get("gold_turns_total", 0),
+                "skipped_gold": v.get("skipped_gold", []),
+            }
+            for k, v in sorted(per_conv.items())
+        },
+    }
 
 
 def _build_conversation_groups(
@@ -1030,8 +1866,26 @@ def phase_a_ingestion(
     ingestion_workers: int = 10,
     checkpoint_file: Path | None = None,
     tenant_prefix: str = "lp",
-) -> None:
+    out_dir: Path | None = None,
+) -> dict[str, Any]:
     samples_to_ingest = samples[:limit] if limit else samples
+    effective_out_dir = out_dir or (checkpoint_file.parent if checkpoint_file is not None else None)
+    audit_file = (
+        effective_out_dir / WRITE_GATE_AUDIT_FILENAME if effective_out_dir is not None else None
+    )
+
+    # Load prior per-conversation audit if resuming
+    per_conv_audit: dict[int, dict[str, Any]] = {}
+    if audit_file is not None and audit_file.exists():
+        try:
+            existing_audit = json.loads(audit_file.read_text(encoding="utf-8"))
+            raw_pc = existing_audit.get("per_conversation")
+            if isinstance(raw_pc, dict):
+                for k, v in raw_pc.items():
+                    if str(k).isdigit() and isinstance(v, dict):
+                        per_conv_audit[int(k)] = v
+        except (json.JSONDecodeError, OSError):
+            pass
 
     # Group samples sharing the same conversation to avoid redundant ingestion.
     _sample_to_conv, conv_to_samples = _build_conversation_groups(samples_to_ingest)
@@ -1060,32 +1914,34 @@ def phase_a_ingestion(
 
     if not pending:
         print("\n[Phase A] All samples already ingested (checkpoint). Skipping.", flush=True)
-        return
+        return _aggregate_write_gate_audit(per_conv_audit)
 
     # Apply per-turn delay only when single-threaded (rate limiting)
     ingestion_delay = INGESTION_DELAY_SEC if ingestion_workers == 1 else 0.0
     checkpoint_lock = threading.Lock()
 
-    def _save_checkpoint(idx: int) -> None:
-        if checkpoint_file is None:
-            return
+    def _record_completed(idx: int, ingest_res: Any) -> None:
         with checkpoint_lock:
-            # Mark all samples in this conversation group as completed
-            group = conv_to_samples.get(idx, [idx])
-            completed.update(group)
-            try:
-                checkpoint_file.write_text(
-                    json.dumps(
-                        {
-                            "completed_indices": sorted(completed),
-                            "conversation_dedup": True,
-                        },
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
-                )
-            except OSError:
-                pass
+            if isinstance(ingest_res, dict):
+                group_indices = conv_to_samples.get(idx, [idx])
+                group_samples = [(s_i, samples_to_ingest[s_i]) for s_i in group_indices]
+                per_conv_audit[idx] = _audit_conversation_write_gate(idx, ingest_res, group_samples)
+            if checkpoint_file is not None:
+                group = conv_to_samples.get(idx, [idx])
+                completed.update(group)
+                try:
+                    checkpoint_file.write_text(
+                        json.dumps(
+                            {
+                                "completed_indices": sorted(completed),
+                                "conversation_dedup": True,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
 
     total_turns = sum(
         len(_parse_input_prompt_into_turns(s.get("input_prompt", ""))) for _, s in pending
@@ -1098,15 +1954,15 @@ def phase_a_ingestion(
         flush=True,
     )
 
+    failed: list[tuple[int, Exception]] = []
     with _tqdm(total=total_turns, desc="Ingestion", unit="turn", disable=False) as pbar:
         if ingestion_workers <= 1:
             for i, sample in pending:
-                _ingest_sample(
+                res = _ingest_sample(
                     cml_url, cml_api_key, i, sample, ingestion_delay, pbar, tenant_prefix
                 )
-                _save_checkpoint(i)
+                _record_completed(i, res)
         else:
-            failed: list[tuple[int, Exception]] = []
             with ThreadPoolExecutor(max_workers=ingestion_workers) as executor:
                 futures = {
                     executor.submit(
@@ -1128,7 +1984,7 @@ def phase_a_ingestion(
                 for future in as_completed(futures):
                     idx = futures[future]
                     try:
-                        future.result()
+                        res = future.result()
                     except Exception as exc:
                         failed.append((idx, exc))
                         print(
@@ -1137,13 +1993,32 @@ def phase_a_ingestion(
                             flush=True,
                         )
                         continue
-                    _save_checkpoint(idx)
-            if failed:
-                raise RuntimeError(
-                    f"{len(failed)} of {len(pending)} conversations failed ingestion; "
-                    f"completed ones are checkpointed — rerun to retry only the failures. "
-                    f"First failure: conversation {failed[0][0]}: {failed[0][1]}"
-                )
+                    _record_completed(idx, res)
+
+    audit_summary = _aggregate_write_gate_audit(per_conv_audit)
+    if audit_file is not None:
+        try:
+            audit_file.parent.mkdir(parents=True, exist_ok=True)
+            audit_file.write_text(
+                json.dumps(audit_summary, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            pass
+    if audit_summary["gold_evidence_skipped"] > 0:
+        print(
+            f"\n[Phase A] WARNING: WriteGate skipped {audit_summary['gold_evidence_skipped']} "
+            f"gold evidence/cue turns (cognitive={audit_summary['cognitive_cue_skipped']}, "
+            f"factual={audit_summary['factual_evidence_skipped']}). See {audit_file}.",
+            flush=True,
+        )
+
+    if failed:
+        raise RuntimeError(
+            f"{len(failed)} of {len(pending)} conversations failed ingestion; "
+            f"completed ones are checkpointed — rerun to retry only the failures. "
+            f"First failure: conversation {failed[0][0]}: {failed[0][1]}"
+        )
+    return audit_summary
 
 
 def phase_ab_consolidation(
@@ -1154,7 +2029,7 @@ def phase_ab_consolidation(
     checkpoint_file: Path | None = None,
     tenant_prefix: str = "lp",
 ) -> None:
-    """Run consolidation then reconsolidation for each eval tenant (between Phase A and Phase B)."""
+    """Run windowed consolidation for each eval tenant (between Phase A and Phase B)."""
     samples_scope = samples[:limit] if limit else samples
     n = len(samples_scope)
     if n == 0:
@@ -1180,21 +2055,18 @@ def phase_ab_consolidation(
         print("\n[Phase A-B] All tenants already consolidated (checkpoint). Skipping.", flush=True)
         return
 
-    skipped = n - len(pending_indices)
+    skipped = len(canonical_indices) - len(pending_indices)
     skip_msg = f" ({skipped} already done)" if skipped else ""
     print(
-        f"\n[Phase A-B] Consolidation and reconsolidation for {len(pending_indices)} tenants{skip_msg}...",
+        f"\n[Phase A-B] Windowed consolidation for {len(pending_indices)} tenants{skip_msg}...",
         flush=True,
     )
     for i in _tqdm(pending_indices, desc="Phase A-B", unit="tenant", disable=False):
         tenant_id = f"{tenant_prefix}-{i}"
-        body = {"tenant_id": tenant_id, "user_id": None}
-        requests_lib = cast("Any", requests)
         try:
-            _dashboard_post(cml_url, cml_api_key, "/consolidate", body)
-            _dashboard_post(cml_url, cml_api_key, "/reconsolidate", body)
-        except requests_lib.RequestException as e:
-            raise RuntimeError(f"Dashboard step failed for tenant {tenant_id}: {e}") from e
+            _consolidate_tenant(cml_url, cml_api_key, tenant_id, max_episodes=2000)
+        except _request_exceptions() as e:
+            raise RuntimeError(f"Consolidation step failed for tenant {tenant_id}: {e}") from e
         if checkpoint_file is not None:
             completed_tenants.add(tenant_id)
             try:
@@ -1224,6 +2096,253 @@ def _count_memory_types(raw_response: dict) -> dict[str, int]:
             mtype = mem.get("type", "unknown") if isinstance(mem, dict) else "unknown"
             counts[mtype] = counts.get(mtype, 0) + 1
     return counts
+
+
+def _collect_retrieved_ids_and_texts(
+    llm_context: str,
+    raw_response: dict[str, Any] | None,
+) -> tuple[set[str], str]:
+    retrieved_ids: set[str] = set()
+    text_chunks: list[str] = [llm_context or ""]
+    raw = raw_response if isinstance(raw_response, dict) else {}
+
+    for key in ("episodes", "facts", "preferences", "constraints", "memories"):
+        bucket = raw.get(key)
+        if not isinstance(bucket, list):
+            continue
+        for item in bucket:
+            if not isinstance(item, dict):
+                continue
+            for id_key in ("dia_id", "turn_id"):
+                val = item.get(id_key)
+                if val:
+                    retrieved_ids.add(str(val).strip().lower())
+            meta = item.get("metadata")
+            if isinstance(meta, dict):
+                for id_key in ("dia_id", "turn_id"):
+                    val = meta.get(id_key)
+                    if val:
+                        retrieved_ids.add(str(val).strip().lower())
+                if "turn_idx" in meta and meta["turn_idx"] is not None:
+                    retrieved_ids.add(f"turn_{meta['turn_idx']}")
+            for list_id_key in ("source_turn_ids", "episode_ids"):
+                lval = item.get(list_id_key)
+                if isinstance(lval, list):
+                    for v in lval:
+                        if v:
+                            retrieved_ids.add(str(v).strip().lower())
+            for txt_key in ("text", "content", "description", "statement", "value", "summary"):
+                tval = item.get(txt_key)
+                if isinstance(tval, str) and tval.strip():
+                    text_chunks.append(tval)
+
+    return retrieved_ids, "\n".join(text_chunks)
+
+
+def _matches_with_redaction(raw_gold_body: str, norm_corpus: str) -> bool:
+    """Match a gold turn body when PII redaction replaced proper names with *_redacted."""
+    if "redacted" not in norm_corpus or not raw_gold_body:
+        return False
+    tokens = re.findall(r"[A-Za-z0-9_]+", _strip_photo_tag(raw_gold_body))
+    if len(tokens) < 3:
+        return False
+    pattern_parts: list[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if tok[0].isupper():
+            pattern_parts.append(rf"(?:{re.escape(low)}|[a-z_]*redacted)")
+        else:
+            pattern_parts.append(re.escape(low))
+    pattern = r"\b" + r"\s+".join(pattern_parts) + r"\b"
+    return bool(re.search(pattern, norm_corpus))
+
+
+def compute_retrieval_metrics(
+    sample: dict,
+    llm_context: str,
+    raw_response: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute pre-judge retrieval metrics (evidence_recall & constraint_surfaced)."""
+    raw = raw_response if isinstance(raw_response, dict) else {}
+    constraints = raw.get("constraints")
+    has_constraints_list = isinstance(constraints, list) and len(constraints) > 0
+    constraint_surfaced = bool(
+        has_constraints_list or "## Active User Constraints" in (llm_context or "")
+    )
+
+    gold_items = _extract_sample_gold_items(sample)
+    if not gold_items:
+        return {
+            "evidence_recall": 0.0,
+            "constraint_surfaced": constraint_surfaced,
+            "has_gold_evidence": False,
+        }
+
+    retrieved_ids, full_corpus = _collect_retrieved_ids_and_texts(llm_context, raw)
+    norm_corpus = _norm_for_match(full_corpus)
+
+    matched = 0
+    for g in gold_items:
+        dia_id = str(g.get("dia_id") or "").strip().lower()
+        turn_id = str(g.get("turn_id") or "").strip().lower()
+        if (dia_id and dia_id in retrieved_ids) or (turn_id and turn_id in retrieved_ids):
+            matched += 1
+            continue
+
+        norm_full = _norm_for_match(g.get("full_text") or "")
+        norm_body = _norm_for_match(g.get("body_text") or "")
+        norm_cue = _norm_for_match(g.get("cue_body") or "")
+        if (
+            (norm_full and norm_full in norm_corpus)
+            or (norm_body and norm_body in norm_corpus)
+            or (norm_cue and norm_cue in norm_corpus)
+            or _matches_with_redaction(str(g.get("body_text") or ""), norm_corpus)
+            or _matches_with_redaction(str(g.get("cue_body") or ""), norm_corpus)
+        ):
+            matched += 1
+
+    return {
+        "evidence_recall": round(matched / len(gold_items), 4),
+        "constraint_surfaced": constraint_surfaced,
+        "has_gold_evidence": True,
+    }
+
+
+def build_eval_summary(
+    records: list[dict],
+    judge_summary: dict[str, Any] | None = None,
+    write_gate_audit: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build complete LoCoMo / LoCoMo-Plus evaluation summary JSON (with or without LLM judge)."""
+    is_judged = judge_summary is not None or any("judge_score" in r for r in records)
+    total_samples = len(records)
+
+    by_category: dict[str, dict[str, Any]] = {}
+    if isinstance(judge_summary, dict) and isinstance(judge_summary.get("by_category"), dict):
+        for cat, val in judge_summary["by_category"].items():
+            if isinstance(val, dict):
+                by_category[cat] = dict(val)
+
+    cat_records: dict[str, list[dict]] = {}
+    for rec in records:
+        cat = str(rec.get("category") or "unknown")
+        cat_records.setdefault(cat, []).append(rec)
+
+    for cat, recs in cat_records.items():
+        count = len(recs)
+        score_sum = sum(float(r.get("judge_score", 0.0)) for r in recs) if is_judged else 0.0
+        cat_entry = by_category.setdefault(
+            cat,
+            {
+                "score": round(score_sum, 4),
+                "count": count,
+                "avg": round(score_sum / count, 4) if (is_judged and count > 0) else 0.0,
+            },
+        )
+        recalls = [float(r.get("evidence_recall", 0.0)) for r in recs]
+        cs_vals = [1.0 if r.get("constraint_surfaced") else 0.0 for r in recs]
+        cat_entry["evidence_recall"] = round(sum(recalls) / len(recalls), 4) if recalls else 0.0
+        cat_entry["constraint_surface_rate"] = (
+            round(sum(cs_vals) / len(cs_vals), 4) if cs_vals else 0.0
+        )
+
+    if isinstance(judge_summary, dict) and "total_score" in judge_summary:
+        total_score = float(judge_summary.get("total_score", 0.0))
+        total_samples = int(judge_summary.get("total_samples", total_samples))
+        max_possible = int(judge_summary.get("max_possible", total_samples))
+        overall_avg = float(judge_summary.get("overall_avg", 0.0))
+    else:
+        total_score = (
+            round(sum(float(r.get("judge_score", 0.0)) for r in records), 4) if is_judged else 0.0
+        )
+        max_possible = total_samples
+        overall_avg = (
+            round(total_score / total_samples, 4) if (is_judged and total_samples > 0) else 0.0
+        )
+
+    all_recalls = [float(r.get("evidence_recall", 0.0)) for r in records]
+    overall_recall = round(sum(all_recalls) / len(all_recalls), 4) if all_recalls else 0.0
+    all_cs = [1.0 if r.get("constraint_surfaced") else 0.0 for r in records]
+    overall_cs_rate = round(sum(all_cs) / len(all_cs), 4) if all_cs else 0.0
+
+    cog_recs = cat_records.get("Cognitive", [])
+    cog_cs = [1.0 if r.get("constraint_surfaced") else 0.0 for r in cog_recs]
+    cog_cs_rate = round(sum(cog_cs) / len(cog_cs), 4) if cog_cs else 0.0
+
+    by_cat_recall = {
+        cat: float(entry.get("evidence_recall", 0.0)) for cat, entry in by_category.items()
+    }
+
+    cognitive_axes: dict[str, dict[str, Any]] = {}
+    for axis in COGNITIVE_AXES:
+        ax_recs = [
+            r
+            for r in cog_recs
+            if (_normalize_relation_type(r.get("relation_type")) or "causal") == axis
+        ]
+        ax_count = len(ax_recs)
+        ax_recalls = [float(r.get("evidence_recall", 0.0)) for r in ax_recs]
+        ax_cs = [1.0 if r.get("constraint_surfaced") else 0.0 for r in ax_recs]
+        if is_judged:
+            ax_score = round(sum(float(r.get("judge_score", 0.0)) for r in ax_recs), 4)
+            ax_avg: float | None = round(ax_score / ax_count, 4) if ax_count > 0 else 0.0
+            ax_score_val: float | None = ax_score
+        else:
+            ax_score_val = None
+            ax_avg = None
+        cognitive_axes[axis] = {
+            "count": ax_count,
+            "score": ax_score_val,
+            "avg": ax_avg,
+            "accuracy": ax_avg,
+            "evidence_recall": (round(sum(ax_recalls) / ax_count, 4) if ax_count > 0 else 0.0),
+            "constraint_surface_rate": (round(sum(ax_cs) / ax_count, 4) if ax_count > 0 else 0.0),
+        }
+
+    wga = write_gate_audit if isinstance(write_gate_audit, dict) else {}
+    wga_total = int(wga.get("total_turns", 0))
+    wga_skipped = int(wga.get("skipped", 0))
+    wga_summary = {
+        "total_turns": wga_total,
+        "stored": int(wga.get("stored", 0)),
+        "skipped": wga_skipped,
+        "skip_rate": (
+            round(wga_skipped / wga_total, 4) if wga_total > 0 else float(wga.get("skip_rate", 0.0))
+        ),
+        "gold_turns_total": int(wga.get("gold_turns_total", 0)),
+        "gold_evidence_skipped": int(wga.get("gold_evidence_skipped", 0)),
+        "cognitive_cue_skipped": int(wga.get("cognitive_cue_skipped", 0)),
+        "factual_evidence_skipped": int(wga.get("factual_evidence_skipped", 0)),
+    }
+
+    return {
+        "judged": is_judged,
+        "total_score": total_score,
+        "total_samples": total_samples,
+        "max_possible": max_possible,
+        "overall_avg": overall_avg,
+        "by_category": by_category,
+        "retrieval_recall": {
+            "overall": overall_recall,
+            "overall_evidence_recall": overall_recall,
+            "by_category": by_cat_recall,
+            "constraint_surface_rate": cog_cs_rate,
+            "overall_constraint_surface_rate": overall_cs_rate,
+        },
+        "cognitive_axes": cognitive_axes,
+        "write_gate_audit": wga_summary,
+    }
+
+
+def _load_write_gate_audit_from_dir(out_dir: Path) -> dict[str, Any] | None:
+    audit_path = out_dir / WRITE_GATE_AUDIT_FILENAME
+    if not audit_path.exists():
+        return None
+    try:
+        loaded = json.loads(audit_path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else None
+    except (json.JSONDecodeError, OSError):
+        return None
 
 
 def phase_b_qa(
@@ -1308,6 +2427,17 @@ def phase_b_qa(
             flush=True,
         )
 
+    def _resolve_relation_type(sample: dict) -> str | None:
+        if sample.get("category") != "Cognitive":
+            return None
+        rel = _normalize_relation_type(sample.get("relation_type"))
+        if not rel:
+            rel = _infer_cognitive_axis(
+                str(sample.get("trigger") or sample.get("question") or ""),
+                str(sample.get("cue_dialogue") or sample.get("evidence") or ""),
+            )
+        return rel
+
     if backend == "vllm":
         # --- Batched GPU path: collect all CML contexts first, then run one batched vLLM call ---
         _ensure_locomo_plus_path()
@@ -1330,17 +2460,18 @@ def phase_b_qa(
                 else trigger
             )
             read_result = _cml_read(
-                cml_url, cml_api_key, tenant_id, read_query, max_results, return_full=verbose
+                cml_url, cml_api_key, tenant_id, read_query, max_results, return_full=True
             )
-            if verbose:
-                assert isinstance(read_result, tuple)
+            if isinstance(read_result, tuple):
                 llm_context, raw_response = read_result
+            else:
+                llm_context, raw_response = read_result, {}
+            if verbose:
                 _progress_write(
                     f"  [{category}] sample={i} types={_count_memory_types(raw_response)} "
                     f"context_len={len(llm_context)}"
                 )
-            else:
-                llm_context = read_result  # type: ignore[assignment]
+            ret_metrics = compute_retrieval_metrics(sample, llm_context, raw_response)
             if QA_READ_DELAY_SEC > 0:
                 time.sleep(QA_READ_DELAY_SEC)
             # Treat context as empty if it's just the markdown header
@@ -1362,6 +2493,10 @@ def phase_b_qa(
                     "category": category,
                     "ground_truth": sample.get("answer") or "",
                     "time_gap": sample.get("time_gap"),
+                    "relation_type": _resolve_relation_type(sample),
+                    "evidence_recall": ret_metrics["evidence_recall"],
+                    "constraint_surfaced": ret_metrics["constraint_surfaced"],
+                    "context_length": len(llm_context or ""),
                 }
             )
 
@@ -1381,7 +2516,12 @@ def phase_b_qa(
                 "ground_truth": m["ground_truth"],
                 "prediction": prediction,
                 "model": backend_label,
+                "context_length": m["context_length"],
+                "evidence_recall": m["evidence_recall"],
+                "constraint_surfaced": m["constraint_surfaced"],
             }
+            if m.get("relation_type"):
+                record["relation_type"] = m["relation_type"]
             if m.get("time_gap"):
                 record["time_gap"] = m["time_gap"]
             records.append(record)
@@ -1403,6 +2543,7 @@ def phase_b_qa(
             else:
                 question_input = trigger
             ctx_len = 0
+            ret_metrics = {"evidence_recall": 0.0, "constraint_surfaced": False}
             read_query = (
                 format_cognitive_trigger_and_prompt(sample, "")[0]
                 if category == "Cognitive"
@@ -1410,18 +2551,18 @@ def phase_b_qa(
             )
             try:
                 read_result = _cml_read(
-                    cml_url, cml_api_key, tenant_id, read_query, max_results, return_full=verbose
+                    cml_url, cml_api_key, tenant_id, read_query, max_results, return_full=True
                 )
-                if verbose:
-                    assert isinstance(read_result, tuple), "return_full=True yields tuple"
+                if isinstance(read_result, tuple):
                     llm_context, raw_response = read_result
+                else:
+                    llm_context, raw_response = read_result, {}
+                if verbose:
                     type_counts = _count_memory_types(raw_response)
                     _progress_write(
                         f"  [{category}] sample={i} types={type_counts} context_len={len(llm_context)}"
                     )
-                else:
-                    assert isinstance(read_result, str), "return_full=False yields str"
-                    llm_context = read_result
+                ret_metrics = compute_retrieval_metrics(sample, llm_context, raw_response)
                 ctx_len = len(llm_context or "")
                 if not llm_context:
                     empty_context_count += 1
@@ -1455,7 +2596,12 @@ def phase_b_qa(
                 "prediction": prediction,
                 "model": backend_label,
                 "context_length": ctx_len,
+                "evidence_recall": ret_metrics["evidence_recall"],
+                "constraint_surfaced": ret_metrics["constraint_surfaced"],
             }
+            rel_type = _resolve_relation_type(sample)
+            if rel_type:
+                record["relation_type"] = rel_type
             if sample.get("time_gap"):
                 record["time_gap"] = sample["time_gap"]
             records.append(record)
@@ -1486,9 +2632,25 @@ def phase_b_qa(
     return records
 
 
+def _write_summary_files(
+    summary: dict[str, Any], out_dir: Path, write_legacy_alias: bool = True
+) -> Path:
+    primary_path = out_dir / SUMMARY_FILENAME
+    encoded = json.dumps(summary, ensure_ascii=False, indent=2)
+    primary_path.write_text(encoded, encoding="utf-8")
+    if write_legacy_alias:
+        legacy_path = out_dir / LEGACY_JUDGE_SUMMARY_FILENAME
+        legacy_path.write_text(encoded, encoding="utf-8")
+    return primary_path
+
+
 def phase_c_judge(
-    records: list[dict], out_dir: Path, judge_model: str, judge_backend: str = "call_llm"
-) -> None:
+    records: list[dict],
+    out_dir: Path,
+    judge_model: str,
+    judge_backend: str = "call_llm",
+    write_gate_audit: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if not _ensure_locomo_plus_path():
         raise ImportError(
             "LLM-as-judge requires the evaluation/locomo_plus directory from the CML repository. "
@@ -1502,23 +2664,66 @@ def phase_c_judge(
         flush=True,
     )
 
+    judged_path = out_dir / "locomo_plus_qa_cml_judged.json"
+    legacy_summary_path = out_dir / LEGACY_JUDGE_SUMMARY_FILENAME
+
     class Args:
         input_file = ""
-        out_file = str(out_dir / "locomo_plus_qa_cml_judged.json")
+        out_file = str(judged_path)
         model = judge_model
         backend = judge_backend
         temperature = 0.0
         max_tokens = 512
         concurrency = 1
-        summary_file = str(out_dir / "locomo_plus_qa_cml_judge_summary.json")
+        summary_file = str(legacy_summary_path)
 
     pred_file = out_dir / "locomo_plus_qa_cml_predictions.json"
     pred_file.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
     args = Args()
     args.input_file = str(pred_file)
     run_judge(args)
+
+    # Merge retrieval/axis metadata back into judged records if external judge omitted extra keys
+    judged_records: list[dict] = records
+    if judged_path.exists():
+        try:
+            loaded_judged = json.loads(judged_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_judged, list) and len(loaded_judged) == len(records):
+                for orig, jrec in zip(records, loaded_judged, strict=False):
+                    if isinstance(orig, dict) and isinstance(jrec, dict):
+                        for extra_k in (
+                            "relation_type",
+                            "evidence_recall",
+                            "constraint_surfaced",
+                            "time_gap",
+                            "context_length",
+                        ):
+                            if extra_k in orig and extra_k not in jrec:
+                                jrec[extra_k] = orig[extra_k]
+                judged_path.write_text(
+                    json.dumps(loaded_judged, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                judged_records = loaded_judged
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    raw_judge_summary: dict[str, Any] | None = None
+    if legacy_summary_path.exists():
+        try:
+            loaded_sum = json.loads(legacy_summary_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_sum, dict):
+                raw_judge_summary = loaded_sum
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    wga = write_gate_audit or _load_write_gate_audit_from_dir(out_dir)
+    enriched_summary = build_eval_summary(
+        judged_records, judge_summary=raw_judge_summary, write_gate_audit=wga
+    )
+    summary_path = _write_summary_files(enriched_summary, out_dir, write_legacy_alias=True)
     print(f"  Judged output: {args.out_file}", flush=True)
-    print(f"  Summary: {args.summary_file}", flush=True)
+    print(f"  Summary: {summary_path}", flush=True)
+    return enriched_summary
 
 
 def run_locomo_plus(config: LocomoEvalConfig) -> list[dict]:
@@ -1535,8 +2740,27 @@ def run_locomo_plus(config: LocomoEvalConfig) -> list[dict]:
         if not pred_file.exists():
             raise FileNotFoundError(f"Score-only requires {pred_file}")
         records = json.loads(pred_file.read_text(encoding="utf-8"))
-        phase_c_judge(records, out_dir, config.judge_model, judge_backend=config.judge_backend)
+        enrich_cognitive_samples(records, unified_file=unified_file, repo_root=_REPO_ROOT)
+        wga = _load_write_gate_audit_from_dir(out_dir)
+        if config.skip_judge:
+            summary = build_eval_summary(records, judge_summary=None, write_gate_audit=wga)
+            summary_path = _write_summary_files(summary, out_dir, write_legacy_alias=False)
+            print(f"Summary (judge skipped): {summary_path}", flush=True)
+        else:
+            phase_c_judge(
+                records,
+                out_dir,
+                config.judge_model,
+                judge_backend=config.judge_backend,
+                write_gate_audit=wga,
+            )
         return records
+
+    check_server_preflight(
+        config.cml_url,
+        config.cml_api_key,
+        allow_degraded=config.allow_degraded,
+    )
 
     if has_locomo_path:
         try:
@@ -1547,6 +2771,7 @@ def run_locomo_plus(config: LocomoEvalConfig) -> list[dict]:
         load_unified_samples = _load_unified_samples_builtin
 
     samples = load_unified_samples(str(unified_file))
+    enrich_cognitive_samples(samples, unified_file=unified_file, repo_root=_REPO_ROOT)
     total = len(samples)
     if config.limit_samples:
         samples = samples[: config.limit_samples]
@@ -1554,8 +2779,9 @@ def run_locomo_plus(config: LocomoEvalConfig) -> list[dict]:
     else:
         print(f"Loaded {len(samples)} samples", flush=True)
 
+    write_gate_audit: dict[str, Any] | None = None
     if not config.skip_ingestion:
-        phase_a_ingestion(
+        write_gate_audit = phase_a_ingestion(
             samples,
             config.cml_url,
             config.cml_api_key,
@@ -1563,7 +2789,10 @@ def run_locomo_plus(config: LocomoEvalConfig) -> list[dict]:
             ingestion_workers=config.ingestion_workers,
             checkpoint_file=out_dir / "locomo_ingestion_checkpoint.json",
             tenant_prefix=config.tenant_prefix,
+            out_dir=out_dir,
         )
+    else:
+        write_gate_audit = _load_write_gate_audit_from_dir(out_dir)
 
     if not config.skip_consolidation:
         phase_ab_consolidation(
@@ -1588,7 +2817,20 @@ def run_locomo_plus(config: LocomoEvalConfig) -> list[dict]:
         skip_ingestion=config.skip_ingestion,
     )
 
-    phase_c_judge(records, out_dir, config.judge_model, judge_backend=config.judge_backend)
+    if config.skip_judge:
+        summary = build_eval_summary(records, judge_summary=None, write_gate_audit=write_gate_audit)
+        summary_path = _write_summary_files(summary, out_dir, write_legacy_alias=False)
+        print(f"Predictions: {out_dir / 'locomo_plus_qa_cml_predictions.json'}")
+        print(f"Summary (judge skipped): {summary_path}")
+        return records
+
+    phase_c_judge(
+        records,
+        out_dir,
+        config.judge_model,
+        judge_backend=config.judge_backend,
+        write_gate_audit=write_gate_audit,
+    )
     print(f"Predictions: {out_dir / 'locomo_plus_qa_cml_predictions.json'}")
     return records
 
@@ -1606,6 +2848,8 @@ def main(argv: list[str] | None = None) -> int:
         skip_ingestion=bool(args.skip_ingestion),
         skip_consolidation=bool(args.skip_consolidation),
         score_only=bool(args.score_only),
+        skip_judge=bool(args.skip_judge),
+        allow_degraded=bool(args.allow_degraded),
         judge_model=str(args.judge_model),
         verbose=bool(args.verbose),
         ingestion_workers=int(args.ingestion_workers),

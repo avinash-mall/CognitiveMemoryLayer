@@ -28,6 +28,8 @@ class LocomoEvalConfig:
     ingestion_workers: int = 10
     qa_backend: str = "openai_compatible"
     judge_backend: str = "call_llm"
+    skip_judge: bool = False
+    allow_degraded: bool = False
 
 
 @dataclass(slots=True)
@@ -38,5 +40,11 @@ class FullEvalConfig:
     ingestion_workers: int = 10
     resume: bool = False
     score_only: bool = False
+    skip_judge: bool = False
+    allow_degraded: bool = False
     health_timeout_sec: int = 180
     health_poll_interval_sec: int = 5
+
+
+LocomoConfig = LocomoEvalConfig
+EvalPipelineConfig = FullEvalConfig

@@ -32,11 +32,11 @@ _LAST_EMBEDDING_KEY: tuple[tuple[str, str | None], ...] | None = None
 
 
 async def _consolidation_loop(orchestrator: Any, tenant_id: str) -> None:
-    """Background task: run consolidation periodically."""
+    """Background task: run Windowed Micro-Sleep Consolidation periodically."""
     while True:
         await asyncio.sleep(CONSOLIDATION_INTERVAL_SEC)
         try:
-            await orchestrator.consolidation.consolidate(tenant_id=tenant_id, user_id=tenant_id)
+            await orchestrator.consolidate_windowed(tenant_id=tenant_id)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -170,7 +170,6 @@ class EmbeddedCognitiveMemoryLayer:
         self._orchestrator: Any = None
         self._sqlite_store: Any = None
         self._initialized = False
-        self._session_store: dict[str, dict[str, Any]] = {}
         self._background_tasks: list[asyncio.Task[Any]] = []
 
     async def initialize(self) -> None:
@@ -415,6 +414,7 @@ class EmbeddedCognitiveMemoryLayer:
         until: datetime | None = None,
         format: str = "packet",
         user_timezone: str | None = None,
+        namespace: str | None = None,
     ) -> ReadResponse:
         """Retrieve memories by query."""
         self._ensure_initialized()
@@ -433,6 +433,7 @@ class EmbeddedCognitiveMemoryLayer:
             since=since,
             until=until,
             user_timezone=user_timezone,
+            namespace=namespace,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000
         return _packet_to_read_response(query, packet, elapsed_ms, format)
@@ -539,17 +540,13 @@ class EmbeddedCognitiveMemoryLayer:
         ttl_hours: int = 24,
         metadata: dict[str, Any] | None = None,
     ) -> SessionResponse:
-        """Create a session (lite: in-memory)."""
+        """Create a session (lite: working-memory scoped)."""
         from datetime import timedelta
         from uuid import uuid4
 
+        _ = (name, metadata)
         session_id = str(uuid4())
         now = datetime.now(UTC)
-        self._session_store[session_id] = {
-            "name": name,
-            "created_at": now,
-            "metadata": metadata or {},
-        }
         expires_at = now + timedelta(hours=ttl_hours)
         return SessionResponse(
             session_id=session_id,
@@ -558,7 +555,7 @@ class EmbeddedCognitiveMemoryLayer:
         )
 
     async def get_session_context(self, session_id: str) -> SessionContextResponse:
-        """Get session context (lite: recent memories as context)."""
+        """Get session context (lite: recent memories + active working memory)."""
         self._ensure_initialized()
         ctx = await self._orchestrator.get_session_context(
             tenant_id=self._config.tenant_id,
@@ -587,11 +584,13 @@ class EmbeddedCognitiveMemoryLayer:
             )
 
         messages = [_to_memory_item(m) for m in ctx.get("messages", [])]
+        tool_results = [_to_memory_item(t) for t in ctx.get("tool_results", [])]
+        scratch_pad = [_to_memory_item(s) for s in ctx.get("scratch_pad", [])]
         return SessionContextResponse(
             session_id=session_id,
             messages=messages,
-            tool_results=[],
-            scratch_pad=[],
+            tool_results=tool_results,
+            scratch_pad=scratch_pad,
             context_string=ctx.get("context_string", ""),
         )
 
@@ -611,6 +610,7 @@ class EmbeddedCognitiveMemoryLayer:
         memory_types: list[MemoryType] | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        user_timezone: str | None = None,
     ) -> str:
         """Convenience: return LLM context string."""
         result = await self.read(
@@ -620,6 +620,7 @@ class EmbeddedCognitiveMemoryLayer:
             memory_types=memory_types,
             since=since,
             until=until,
+            user_timezone=user_timezone,
             format="llm_context",
         )
         return result.context
@@ -636,6 +637,7 @@ class EmbeddedCognitiveMemoryLayer:
         self,
         *,
         session_id: str | None = None,
+        namespace: str | None = None,
         max_episodes: int = 2000,
         use_llm: bool | None = None,
     ) -> Any:
@@ -646,6 +648,7 @@ class EmbeddedCognitiveMemoryLayer:
         stats = await self._orchestrator.consolidate_windowed(
             tenant_id=self._config.tenant_id,
             session_id=session_id,
+            namespace=namespace,
             max_episodes=max_episodes,
             use_llm=use_llm,
         )
@@ -756,7 +759,7 @@ class EmbeddedCognitiveMemoryLayer:
         session_id: str | None = None,
         namespace: str | None = None,
     ) -> list[WriteResponse]:
-        """Write multiple memories sequentially in embedded mode."""
+        """Write multiple memories sequentially in embedded mode (preserving turn_id & timestamp)."""
         ep.validate_batch_write_items(items)
         return [
             await self.write(
@@ -766,7 +769,9 @@ class EmbeddedCognitiveMemoryLayer:
                 memory_type=item.get("memory_type"),
                 namespace=namespace or item.get("namespace"),
                 metadata=item.get("metadata"),
+                turn_id=item.get("turn_id"),
                 agent_id=item.get("agent_id"),
+                timestamp=item.get("timestamp"),
             )
             for item in items
         ]

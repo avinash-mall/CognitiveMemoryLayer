@@ -80,6 +80,9 @@ class WriteBatchTurn(BaseModel):
 
     content: str = Field(..., min_length=1, max_length=100_000)
     session_id: str | None = None
+    context_tags: list[str] | None = None
+    memory_type: str | None = None
+    namespace: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     turn_id: str | None = None
     timestamp: datetime | None = None
@@ -98,6 +101,8 @@ class WriteBatchResponse(BaseModel):
     turns_processed: int = 0
     chunks_created: int = 0
     message: str = ""
+    eval_outcomes: dict[str, int] | None = None
+    eval_details: list[dict[str, Any]] | None = None
 
 
 # ---- Dashboard Explainability / Workbench Schemas ----

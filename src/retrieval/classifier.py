@@ -16,8 +16,16 @@ _DECISION_QUERY_PATTERNS = (
     r"\bis it (?:ok|okay)\b",
     r"\bwould it be (?:ok|okay)\b",
     r"\brecommend\b",
+    r"\bsuggest(?:ion|ions)?\b",
+    r"\badvice\b",
     r"\bwhat gift should\b",
     r"\bwhat packaging should\b",
+    r"\bwhat (?:kind|type|sort) of .* (?:would|should|could)\b",
+    r"\bwould \w+ (?:like|enjoy|prefer|be into|appreciate)\b",
+    r"\bhow (?:might|would) \w+ (?:react|feel|respond)\b",
+    r"\bgood idea (?:for|to)\b",
+    r"\bhelp me (?:pick|choose|plan|decide)\b",
+    r"\bthinking of (?:getting|inviting|taking|buying|booking)\b",
 )
 _POLICY_QUERY_PATTERNS = (
     r"\brules?\b",

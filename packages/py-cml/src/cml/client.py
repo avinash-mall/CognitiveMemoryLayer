@@ -179,6 +179,7 @@ class CognitiveMemoryLayer:
         until: datetime | None = None,
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
+        namespace: str | None = None,
     ) -> ReadResponse:
         """Retrieve memories by query."""
         body = ep.build_read_body(
@@ -190,6 +191,7 @@ class CognitiveMemoryLayer:
             until=until,
             response_format=response_format,
             user_timezone=user_timezone,
+            namespace=namespace,
         )
         return ReadResponse(**self._transport.request("POST", "/memory/read", json=body))
 
@@ -452,12 +454,16 @@ class CognitiveMemoryLayer:
         self,
         *,
         session_id: str | None = None,
+        namespace: str | None = None,
         max_episodes: int = 2000,
         use_llm: bool | None = None,
     ) -> WindowConsolidateResponse:
         """Run Windowed Micro-Sleep Consolidation (Hyperedges, Proustian Cues, Conway, DMN)."""
         body = ep.build_consolidate_windowed_body(
-            session_id=session_id, max_episodes=max_episodes, use_llm=use_llm
+            session_id=session_id,
+            namespace=namespace,
+            max_episodes=max_episodes,
+            use_llm=use_llm,
         )
         return WindowConsolidateResponse(
             **self._transport.request("POST", "/memory/consolidate_windowed", json=body)
@@ -1090,6 +1096,7 @@ class NamespacedClient:
         )
 
     def read(self, query: str, **kwargs: Any) -> ReadResponse:
+        kwargs.setdefault("namespace", self._namespace)
         return self._parent.read(query, **kwargs)
 
     def search(self, query: str, **kwargs: Any) -> ReadResponse:
@@ -1123,6 +1130,7 @@ class NamespacedClient:
         return self._parent.get_context(query, **kwargs)
 
     def consolidate_windowed(self, **kwargs: Any) -> WindowConsolidateResponse:
+        kwargs.setdefault("namespace", self._namespace)
         return self._parent.consolidate_windowed(**kwargs)
 
     def feedback(self, outcome_reward: float, **kwargs: Any) -> FeedbackResponse:

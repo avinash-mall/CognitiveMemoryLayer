@@ -217,7 +217,7 @@ async def dashboard_write_simulate(
     try:
         orchestrator = request.app.state.orchestrator
         hippocampal = orchestrator.hippocampal
-        chunker = orchestrator.short_term.working.chunker
+        chunker = orchestrator.working_memory.chunker
         write_fact_extractor = WriteTimeFactExtractor()
 
         memory_type_override = None

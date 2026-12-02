@@ -61,14 +61,13 @@ def _parse_event_date(metadata: dict[str, Any] | None) -> datetime | None:
 
 
 def _unconsolidated_clause():
-    """Records the consolidation migrator has not already absorbed into a gist.
-
-    ``consolidated`` lives in the metadata JSON, so this is a ``->>`` text compare
-    rather than a column predicate. Absent key and explicit false both count as
-    un-consolidated.
-    """
+    """Records neither ConsolidationMigrator nor WindowedMicroSleepConsolidator has absorbed."""
     marker = MemoryRecordModel.meta.op("->>")("consolidated")
-    return or_(marker.is_(None), marker != "true")
+    win_marker = MemoryRecordModel.meta.op("->>")("window_consolidated")
+    return and_(
+        or_(marker.is_(None), marker != "true"),
+        or_(win_marker.is_(None), win_marker != "true"),
+    )
 
 
 class PostgresMemoryStore(MemoryStoreBase):
@@ -152,6 +151,7 @@ class PostgresMemoryStore(MemoryStoreBase):
                 event_date=_parse_event_date(record.metadata),
                 valid_from=_naive_utc(record.valid_from),
                 valid_to=_naive_utc(record.valid_to),
+                supersedes_id=record.supersedes_id,
                 confidence=record.confidence,
                 importance=record.importance,
                 decay_rate=record.decay_rate if record.decay_rate is not None else 0.01,
@@ -326,6 +326,12 @@ class PostgresMemoryStore(MemoryStoreBase):
                         q = q.where(MemoryRecordModel.source_session_id.in_(source_session_id))
                     else:
                         q = q.where(MemoryRecordModel.source_session_id == source_session_id)
+                if filters.get("namespace"):
+                    ns = filters["namespace"]
+                    if isinstance(ns, list):
+                        q = q.where(MemoryRecordModel.namespace.in_(ns))
+                    else:
+                        q = q.where(MemoryRecordModel.namespace == ns)
                 time_col = _time_column(filters)
                 if "since" in filters:
                     since = _naive_utc(filters["since"])
@@ -475,6 +481,12 @@ class PostgresMemoryStore(MemoryStoreBase):
                             q = q.where(MemoryRecordModel.source_session_id.in_(ssid))
                         else:
                             q = q.where(MemoryRecordModel.source_session_id == ssid)
+                    if filters.get("namespace"):
+                        ns_l = filters["namespace"]
+                        if isinstance(ns_l, list):
+                            q = q.where(MemoryRecordModel.namespace.in_(ns_l))
+                        else:
+                            q = q.where(MemoryRecordModel.namespace == ns_l)
                     time_col = _time_column(filters)
                     if "since" in filters:
                         since = _naive_utc(filters["since"])
@@ -549,6 +561,12 @@ class PostgresMemoryStore(MemoryStoreBase):
                     q = q.where(MemoryRecordModel.source_session_id.in_(source_session_id))
                 else:
                     q = q.where(MemoryRecordModel.source_session_id == source_session_id)
+            if filters and filters.get("namespace"):
+                ns = filters["namespace"]
+                if isinstance(ns, list):
+                    q = q.where(MemoryRecordModel.namespace.in_(ns))
+                else:
+                    q = q.where(MemoryRecordModel.namespace == ns)
             if filters:
                 if "status" in filters:
                     q = q.where(MemoryRecordModel.status == filters["status"])
@@ -606,7 +624,11 @@ class PostgresMemoryStore(MemoryStoreBase):
                     MemoryRecordModel.status == "active",
                     or_(
                         MemoryRecordModel.key.is_(None),
-                        ~MemoryRecordModel.key.like("prospective:%"),
+                        and_(
+                            ~MemoryRecordModel.key.like("prospective:%"),
+                            ~MemoryRecordModel.key.like("proustian:%"),
+                            ~MemoryRecordModel.key.like("chapter:%"),
+                        ),
                     ),
                 )
                 .order_by(MemoryRecordModel.timestamp.desc())
@@ -632,6 +654,12 @@ class PostgresMemoryStore(MemoryStoreBase):
                     q = q.where(MemoryRecordModel.source_session_id.in_(source_session_id))
                 else:
                     q = q.where(MemoryRecordModel.source_session_id == source_session_id)
+            if filters and filters.get("namespace"):
+                ns = filters["namespace"]
+                if isinstance(ns, list):
+                    q = q.where(MemoryRecordModel.namespace.in_(ns))
+                else:
+                    q = q.where(MemoryRecordModel.namespace == ns)
             if filters and "status" in filters:
                 q = q.where(MemoryRecordModel.status == filters["status"])
             if filters and "type" in filters:

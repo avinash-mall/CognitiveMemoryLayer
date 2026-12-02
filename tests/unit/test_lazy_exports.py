@@ -8,14 +8,14 @@ from src.consolidation.worker import ConsolidationReport, ConsolidationWorker
 from src.memory.hippocampal.store import HippocampalStore
 from src.memory.neocortical.store import NeocorticalStore
 from src.memory.orchestrator import MemoryOrchestrator
-from src.memory.short_term import ShortTermMemory
+from src.memory.working.manager import WorkingMemoryManager
 
 
 def test_memory_package_lazy_exports_resolve_expected_types() -> None:
     assert memory_pkg.__getattr__("HippocampalStore") is HippocampalStore
     assert memory_pkg.__getattr__("NeocorticalStore") is NeocorticalStore
     assert memory_pkg.__getattr__("MemoryOrchestrator") is MemoryOrchestrator
-    assert memory_pkg.__getattr__("ShortTermMemory") is ShortTermMemory
+    assert memory_pkg.__getattr__("WorkingMemoryManager") is WorkingMemoryManager
 
 
 def test_memory_package_lazy_exports_reject_unknown_names() -> None:

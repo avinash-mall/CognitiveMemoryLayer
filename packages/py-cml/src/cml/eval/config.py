@@ -12,6 +12,29 @@ from pathlib import Path
 LOCOMO10_URL = "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json"
 UNIFIED_INPUT_FILENAME = "unified_input_samples_v2.json"
 LOCOMO_PLUS_DIRNAME = "locomo_plus"
+SUMMARY_FILENAME = "locomo_plus_qa_cml_summary.json"
+LEGACY_JUDGE_SUMMARY_FILENAME = "locomo_plus_qa_cml_judge_summary.json"
+WRITE_GATE_AUDIT_FILENAME = "write_gate_audit.json"
+
+
+def resolve_summary_path(summary_path: Path) -> Path:
+    """Resolve summary JSON path, falling back to legacy judge summary name if needed."""
+    target = Path(summary_path)
+    if target.is_dir():
+        primary = target / SUMMARY_FILENAME
+        if primary.exists():
+            return primary
+        legacy = target / LEGACY_JUDGE_SUMMARY_FILENAME
+        if legacy.exists():
+            return legacy
+        return primary
+    if target.exists():
+        return target
+    if target.name == SUMMARY_FILENAME:
+        legacy = target.with_name(LEGACY_JUDGE_SUMMARY_FILENAME)
+        if legacy.exists():
+            return legacy
+    return target
 
 
 def find_repo_root(start: Path | None = None) -> Path | None:

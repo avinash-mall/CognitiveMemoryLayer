@@ -57,7 +57,7 @@ def _make_retriever(candidates: list[RetrievedMemory]) -> MemoryRetriever:
         return_value=SimpleNamespace(embedding=[0.1] * 8)
     )
     mr._hyde_generator = None
-    mr.short_term = None
+    mr.working_memory = None
     mr.dmn_store = None
     mr.procedural_engine = None
     mr.reranker = MagicMock()

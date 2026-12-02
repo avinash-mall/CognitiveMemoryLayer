@@ -207,8 +207,20 @@ class GraphExpansionMixin:
             if not inspect.isawaitable(maybe_coro):
                 return
             parents = await maybe_coro
+            from datetime import UTC, datetime
+
+            from ..storage.utils import naive_utc
+
+            now_utc = naive_utc(datetime.now(UTC))
             for parent in parents or []:
                 if getattr(parent, "tenant_id", None) != tenant_id:
+                    continue
+                p_status = getattr(parent, "status", "active")
+                p_status_str = p_status.value if hasattr(p_status, "value") else str(p_status)
+                if p_status_str not in ("active", "silent"):
+                    continue
+                p_valid_to = naive_utc(getattr(parent, "valid_to", None))
+                if p_valid_to is not None and now_utc is not None and p_valid_to < now_utc:
                     continue
                 pid_str = str(parent.id)
                 if pid_str in existing_ids:
@@ -344,9 +356,25 @@ class GraphExpansionMixin:
                 continue
         records = await self.hippocampal.store.get_by_ids_batch(ids)
 
+        from datetime import UTC, datetime
+
+        from ..storage.utils import naive_utc
+
+        now_utc = naive_utc(datetime.now(UTC))
+        tf = getattr(step, "time_filter", None)
+        step_ns = tf.get("namespace") if isinstance(tf, dict) else None
         items = []
         for record in records:
             if record.tenant_id != tenant_id:
+                continue
+            r_status = getattr(record, "status", "active")
+            r_status_str = r_status.value if hasattr(r_status, "value") else str(r_status)
+            if r_status_str != "active":
+                continue
+            r_valid_to = naive_utc(getattr(record, "valid_to", None))
+            if r_valid_to is not None and now_utc is not None and r_valid_to < now_utc:
+                continue
+            if step_ns and getattr(record, "namespace", None) != step_ns:
                 continue
             items.append(
                 {
