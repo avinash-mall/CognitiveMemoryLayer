@@ -307,31 +307,54 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         run_ppr = bool(
             getattr(settings.features, "hypergraph_ppr_enabled", True) and not source_session_id
         )
+        use_aug_timeouts = bool(getattr(settings.features, "retrieval_timeouts_enabled", True))
+        aug_timeout_s = max(
+            1.0, float(getattr(settings.retrieval, "default_step_timeout_ms", 3000)) / 1000.0
+        )
+
+        async def _guard_aug(coro: Any, label: str) -> list[RetrievedMemory]:
+            if not use_aug_timeouts:
+                return await coro
+            try:
+                return await asyncio.wait_for(coro, timeout=aug_timeout_s)
+            except TimeoutError:
+                _logger.info(
+                    "retrieval_augmenter_timeout",
+                    extra={"source": label, "timeout_s": aug_timeout_s},
+                )
+                return []
+
         if run_bm25:
             coros.append(
-                self._sparse_bm25_augment(
-                    tenant_id,
-                    query,
-                    top_k=20,
-                    context_filter=context_filter,
-                    memory_types=memory_types,
-                    since=since,
-                    until=until,
-                    source_session_id=source_session_id,
-                    namespace=namespace,
-                    keep_proustian=is_cognitive_cue,
+                _guard_aug(
+                    self._sparse_bm25_augment(
+                        tenant_id,
+                        query,
+                        top_k=20,
+                        context_filter=context_filter,
+                        memory_types=memory_types,
+                        since=since,
+                        until=until,
+                        source_session_id=source_session_id,
+                        namespace=namespace,
+                        keep_proustian=is_cognitive_cue,
+                    ),
+                    "sparse_bm25",
                 )
             )
         if run_ppr:
             coros.append(
-                self._hypergraph_ppr_augment(
-                    tenant_id,
-                    query,
-                    getattr(plan.analysis, "entities", None),
-                    damping=ppr_damping,
-                    memory_types=memory_types,
-                    source_session_id=source_session_id,
-                    namespace=namespace,
+                _guard_aug(
+                    self._hypergraph_ppr_augment(
+                        tenant_id,
+                        query,
+                        getattr(plan.analysis, "entities", None),
+                        damping=ppr_damping,
+                        memory_types=memory_types,
+                        source_session_id=source_session_id,
+                        namespace=namespace,
+                    ),
+                    "hypergraph_ppr",
                 )
             )
 

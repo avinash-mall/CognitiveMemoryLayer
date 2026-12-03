@@ -197,6 +197,22 @@ def openai_sdk_timeout_seconds(args: argparse.Namespace) -> float:
 
 def build_memory_config(args: argparse.Namespace, data_root: Path) -> dict[str, object]:
     if args.method in {"cml", "cml_fast"}:
+        ctx_budget = int(getattr(args, "memory_context_max_tokens", 200000) or 200000)
+        if ctx_budget <= 13500:
+            max_slices = 4
+            max_imgs = 0
+            center_chars = 5600 if args.method == "cml" else 5000
+            neighbor_chars = 650
+        elif ctx_budget <= 18000:
+            max_slices = 4
+            max_imgs = 1 if args.method == "cml" else 0
+            center_chars = 7500 if args.method == "cml" else 7000
+            neighbor_chars = 750
+        else:
+            max_slices = 5 if args.method == "cml" else 4
+            max_imgs = 2 if args.method == "cml" else 0
+            center_chars = 11000 if args.method == "cml" else 10500
+            neighbor_chars = 900
         return {
             "memory_type": "cml",
             "memory_params": {
@@ -223,12 +239,12 @@ def build_memory_config(args: argparse.Namespace, data_root: Path) -> dict[str, 
                     "max_surface_queries": 2,
                     "cml_top_k_per_query": 28,
                     "max_workflows": 3,
-                    "max_state_slices": 5 if args.method == "cml" else 4,
+                    "max_state_slices": max_slices,
                     "per_query_slice_cap": 2,
                     "slice_radius": 1,
-                    "max_images": 2 if args.method == "cml" else 0,
-                    "center_axtree_max_chars": 11000 if args.method == "cml" else 10500,
-                    "neighbor_axtree_max_chars": 900,
+                    "max_images": max_imgs,
+                    "center_axtree_max_chars": center_chars,
+                    "neighbor_axtree_max_chars": neighbor_chars,
                 },
             },
         }

@@ -453,60 +453,117 @@ class PostgresMemoryStore(MemoryStoreBase):
                 ts_vec = func.to_tsvector("english", func.coalesce(MemoryRecordModel.text, ""))
                 ts_q = func.to_tsquery("english", tsquery_str)
                 and_q = func.plainto_tsquery("english", " ".join(unique_tokens[:6]))
+
+                def _apply_lex_filters(stmt: Any) -> Any:
+                    stmt = stmt.where(
+                        MemoryRecordModel.tenant_id == tenant_id,
+                        MemoryRecordModel.status
+                        == (filters or {}).get("status", MemoryStatus.ACTIVE.value),
+                    )
+                    if context_filter:
+                        stmt = stmt.where(MemoryRecordModel.context_tags.overlap(context_filter))
+                    if filters:
+                        if "type" in filters:
+                            t = filters["type"]
+                            if isinstance(t, list):
+                                stmt = stmt.where(MemoryRecordModel.type.in_(t))
+                            else:
+                                stmt = stmt.where(MemoryRecordModel.type == t)
+                        if "source_session_id" in filters:
+                            ssid = filters["source_session_id"]
+                            if isinstance(ssid, list):
+                                stmt = stmt.where(MemoryRecordModel.source_session_id.in_(ssid))
+                            else:
+                                stmt = stmt.where(MemoryRecordModel.source_session_id == ssid)
+                        if filters.get("namespace"):
+                            ns_l = filters["namespace"]
+                            if isinstance(ns_l, list):
+                                stmt = stmt.where(MemoryRecordModel.namespace.in_(ns_l))
+                            else:
+                                stmt = stmt.where(MemoryRecordModel.namespace == ns_l)
+                        time_col = _time_column(filters)
+                        if "since" in filters:
+                            since = _naive_utc(filters["since"])
+                            if since is not None:
+                                stmt = stmt.where(time_col >= since)
+                        if "until" in filters:
+                            until = _naive_utc(filters["until"])
+                            if until is not None:
+                                stmt = stmt.where(time_col <= until)
+                        if filters.get("exclude_expired"):
+                            now = datetime.now(UTC).replace(tzinfo=None)
+                            stmt = stmt.where(
+                                or_(
+                                    MemoryRecordModel.valid_to.is_(None),
+                                    cast("Any", MemoryRecordModel.valid_to) >= now,
+                                )
+                            )
+                    return stmt
+
+                # Bounded two-stage GIN candidate selection BEFORE computing expensive ts_rank_cd
+                # over TOASTed text (prevents 40k-row re-tokenization stalls on large tenants).
+                fetch_k = max(top_k * 4, 80)
+                cand_cap = max(fetch_k * 2, 200)
+                cand_ids: list[Any] = []
+                seen_cids: set[Any] = set()
+
+                if len(unique_tokens) >= 2:
+                    specific_terms = sorted(unique_tokens, key=len, reverse=True)[:3]
+                    tight_q = func.to_tsquery("english", " & ".join(specific_terms))
+                    q_tight = (
+                        _apply_lex_filters(select(MemoryRecordModel.id))
+                        .where(ts_vec.op("@@")(tight_q))
+                        .limit(cand_cap)
+                    )
+                    for r_id in (await session.execute(q_tight)).scalars():
+                        if r_id not in seen_cids:
+                            seen_cids.add(r_id)
+                            cand_ids.append(r_id)
+
+                if len(cand_ids) < fetch_k and len(unique_tokens) >= 3:
+                    pair_terms = sorted(unique_tokens, key=len, reverse=True)[:4]
+                    pairs = [
+                        f"({pair_terms[i]} & {pair_terms[j]})"
+                        for i in range(len(pair_terms))
+                        for j in range(i + 1, len(pair_terms))
+                    ]
+                    if pairs:
+                        pair_q = func.to_tsquery("english", " | ".join(pairs))
+                        q_pair = (
+                            _apply_lex_filters(select(MemoryRecordModel.id))
+                            .where(ts_vec.op("@@")(pair_q))
+                            .limit(cand_cap - len(cand_ids))
+                        )
+                        for r_id in (await session.execute(q_pair)).scalars():
+                            if r_id not in seen_cids:
+                                seen_cids.add(r_id)
+                                cand_ids.append(r_id)
+
+                if len(cand_ids) < fetch_k:
+                    q_broad = (
+                        _apply_lex_filters(select(MemoryRecordModel.id))
+                        .where(ts_vec.op("@@")(ts_q))
+                        .limit(cand_cap - len(cand_ids))
+                    )
+                    for r_id in (await session.execute(q_broad)).scalars():
+                        if r_id not in seen_cids:
+                            seen_cids.add(r_id)
+                            cand_ids.append(r_id)
+
+                if not cand_ids:
+                    return []
+
                 # Boost multi-term conjunction matches over single hub-speaker token matches
                 rank_expr = (
                     func.ts_rank_cd(ts_vec, ts_q, 32) + 4.0 * func.ts_rank_cd(ts_vec, and_q, 32)
                 ).label("lex_rank")
 
-                base = and_(
-                    MemoryRecordModel.tenant_id == tenant_id,
-                    MemoryRecordModel.status
-                    == (filters or {}).get("status", MemoryStatus.ACTIVE.value),
-                    ts_vec.op("@@")(ts_q),
+                q = (
+                    select(MemoryRecordModel, rank_expr)
+                    .where(MemoryRecordModel.id.in_(cand_ids))
+                    .order_by(rank_expr.desc())
+                    .limit(fetch_k)
                 )
-                if context_filter:
-                    base = and_(base, MemoryRecordModel.context_tags.overlap(context_filter))
-
-                q = select(MemoryRecordModel, rank_expr).where(base)
-                if filters:
-                    if "type" in filters:
-                        t = filters["type"]
-                        if isinstance(t, list):
-                            q = q.where(MemoryRecordModel.type.in_(t))
-                        else:
-                            q = q.where(MemoryRecordModel.type == t)
-                    if "source_session_id" in filters:
-                        ssid = filters["source_session_id"]
-                        if isinstance(ssid, list):
-                            q = q.where(MemoryRecordModel.source_session_id.in_(ssid))
-                        else:
-                            q = q.where(MemoryRecordModel.source_session_id == ssid)
-                    if filters.get("namespace"):
-                        ns_l = filters["namespace"]
-                        if isinstance(ns_l, list):
-                            q = q.where(MemoryRecordModel.namespace.in_(ns_l))
-                        else:
-                            q = q.where(MemoryRecordModel.namespace == ns_l)
-                    time_col = _time_column(filters)
-                    if "since" in filters:
-                        since = _naive_utc(filters["since"])
-                        if since is not None:
-                            q = q.where(time_col >= since)
-                    if "until" in filters:
-                        until = _naive_utc(filters["until"])
-                        if until is not None:
-                            q = q.where(time_col <= until)
-                    if filters.get("exclude_expired"):
-                        now = datetime.now(UTC).replace(tzinfo=None)
-                        q = q.where(
-                            or_(
-                                MemoryRecordModel.valid_to.is_(None),
-                                cast("Any", MemoryRecordModel.valid_to) >= now,
-                            )
-                        )
-
-                fetch_k = max(top_k * 4, 80)
-                q = q.order_by(rank_expr.desc()).limit(fetch_k)
                 res = await session.execute(q)
                 raw_rows: list[tuple[MemoryRecord, float]] = []
                 for row in res:

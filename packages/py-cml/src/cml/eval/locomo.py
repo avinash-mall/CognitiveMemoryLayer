@@ -2667,6 +2667,19 @@ def phase_c_judge(
     judged_path = out_dir / "locomo_plus_qa_cml_judged.json"
     legacy_summary_path = out_dir / LEGACY_JUDGE_SUMMARY_FILENAME
 
+    _judge_model_lower = judge_model.lower()
+    _judge_extra_body: dict[str, Any] | None = None
+    if "glm-5" in _judge_model_lower:
+        _judge_extra_body = {"reasoning": {"effort": "low"}}
+    elif any(
+        k in _judge_model_lower for k in ("qwen", "nemotron", "deepseek", "r1")
+    ) and os.environ.get("LLM_EVAL__ENABLE_THINKING", "").strip().lower() not in ("1", "true"):
+        _judge_extra_body = {
+            "chat_template_kwargs": {"enable_thinking": False},
+            "reasoning": {"enabled": False},
+        }
+    _judge_concurrency = max(1, int(os.environ.get("LLM_EVAL__JUDGE_CONCURRENCY", "1")))
+
     class Args:
         input_file = ""
         out_file = str(judged_path)
@@ -2674,8 +2687,9 @@ def phase_c_judge(
         backend = judge_backend
         temperature = 0.0
         max_tokens = 512
-        concurrency = 1
+        concurrency = _judge_concurrency
         summary_file = str(legacy_summary_path)
+        extra_body = _judge_extra_body
 
     pred_file = out_dir / "locomo_plus_qa_cml_predictions.json"
     pred_file.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")

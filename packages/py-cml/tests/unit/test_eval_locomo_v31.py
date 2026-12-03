@@ -687,3 +687,41 @@ class TestRetrievalRecallSummaryAndReporting:
         assert (tmp_path / SUMMARY_FILENAME).exists()
         assert (tmp_path / LEGACY_JUDGE_SUMMARY_FILENAME).exists()
         assert validate_outputs(tmp_path) == []
+
+    def test_phase_c_judge_disables_thinking_for_qwen_judge(self, tmp_path: Path, monkeypatch):
+        from cml.eval import locomo
+
+        captured_args: dict = {}
+
+        def _capture_run_judge(args) -> None:
+            captured_args["extra_body"] = getattr(args, "extra_body", None)
+            captured_args["concurrency"] = getattr(args, "concurrency", None)
+            Path(args.out_file).write_text("[]", encoding="utf-8")
+            Path(args.summary_file).write_text(
+                json.dumps(
+                    {
+                        "total_score": 0.0,
+                        "total_samples": 0,
+                        "max_possible": 0,
+                        "overall_avg": 0.0,
+                        "by_category": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        import sys
+
+        fake_mod = SimpleNamespace(run_judge=_capture_run_judge)
+        monkeypatch.setattr(locomo, "_ensure_locomo_plus_path", lambda *a, **kw: True)
+        monkeypatch.delenv("LLM_EVAL__ENABLE_THINKING", raising=False)
+        monkeypatch.setenv("LLM_EVAL__JUDGE_CONCURRENCY", "1")
+        monkeypatch.setitem(sys.modules, "task_eval", SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "task_eval.llm_as_judge", fake_mod)
+
+        locomo.phase_c_judge([], tmp_path, judge_model="qwen3.8-27b")
+        assert captured_args["extra_body"] == {
+            "chat_template_kwargs": {"enable_thinking": False},
+            "reasoning": {"enabled": False},
+        }
+        assert captured_args["concurrency"] == 1

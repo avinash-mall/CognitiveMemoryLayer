@@ -359,20 +359,35 @@ class Neo4jGraphStore(GraphStoreBase):
         literature, where hop depth contributes far less than cue quality and text
         grounding.
         """
+        seed_variants = list(
+            dict.fromkeys(
+                variant
+                for s in (seed_entities or [])
+                if isinstance(s, str) and s.strip()
+                for variant in (s.strip(), s.strip().lower(), s.strip().title(), s.strip().upper())
+            )
+        )
+        if not seed_variants:
+            return []
+
         fallback_query = """
-        WITH [s IN $seeds | toLower(s)] AS seed_lowers
         MATCH (seed:Entity)
         WHERE seed.tenant_id = $tenant_id
           AND seed.scope_id = $scope_id
-          AND toLower(seed.entity) IN seed_lowers
+          AND seed.entity IN $seeds
 
-        MATCH path = (seed)-[*1..2]-(related:Entity)
-        WHERE related.tenant_id = $tenant_id
-          AND related.scope_id = $scope_id
-          AND ALL(rel IN relationships(path) WHERE
-              NOT type(rel) IN ['SUPERSEDES', 'CONTRADICTS']
-              AND coalesce(rel.is_current, true) = true
-          )
+        CALL (seed) {
+            MATCH path = (seed)-[*1..2]-(related:Entity)
+            WHERE related.tenant_id = $tenant_id
+              AND related.scope_id = $scope_id
+              AND related <> seed
+              AND ALL(rel IN relationships(path) WHERE
+                  NOT type(rel) IN ['SUPERSEDES', 'CONTRADICTS']
+                  AND coalesce(rel.is_current, true) = true
+              )
+            RETURN related, path
+            LIMIT 400
+        }
 
         WITH related,
              min(length(path)) AS min_distance,
@@ -422,7 +437,7 @@ class Neo4jGraphStore(GraphStoreBase):
                     fallback_query,
                     tenant_id=tenant_id,
                     scope_id=scope_id,
-                    seeds=seed_entities,
+                    seeds=seed_variants,
                     top_k=top_k,
                 )
                 records = await result.data()
@@ -502,7 +517,7 @@ class Neo4jGraphStore(GraphStoreBase):
                     fallback_query,
                     tenant_id=tenant_id,
                     scope_id=scope_id,
-                    seeds=seed_entities,
+                    seeds=seed_variants,
                     top_k=top_k,
                 )
                 records = await result.data()

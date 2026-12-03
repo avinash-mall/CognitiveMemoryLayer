@@ -1143,13 +1143,21 @@ def _compute_haystack_namespace(trajectories: list[dict[str, Any]]) -> str:
 def _strip_question_wrappers(query: str) -> str:
     text = query or ""
     text = re.sub(
+        r"(?:Mark|Wrap|Put|Provide)?\s*(?:your\s+)?final\s+answers?\s+(?:should\s+be\s+wrapped\s+|in\s+)[^.\n]*\\boxed\{[^}]*\}[^.\n]*\.?",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
         r"Mark your final answer[^.\n]*(?:\.|in\s*\\boxed\{\}\.?)",
         "",
         text,
         flags=re.IGNORECASE,
     )
     text = re.sub(
-        r"^I am working (?:with|in) (?:a few forms in )?our ServiceNow portal\.?\s*",
+        r"^(?:I am working (?:with|in) (?:a few forms in )?our ServiceNow portal"
+        r"|I am using our magento-based custom shopping (?:admin )?website(?:\s+and\s+I\s+am\s+on\s+the\s+home\s+page)?"
+        r"|I am browsing our Reddit-style forum website)\.?\s*",
         "",
         text.strip(),
         flags=re.IGNORECASE,
@@ -1542,9 +1550,9 @@ def _build_retrieval_queries(
     quoted = [m.strip() for m in QUOTED_PHRASE_RE.findall(query or "") if len(m.strip()) >= 2]
     if quoted:
         q_terms = " ".join(dict.fromkeys(quoted))
-        queries.append(_normalize_ws(f"{q_terms} {cleaned[:160]}"))
+        queries.append(_normalize_ws(f"{q_terms} {cleaned[:320]}"))
 
-    queries.append(_truncate_middle(cleaned, 280))
+    queries.append(cleaned[:900])
 
     dedup: list[str] = []
     seen: set[str] = set()
@@ -1834,6 +1842,7 @@ class CMLMemory(Memory):
             self.trajectory_pool_root = default_pool.resolve()
 
         cml_p = dict(params["cml_params"])
+        ctrl_p = dict(params["controller_params"])
         ret_p = dict(params["retrieval_params"])
 
         self.cml_base_url = str(cml_p["base_url"]).rstrip("/")
@@ -1848,6 +1857,15 @@ class CMLMemory(Memory):
         self.consolidate_use_llm = bool(cml_p["consolidate_use_llm"])
         self.enable_windowed_consolidation = bool(cml_p["enable_windowed_consolidation"])
 
+        self.controller_model = str(ctrl_p["model"]).strip()
+        self.controller_base_url = str(ctrl_p["base_url"]).strip()
+        self.controller_api_key_env = str(ctrl_p["api_key_env"]).strip()
+        self.controller_api_key_file = ctrl_p.get("api_key_file")
+        self.controller_max_tokens = max(64, int(ctrl_p["max_tokens"]))
+        self.controller_timeout_seconds = float(ctrl_p["timeout_seconds"])
+
+        self.enable_query_expansion = bool(ret_p["enable_query_expansion"])
+        self.enable_vision_query = bool(ret_p["enable_vision_query"])
         self.max_surface_queries = max(1, int(ret_p["max_surface_queries"]))
         self.top_k = max(5, int(ret_p["top_k"]))
         self.cml_top_k_per_query = self.top_k
@@ -1878,6 +1896,7 @@ class CMLMemory(Memory):
 
         self._last_query_diagnostics_local = threading.local()
         self._http_local = threading.local()
+        self._llm_local = threading.local()
         self._insert_lock = threading.Lock()
 
         if self.workspace_dir is not None:
@@ -1913,6 +1932,105 @@ class CMLMemory(Memory):
             sess.mount("https://", adapter)
             self._http_local.session = sess
         return sess
+
+    def _expand_queries_with_controller(
+        self, query: str, image_cue: str = ""
+    ) -> tuple[list[str], str]:
+        fallback_sq = _build_retrieval_queries(
+            query, image_cue=image_cue, max_surface_queries=self.max_surface_queries
+        )
+        fallback_wq = fallback_sq[0]
+        if not self.enable_query_expansion or not self.controller_model:
+            return fallback_sq, fallback_wq
+
+        cleaned_q = _strip_question_wrappers(query)
+        sys_prompt = (
+            "You decompose a user question about past web/enterprise UI agent trajectories into "
+            "concise search queries for a hybrid semantic + lexical memory engine.\n\n"
+            "Return ONLY valid JSON with this exact schema:\n"
+            '{"surface_queries":["..."],"workflow_query":"..."}\n\n'
+            "Rules:\n"
+            "- surface_queries: 1 to 3 short, concrete UI surface queries (4 to 14 words each) "
+            "targeting exact page titles, forms, dialogs, dropdowns, tabs, catalog items, fields, "
+            "buttons, or compared entities.\n"
+            "- If the question compares two pages/forms/entities, emit a separate surface query "
+            "for EACH entity so both pages are retrieved.\n"
+            "- Preserve exact literal UI labels, field names, product names, and quoted terms.\n"
+            "- Strip formatting instructions and multiple-choice option letters.\n"
+            "- workflow_query: 1 short query (4 to 14 words) targeting multi-step task procedures, "
+            "module sequences, or UI gotchas/troubleshooting.\n"
+            "- Output JSON only, starting with { and ending with }."
+        )
+        user_msg = f"Question:\n{cleaned_q}"
+        if image_cue:
+            user_msg += f"\n\nVisible screenshot landmarks:\n{image_cue}"
+
+        try:
+            from openai import OpenAI
+
+            client = getattr(self._llm_local, "client", None)
+            if client is None:
+                api_key = os.getenv(self.controller_api_key_env, "") or "local"
+                if (
+                    self.controller_api_key_file
+                    and Path(str(self.controller_api_key_file)).is_file()
+                ):
+                    api_key = (
+                        Path(str(self.controller_api_key_file)).read_text(encoding="utf-8").strip()
+                        or api_key
+                    )
+                client = OpenAI(
+                    base_url=self.controller_base_url or None,
+                    api_key=api_key,
+                    max_retries=2,
+                    timeout=self.controller_timeout_seconds,
+                )
+                self._llm_local.client = client
+
+            resp = client.chat.completions.create(
+                model=self.controller_model,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": user_msg},
+                ],
+                max_tokens=self.controller_max_tokens,
+                temperature=0.0,
+                extra_body={
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "reasoning": {"enabled": False},
+                },
+            )
+            raw = str(resp.choices[0].message.content or "").strip()
+            start = raw.find("{")
+            end = raw.rfind("}")
+            if start != -1 and end > start:
+                parsed = json.loads(raw[start : end + 1])
+                if isinstance(parsed, dict):
+                    sq_raw = parsed.get("surface_queries")
+                    wq_raw = parsed.get("workflow_query")
+                    sq_list: list[str] = []
+                    seen: set[str] = set()
+                    if isinstance(sq_raw, list):
+                        for item in sq_raw:
+                            if isinstance(item, str) and item.strip():
+                                norm = _normalize_ws(item)
+                                if norm.lower() not in seen:
+                                    seen.add(norm.lower())
+                                    sq_list.append(norm)
+                    if image_cue:
+                        vis_q = _normalize_ws(f"{image_cue[:160]} {cleaned_q[:120]}")
+                        if vis_q.lower() not in seen:
+                            sq_list.insert(0, vis_q)
+                    if sq_list:
+                        wf_q = (
+                            _normalize_ws(wq_raw)
+                            if isinstance(wq_raw, str) and wq_raw.strip()
+                            else fallback_wq
+                        )
+                        return sq_list[: self.max_surface_queries], wf_q
+        except Exception:
+            pass
+        return fallback_sq, fallback_wq
 
     def _load_persisted_namespaces(self) -> set[str]:
         path = self._namespace_ledger_path()
@@ -2944,15 +3062,17 @@ class CMLMemory(Memory):
                     landmarks = " ".join((inv.get("visual_landmarks") or [])[:4])
                     image_cue = _normalize_ws(f"{inv.get('root_title', '')} {landmarks}")
 
-        # 2. Single-RTT concurrent CML reads: primary hybrid read + dedicated gotcha/constraint read
-        surface_queries = _build_retrieval_queries(
-            query, image_cue=image_cue, max_surface_queries=self.max_surface_queries
+        # 2. Controller query decomposition + concurrent CML reads (surface + workflow + gotcha)
+        surface_queries, workflow_query = self._expand_queries_with_controller(
+            query, image_cue=image_cue
         )
         primary_query = surface_queries[0]
 
         read_tasks: list[tuple[str, str, int, list[str] | None]] = [
             ("primary", sq, self.top_k, None) for sq in surface_queries
         ]
+        if workflow_query and workflow_query.lower() not in {sq.lower() for sq in surface_queries}:
+            read_tasks.append(("workflow", workflow_query, max(12, self.top_k // 2), None))
         read_tasks.append(("gotcha", primary_query, self.gotcha_top_k, ["gotcha", "constraint"]))
 
         with ThreadPoolExecutor(max_workers=max(2, len(read_tasks))) as pool:
@@ -3022,6 +3142,17 @@ class CMLMemory(Memory):
                         traj_score_acc[tid] += 0.35 * float(
                             mem.get("relevance") or mem.get("score") or 0.5
                         )
+                continue
+
+            if task_role == "workflow":
+                for rank_idx, mem in enumerate(memories):
+                    meta = mem.get("metadata") or {}
+                    tid = str(meta.get("trajectory_id") or "")
+                    if tid and tid in self._inserted_set:
+                        rel = float(mem.get("relevance") or mem.get("score") or 0.5)
+                        w_mult = 1.25 if str(meta.get("lme_kind") or "") == "workflow" else 0.75
+                        traj_score_acc[tid] += w_mult * rel / (1.0 + 0.12 * rank_idx)
+                        traj_query_hits.setdefault(tid, set()).add(task_idx)
                 continue
 
             state_hits_for_q: list[dict[str, Any]] = []
@@ -3247,7 +3378,7 @@ class CMLMemory(Memory):
                     if outcome_val.lower() == "failure"
                     else ""
                 )
-                act_lines = (wf.get("action_sequence") or "").splitlines()[:20]
+                act_lines = (wf.get("action_sequence") or "").splitlines()[:35]
                 wf_lines.append(
                     f"\n### Workflow Memory {rank_i} (trajectory={tid}, outcome={outcome_val.upper()})\n"
                     f"{failure_note}"
@@ -3262,6 +3393,7 @@ class CMLMemory(Memory):
 
         # Section 3: Dereferenced State Slices with Query-Anchored Full-AXTree Slicing
         slice_state_screenshots: list[Path] = []
+        slice_items: list[MemoryContextItem] = []
         if selected_slices:
             items.append(
                 {
@@ -3352,12 +3484,14 @@ class CMLMemory(Memory):
                     f"- Trajectory Goal: {traj.get('goal', '')}\n"
                     f"{slice_outcome_banner}\n" + "\n\n".join(state_blocks) + "\n"
                 )
-                items.append({"type": "text", "value": slice_header})
+                slice_items.append({"type": "text", "value": slice_header})
 
         # 4. Priority Screenshot Selection:
         #    (1) query_image-matched states (+ post-state if transition query),
         #    (2) transition (before, after) pairs for state-change questions,
         #    (3) top-ranked state screenshots.
+        #    Inserted immediately after Slice 1 so prefix token truncation never drops
+        #    priority visual evidence ahead of lower-ranked tail slices.
         selected_screenshots: list[str] = []
         seen_scr_paths: set[str] = set()
 
@@ -3395,8 +3529,15 @@ class CMLMemory(Memory):
         for scr_path_obj in slice_state_screenshots:
             _try_add_scr("", scr_path_obj)
 
-        for scr_str in selected_screenshots:
-            items.append({"type": "image", "value": scr_str})
+        scr_items: list[MemoryContextItem] = [
+            {"type": "image", "value": scr_str} for scr_str in selected_screenshots
+        ]
+        if slice_items:
+            items.append(slice_items[0])
+            items.extend(scr_items)
+            items.extend(slice_items[1:])
+        else:
+            items.extend(scr_items)
 
         elapsed_s = round(time.perf_counter() - t0, 4)
         self._last_query_diagnostics_local.info = {
