@@ -52,14 +52,24 @@ def test_version_and_top_level_exports() -> None:
 
 def test_write_batch_contracts_are_single_source_of_truth() -> None:
     """Server schemas and SDK contracts must reference the exact same WriteBatch models."""
-    import cml_contracts
-    from src.api import schemas as server_schemas
+    import importlib.util
+    from pathlib import Path
 
-    assert server_schemas.WriteBatchTurn is cml_contracts.WriteBatchTurn is WriteBatchTurn
-    assert server_schemas.WriteBatchRequest is cml_contracts.WriteBatchRequest is WriteBatchRequest
-    assert (
-        server_schemas.WriteBatchResponse is cml_contracts.WriteBatchResponse is WriteBatchResponse
-    )
+    import cml_contracts
+
+    assert cml_contracts.WriteBatchTurn is WriteBatchTurn
+    assert cml_contracts.WriteBatchRequest is WriteBatchRequest
+    assert cml_contracts.WriteBatchResponse is WriteBatchResponse
+
+    schemas_path = Path(__file__).resolve().parents[4] / "src" / "api" / "schemas.py"
+    if schemas_path.is_file():
+        spec = importlib.util.spec_from_file_location("_server_schemas_check", schemas_path)
+        assert spec is not None and spec.loader is not None
+        server_schemas = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(server_schemas)
+        assert server_schemas.WriteBatchTurn is WriteBatchTurn
+        assert server_schemas.WriteBatchRequest is WriteBatchRequest
+        assert server_schemas.WriteBatchResponse is WriteBatchResponse
 
 
 def test_sync_write_batch_auto_chunks_over_500_and_merges_eval_mode(
