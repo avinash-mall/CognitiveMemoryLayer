@@ -205,9 +205,9 @@ def build_memory_config(args: argparse.Namespace, data_root: Path) -> dict[str, 
             neighbor_chars = 650
         elif ctx_budget <= 18000:
             max_slices = 4
-            max_imgs = 1 if args.method == "cml" else 0
-            center_chars = 7500 if args.method == "cml" else 7000
-            neighbor_chars = 750
+            max_imgs = 0
+            center_chars = 10500 if args.method == "cml" else 10000
+            neighbor_chars = 900
         else:
             max_slices = 5 if args.method == "cml" else 4
             max_imgs = 2 if args.method == "cml" else 0

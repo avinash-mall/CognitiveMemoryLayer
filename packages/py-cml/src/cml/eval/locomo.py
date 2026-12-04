@@ -1184,7 +1184,7 @@ def _consolidate_tenant(
     payload = {"max_episodes": max_episodes}
     last_resp = None
     for attempt in range(max_attempts):
-        resp = _get_session().post(url, json=payload, headers=headers, timeout=600)
+        resp = _get_session().post(url, json=payload, headers=headers, timeout=1800)
         last_resp = resp
         if resp.status_code == 429:
             if attempt == max_attempts - 1:

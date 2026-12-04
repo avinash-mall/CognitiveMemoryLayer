@@ -1,17 +1,19 @@
 # CML Evaluation Report: LoCoMo-Plus (2,387 Samples) & LongMemEval-V2 (451 Questions)
 
-**Date:** 2026-11-28  
-**CML Version:** 3.0.1+ (`v3.1` Hybrid CLS + Default `LLM_INTERNAL` Whole-Brain Architecture + `CMLMemory` Multimodal Agent Trajectory Backend)
+**Date:** 2026-12-03  
+**CML Version:** 3.1 (`v3.1` Hybrid CLS + Default `LLM_INTERNAL` Whole-Brain Architecture + `CMLMemory` Multimodal Agent Trajectory Backend)
 
 ## Executive Summary Across Benchmarks
 
 | Benchmark & Protocol | Scale & Domain | Reader / QA & Judge Models | Headline Accuracy | Standout Category Scores | API Cost | Committed Summary Artifact |
 | :--- | :--- | :--- | :---: | :--- | :---: | :--- |
+| **LoCoMo-Plus** *(100% Local `v3.1` Whole-Brain)* | `2,387` samples (`6` chat categories) | Local `qwen3.8-27b` (`NVFP4` + `draft-mtp`) `LLM_INTERNAL` + QA + Judge | **71.01%** Overall (**73.41%** Factual) | **91.93%** Adversarial (**#1**), **59.10%** Cognitive (`72.28%` causal), **74.61%** Single-hop | **\$0.00** | [`locomo_plus_2026-12-03_cml_v3_1_qwen38_wholebrain_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-12-03_cml_v3_1_qwen38_wholebrain_full_2387_summary.json) |
 | **LoCoMo-Plus** *(Official Table 1)* | `2,387` samples (`6` chat categories) | `openai/gpt-4o` QA + `gemini-2.5-flash` Judge (`LLM_INTERNAL` on) | **66.65%** Overall (`69.99%` Factual) | **91.70%** Adversarial (**#1**), **50.12%** Cognitive (**#1**), **71.70%** Single-hop | Cloud | [`locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json) |
-| **LoCoMo-Plus** *(100% Local)* | `2,387` samples (`6` chat categories) | Local `qwen3.8-27b` (`IQ3_S` + `dflash2`) QA + Judge | **63.53%** Overall (`68.40%` Factual) | **82.06%** Adversarial, **70.25%** Temporal, **70.21%** Single-hop | **\$0.00** | [`locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json) |
+| **LoCoMo-Plus** *(100% Local `v3.0`)* | `2,387` samples (`6` chat categories) | Local `qwen3.8-27b` (`IQ3_S` + `dflash2`) QA + Judge | **63.53%** Overall (`68.40%` Factual) | **82.06%** Adversarial, **70.25%** Temporal, **70.21%** Single-hop | **\$0.00** | [`locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json) |
+| **LongMemEval-V2** *(100% Local `v3.1`, `18k` ctx)* | `451` Qs (Web + ServiceNow trajectories) | Local `qwen3.8-27b` (`NVFP4` + `draft-mtp`, `--ctx-size 18432`) Reader + Judge | **47.89%** Full (**56.04%** Non-Abst; **50.00%** Web) | **58.21%** non-abs Static (`59.46%` Ent.), **27.34%** Abstention (`36.59%` `dynamic-abs`), `9.73s` Ent. latency | **\$0.00** | [`longmemeval_v2_2026-12-03_cml_qwen3827b_small_full_451_v31_qwen38_18k_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-12-03_cml_qwen3827b_small_full_451_v31_qwen38_18k_summary.json) |
 | **LongMemEval-V2** *(Official Paper Models + `LLM_INTERNAL`)* | `451` Qs (Web + ServiceNow trajectories) | **`Qwen/Qwen3.5-9B`** Reader + **`openai/gpt-5.2`** (`medium`) Judge | **44.57%** Full (**54.80%** Non-Abst; **50.00%** Web) | **57.46%** non-abs Static (`60.00%` Web), **51.89%** Workflow (`80.95%` Web non-abs), **34.48%** Gotchas | **\$6.91** | [`longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json) |
 | **LongMemEval-V2** *(Local 27B Reader + Official `gpt-5.2` Judge)* | `451` Qs (Web + ServiceNow trajectories) | Local `qwen3.8-27b` Reader + **`openai/gpt-5.2`** (`medium`) Judge | **46.56%** Full (**55.73%** Non-Abst) | **61.32%** Workflow (`77.03%` non-abs, `90.48%` Web), **37.93%** Gotchas, `19.65s` latency | **\$0.43** | [`longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json) |
-| **LongMemEval-V2** *(100% Local)* | `451` Qs (Web + ServiceNow trajectories) | Local `qwen3.8-27b` (`IQ3_S` + `dflash2`) Reader + Judge | **47.67%** Full (**56.97%** Non-Abst) | **61.32%** Workflow (`90.48%` Web), **51.72%** Gotchas (`66.67%` Web) | **\$0.00** | [`longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json) |
+| **LongMemEval-V2** *(100% Local `v3.0`)* | `451` Qs (Web + ServiceNow trajectories) | Local `qwen3.8-27b` (`IQ3_S` + `dflash2`) Reader + Judge | **47.67%** Full (**56.97%** Non-Abst) | **61.32%** Workflow (`90.48%` Web), **51.72%** Gotchas (`66.67%` Web) | **\$0.00** | [`longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json) |
 
 Expand either collapsible benchmark report below for category definitions, runtime configurations, per-category diagnostics, full head-to-head baseline comparison tables, and architectural root-cause analysis.
 
@@ -62,27 +64,28 @@ Expand either collapsible benchmark report below for category definitions, runti
 - **Gap (`LoCoMo Factual Weighted Avg − Cognitive`):** `69.99% − 50.12% = 19.87pp` (down from `29.78pp`, **`−9.91pp`**); **Macro Gap:** `64.48% − 50.12% = 14.35pp` (down from `24.06pp`, **`−9.71pp`**).
 - *†Under the open-inferential QA prompt (`cml_v31_gpt4o_gemini25flash_full_2387`), `common-sense` reached **`58.85%`** (`52` correct, `9` partial, `15.6%` refusal) with a `9.96pp` macro Gap.*
 
-### 1.3 100%-Local Zero-API-Cost Results (`qwen3.8-27b` QA + Judge)
+### 1.3 100%-Local Zero-API-Cost Results (`CML v3.1` Whole-Brain + `qwen3.8-27b` `LLM_INTERNAL` + QA + Judge)
 
-Evaluated from scratch using local `qwen3.8-27b` (`temperature=0`, `enable_thinking=false`, **`\$0.00` API cost**):
+Evaluated end-to-end using local `qwen3.8-27b` (`NVFP4` + `draft-mtp`, `temperature=0`, `enable_thinking=false`, **`\$0.00` API cost**; deltas vs. prior `v3.0` local `63.53%` baseline):
 
-| Category | Samples | Correct | Partial | Wrong | Score | **Average** | Refusal Rate | EvRecall@Packet | Empty Ctx | Median Ctx (chars) |
+| Category | Samples | Correct | Partial | Wrong | Score | **Average** | Delta vs. `v3.0` Local | EvRecall@Packet | Empty Ctx | Median Ctx (chars) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `single-hop` | 841 | 546 | 89 | 206 | 590.5 | **70.21%** | 10.1% | 71.2% | 0 | 4,767 |
-| `multi-hop` | 282 | 73 | 122 | 87 | 134.0 | **47.52%** | 10.6% | 62.4% | 0 | 4,758 |
-| `temporal` | 321 | 215 | 21 | 85 | 225.5 | **70.25%** | 11.2% | 76.3% | 0 | 5,639 |
-| `common-sense` | 96 | 37 | 11 | 48 | 42.5 | **44.27%** | 21.9% | 53.3% | 0 | 4,772 |
-| `adversarial` | 446 | 366 | 0 | 80 | 366.0 | **82.06%** | 83.4% | 59.0% | 0 | 4,660 |
-| **LoCoMo Factual Avg** | **1,986** | — | — | — | **1,358.5** | **68.40%** | — | — | **0** | — |
-| **`Cognitive` (LoCoMo-Plus)** | **401** | 158 | 0 | 243 | 158.0 | **39.40%** | 0.0% | 54.4% | 0 | 6,294 |
-| **Overall (All 6 Categories)** | **2,387** | 1,395 | 243 | 749 | **1,516.5** | **63.53%** | — | — | **0** | — |
+| `single-hop` | 841 | 536 | 183 | 122 | 627.5 | **74.61%** | **`+4.40pp`** | **84.9%** | 0 | 3,484 |
+| `multi-hop` | 282 | 76 | 136 | 70 | 144.0 | **51.06%** | **`+3.54pp`** | 50.5% | 0 | 3,502 |
+| `temporal` | 321 | 206 | 42 | 73 | 227.0 | **70.72%** | **`+0.47pp`** | **83.8%** | 0 | 4,289 |
+| `common-sense` | 96 | 42 | 15 | 39 | 49.5 | **51.56%** | **`+7.29pp`** | 44.2% | 0 | 3,545 |
+| `adversarial` | 446 | 410 | 0 | 36 | 410.0 | **91.93%** | **`+9.87pp`** *(92.60% `$0`-store)* | **79.2%** | 0 | 3,540 |
+| **LoCoMo Factual Avg** | **1,986** | 1,270 | 376 | 340 | **1,458.0** | **73.41%** *(67.98% macro)* | **`+5.01pp`** | **77.0%** | **0** | — |
+| **`Cognitive` (LoCoMo-Plus)** | **401** | 237 | 0 | 164 | 237.0 | **59.10%** *(`72.3%` causal, `65.0%` state)* | **`+19.70pp`** | 42.1% | 0 | 3,749 |
+| **Overall (All 6 Categories)** | **2,387** | 1,507 | 376 | 504 | **1,695.0** | **71.01%** | **`+7.48pp` (`+178.5` pts)** | **70.8%** | **0** | 3,572 |
 
 ### 1.4 Unified Head-to-Head Comparison on Full LoCoMo-Plus (2,387 Samples)
 
 | System / Method | Category | Backbone / QA Model | Single-hop (841) | Multi-hop (282) | Temporal (321) | Common-sense (96) | Adversarial (446) | **LoCoMo Factual Avg (1,986)** | **Cognitive (401)** | **Gap** ↓ |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **CML v3.1 (Hybrid CLS + 2-Stage `LLM_INTERNAL`)** <sup>[0a]</sup> | Memory System | `gpt-4o` (judge: `gemini-2.5-flash`) | 71.70% | 47.87% | **60.59%** | 50.52% *(58.85%†)* | **91.70%** | **69.99%** | **50.12%** | 19.87 *(14.35‡)* |
-| **CML v3.0 (Whole-Brain, Local `\$0` API)** <sup>[0b]</sup> | Memory System | `qwen3.8-27b` (100% local, `\$0` API) | 70.21% | 47.52% | **70.25%** | 44.27% | 82.06% | **68.40%** | 39.40% | 29.00 |
+| **CML v3.1 (Whole-Brain, Local `\$0` API)** <sup>[0L]</sup> | Memory System | `qwen3.8-27b` (`LLM_INTERNAL` + QA + Judge, `\$0`) | 74.61% | 51.06% | **70.72%** | 51.56% | **91.93%** *(92.60%§)* | **73.41%** | **59.10%** | **14.31** *(8.88‡)* |
+| **CML v3.1 (Hybrid CLS + 2-Stage `LLM_INTERNAL`)** <sup>[0a]</sup> | Memory System | `gpt-4o` (judge: `gemini-2.5-flash`) | 71.70% | 47.87% | 60.59% | 50.52% *(58.85%†)* | 91.70% | 69.99% | 50.12% | 19.87 *(14.35‡)* |
+| **CML v3.0 (Whole-Brain, Local `\$0` API)** <sup>[0b]</sup> | Memory System | `qwen3.8-27b` (100% local, `\$0` API) | 70.21% | 47.52% | 70.25% | 44.27% | 82.06% | 68.40% | 39.40% | 29.00 |
 | **CML v3.0 (`\$0` Local Store + `gpt-4o` QA)** <sup>[0c]</sup> | Memory System | `gpt-4o` (judge: `gemini-2.5-flash`) | 63.32% | 42.20% | 57.63% | 39.06% | 87.67% | 63.70% | 33.92% | 29.78 |
 | **Kumiho Cognitive Memory** <sup>[1]</sup> | Memory System | `gpt-4o` (graph-native, 401 only) | — | — | — | — | — | — | 93.30%* | — |
 | **Madeleine + HyperMem** <sup>[2]</sup> | Memory System | Involuntary recall + HyperMem (401 only) | — | — | — | — | — | — | 66.60%* | — |
@@ -106,6 +109,7 @@ Evaluated from scratch using local `qwen3.8-27b` (`temperature=0`, `enable_think
 | Qwen2.5-7B-Instruct <sup>[3]</sup> | Full Context | Full context | 70.72% | 39.54% | 21.81% | 37.50% | 20.22% | 45.31% | 35.74% | 9.57 |
 | Qwen2.5-3B-Instruct <sup>[3]</sup> | Full Context | Full context | 68.25% | 38.65% | 18.38% | 48.44% | 11.69% | 42.20% | 31.38% | 10.82 |
 
+<sup>[0L]</sup> Full 2,387-sample 100%-local `v3.1` Whole-Brain run (`qwen3.8-27b` `NVFP4` + `draft-mtp` for `WindowedMicroSleepConsolidator`, Stage-1+2 `LLM_INTERNAL`, QA, and Judge at `\$0` API cost; overall 6-category avg **71.01%**, `1,695.0 / 2,387`; `Cognitive` **59.10%** [`72.28%` `causal`, `65.00%` `state`, `53.00%` `value`, `46.00%` `goal`]; §Zero-LLM-Store arm scored **92.60%** `adversarial`; ‡macro Factual Avg **67.98%**, macro Gap **8.88pp**).  
 <sup>[0a]</sup> Official Table 1 protocol (`openai/gpt-4o` QA + `google/gemini-2.5-flash` Judge via OpenRouter, `temperature=0`, overall 6-category avg **66.65%**, `1,591.0 / 2,387`; †`58.85%` Common-sense under open-inferential QA prompt; ‡unweighted 5-category factual macro mean **64.48%** vs. A-Mem `57.02%`, SeCom `54.80%`, Mem0 `52.88%`, macro Gap **14.35pp**).  
 <sup>[0b]</sup> Full 2,387-sample 100%-local run from scratch (`qwen3.8-27b` local QA + Judge, `\$0` API cost, overall 6-category avg **63.53%**, `1,516.5 / 2,387`).  
 <sup>[0c]</sup> Prior `\$0`-local-store baseline (`FEATURES__USE_LLM_ENABLED=false` at read time, overall 6-category avg `58.69%`, `1,401.0 / 2,387`).  
@@ -192,6 +196,7 @@ All columns follow the exact 451-question LongMemEval-V2 Paper Table 3 & Public 
 | System / Method | Family | Controller / Reader / Judge | Static (189) | Dynamic (127) | **Workflow / Proc. (106)** | **Gotchas (29)** | **Overall (451)** | Query Latency ↓ | API Cost |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **CML v3.1 (Official Models + `LLM_INTERNAL`)** <sup>[0a]</sup> | **Neuro Memory (RAG/Graph)** | **`Qwen3.5-9B` + `gpt-5.2` Judge** *(same as paper)* | 47.62% *(57.46%†)* | 36.22% *(45.35%†)* | 51.89% *(68.92%†)* | 34.48% *(40.00%‡)* | 44.57% *(54.80%† / 50.00%‡)* | 40.70s *(29.84s‡)* | \$6.91 |
+| **CML v3.1 (100% Local `\$0` API, `18k` ctx)** <sup>[0d]</sup> | **Neuro Memory (RAG/Graph)** | **Local `qwen3.8-27b` (`NVFP4` + `draft-mtp`, `18k`) Reader + Judge** | 47.09% *(**58.21%†**)* | 43.31% *(46.51%†)* | 54.72% *(66.22%†)* | 48.28% *(50.00%§)* | **47.89%** *(**56.04%†** / **50.00%‡**)* | **20.03s** *(**9.73s§**)* | **\$0.00** |
 | **CML v3.0 (`qwen3.8-27b` + Official `gpt-5.2` Judge)** <sup>[0b]</sup> | **Neuro Memory (RAG/Graph)** | **Local `qwen3.8-27b` + `gpt-5.2` Judge** | 44.44% *(52.99%†)* | 39.37% *(47.67%†)* | **61.32%** *(**77.03%†**)* | **37.93%** | **46.56%** *(**55.73%†**)* | **19.65s** *(13.17s‡)* | **\$0.43** |
 | **CML v3.0 (100% Local `\$0` API)** <sup>[0c]</sup> | **Neuro Memory (RAG/Graph)** | **Local `qwen3.8-27b` (`IQ3_S`) Reader + Judge** | 44.97% *(52.99%†)* | 39.37% *(47.67%†)* | **61.32%** *(**77.03%†**)* | **51.72%** *(66.67%‡)* | **47.67%** *(**56.97%†**)* | **19.65s** *(13.17s‡)* | **\$0.00** |
 | **Perpetual Recall V3** *(Equinox Labs)* <sup>[L]</sup> | Hybrid Retrieval | `Qwen3.5-9B` + `gpt-5.2` Judge | 58.20% | 46.46% | 56.60% | 37.93% | 53.22% | 1.96s | Cloud |
@@ -222,7 +227,8 @@ All columns follow the exact 451-question LongMemEval-V2 Paper Table 3 & Public 
 
 <sup>[0a]</sup> Exact official LongMemEval-V2 paper models: local `Qwen/Qwen3.5-9B` (`Q8_0` + GPU `mmproj-F16`, `max_images=2` state screenshots, `temperature=0.6`, thinking enabled) + OpenRouter `openai/gpt-5.2` (`medium` reasoning) Judge + CML `LLM_INTERNAL` (`google/gemini-2.5-flash` trajectory-scoped Windowed Micro-Sleep Consolidation & 2-Stage Judged Read + CUDA `bge-reranker-base` Cross-Encoder; `451/451` valid, `0` errors, `\$6.91` total OpenRouter spend). †Non-abstention (`323` Qs): **`54.80%` Overall**, **`57.46%` Static** (`60.00%` Web), **`68.92%` Procedure** (`80.95%` Web). ‡Web domain (`240` Qs): **`50.00%` Full-Set**, **`60.12%` Non-Abstention**, **`59.04%` Magento Admin CMS**, **`40.00%` Gotchas**.  
 <sup>[0b]</sup> Local `qwen3.8-27b` (`IQ3_S` + DFlash 2) Reader graded by the exact official **`openai/gpt-5.2` (`medium` reasoning)** Judge (`\$0.43` total API cost; †Non-abstention `323` Qs: **`55.73%` Overall**, **`77.03%` Procedure** [`90.48%` Web], **`52.99%` Static**).  
-<sup>[0c]</sup> 100%-local run (`qwen3.8-27b` Reader + Judge, `\$0.00` API cost).  
+<sup>[0c]</sup> 100%-local `v3.0` run (`qwen3.8-27b` `IQ3_S` Reader + Judge, `\$0.00` API cost).  
+<sup>[0d]</sup> 100%-local `v3.1` run (`qwen3.8-27b` `NVFP4` + `draft-mtp`, `--ctx-size 18432`, `\$0.00` API cost; †Non-abstention `323` Qs: **`56.04%` Overall**, **`58.21%` Static** [`59.46%` Enterprise]; ‡Web `50.00%`; §Enterprise `50.00%` Gotchas, **`9.73s` avg / `11.29s` p95** retrieval latency — `2.78×` faster than `v3.0`).  
 <sup>[P]</sup> Tables 2, 3, and 9 of Wu et al. (2026), *LongMemEval-V2* ([arXiv:2605.12493](https://arxiv.org/abs/2605.12493)).  
 <sup>[L]</sup> Official LongMemEval-V2 Public Leaderboard (`LME-V2-Small`, [xiaowu0162.github.io/longmemeval-v2/#leaderboard](https://xiaowu0162.github.io/longmemeval-v2/#leaderboard)).
 

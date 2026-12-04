@@ -581,15 +581,23 @@ class Neo4jGraphStore(GraphStoreBase):
         scope_id: str,
         entity: str,
     ) -> list[dict[str, Any]]:
-        """Get all current facts (relations) about an entity."""
+        """Get all current facts (relations) about an entity using composite index lookup."""
+        s = (entity or "").strip()
+        if not s:
+            return []
+        variants = list(dict.fromkeys((s, s.lower(), s.title(), s.upper())))
         query = """
-        MATCH (e:Entity {
-            tenant_id: $tenant_id,
-            scope_id: $scope_id
-        })-[r]-(other:Entity)
-        WHERE toLower(e.entity) = toLower($entity)
-          AND NOT type(r) IN ['SUPERSEDES', 'CONTRADICTS']
-          AND coalesce(r.is_current, true) = true
+        MATCH (e:Entity)
+        WHERE e.tenant_id = $tenant_id
+          AND e.scope_id = $scope_id
+          AND e.entity IN $variants
+        CALL (e) {
+            MATCH (e)-[r]-(other:Entity)
+            WHERE NOT type(r) IN ['SUPERSEDES', 'CONTRADICTS']
+              AND coalesce(r.is_current, true) = true
+            RETURN r, other
+            LIMIT 80
+        }
         RETURN type(r) AS predicate,
                CASE
                    WHEN startNode(r) = e THEN 'outgoing'
@@ -605,7 +613,7 @@ class Neo4jGraphStore(GraphStoreBase):
                 query,
                 tenant_id=tenant_id,
                 scope_id=scope_id,
-                entity=entity,
+                variants=variants,
             )
             records = await result.data()
             return list(records) if records else []
@@ -616,20 +624,39 @@ class Neo4jGraphStore(GraphStoreBase):
         scope_id: str,
         entity_names: list[str],
     ) -> dict[str, list[dict[str, Any]]]:
-        """Get current relations for multiple entities in one Cypher round-trip."""
+        """Get current relations for multiple entities in one indexed Cypher round-trip."""
         if not entity_names:
             return {}
 
+        variant_to_canon: dict[str, list[str]] = {}
+        all_variants: list[str] = []
+        for raw_name in entity_names:
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                continue
+            clean = raw_name.strip()
+            low = clean.lower()
+            if clean not in variant_to_canon.setdefault(low, []):
+                variant_to_canon[low].append(clean)
+            for v in (clean, low, clean.title(), clean.upper()):
+                if v not in all_variants:
+                    all_variants.append(v)
+
+        if not all_variants:
+            return {}
+
         query = """
-        UNWIND $entity_names AS entity_name
-        MATCH (e:Entity {
-            tenant_id: $tenant_id,
-            scope_id: $scope_id
-        })-[r]-(other:Entity)
-        WHERE toLower(e.entity) = toLower(entity_name)
-          AND NOT type(r) IN ['SUPERSEDES', 'CONTRADICTS']
-          AND coalesce(r.is_current, true) = true
-        RETURN entity_name,
+        MATCH (e:Entity)
+        WHERE e.tenant_id = $tenant_id
+          AND e.scope_id = $scope_id
+          AND e.entity IN $variants
+        CALL (e) {
+            MATCH (e)-[r]-(other:Entity)
+            WHERE NOT type(r) IN ['SUPERSEDES', 'CONTRADICTS']
+              AND coalesce(r.is_current, true) = true
+            RETURN r, other
+            LIMIT 60
+        }
+        RETURN e.entity AS entity_name,
                type(r) AS predicate,
                CASE
                    WHEN startNode(r) = e THEN 'outgoing'
@@ -645,16 +672,19 @@ class Neo4jGraphStore(GraphStoreBase):
                 query,
                 tenant_id=tenant_id,
                 scope_id=scope_id,
-                entity_names=entity_names,
+                variants=all_variants,
             )
             records = await result.data()
 
-        # Group records by entity_name
         grouped: dict[str, list[dict[str, Any]]] = {}
         for record in records or []:
-            name = record.pop("entity_name", None)
-            if name is not None:
-                grouped.setdefault(name, []).append(record)
+            raw_matched = record.pop("entity_name", None)
+            if raw_matched is None:
+                continue
+            matched = str(raw_matched).strip().lower()
+            targets = variant_to_canon.get(matched) or [str(raw_matched)]
+            for canon in targets:
+                grouped.setdefault(canon, []).append(dict(record))
         return grouped
 
 
