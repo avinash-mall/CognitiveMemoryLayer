@@ -17,16 +17,44 @@ The Cognitive Memory Layer (CML) gives LLMs a neuro-inspired memory system: epis
 [![PyPI](https://img.shields.io/pypi/v/cognitive-memory-layer)](https://pypi.org/project/cognitive-memory-layer/)
 [![Python](https://img.shields.io/pypi/pyversions/cognitive-memory-layer)](https://pypi.org/project/cognitive-memory-layer/)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Tests](https://img.shields.io/badge/Tests-257-brightgreen?logo=pytest)](https://github.com/avinash-mall/CognitiveMemoryLayer/tree/main/packages/py-cml/tests)
-[![Version](https://img.shields.io/badge/version-3.0.1-blue)](https://github.com/avinash-mall/CognitiveMemoryLayer)
+[![Tests](https://img.shields.io/badge/Tests-280-brightgreen?logo=pytest)](https://github.com/avinash-mall/CognitiveMemoryLayer/tree/main/packages/py-cml/tests)
+[![Version](https://img.shields.io/badge/version-3.1.0-blue)](https://github.com/avinash-mall/CognitiveMemoryLayer)
 
-**What's new (3.0.1+ — Whole-Brain & Hybrid CLS Benchmark SOTA):**
-- **#1 on LoCoMo-Plus Factual (`69.99%`) & Cognitive (`50.12%`) Across All 2,387 Samples (`0` errors):** Under the official `openai/gpt-4o` QA + `google/gemini-2.5-flash` Judge protocol (`66.65%` Overall), CML ranks **#1** among full-benchmark memory systems across **Adversarial (`91.70%`**, speaker-swap & false-premise rejection), **Cognitive (`50.12%`**, implicit cue–trigger recall across zero lexical overlap), **Temporal (`60.59%` `gpt-4o` / `70.25%` local**, relative date & duration math), **Single-hop (`71.70%`**, direct factual & `[Shared photo]` recall), **Multi-hop (`47.87%`**, cross-session synthesis), and **Common-sense (`50.52%` / `58.85%` open**, persona + world-knowledge inference), cutting **Gap** to **`19.87`** (`14.35` macro).
-- **Default OpenAI-Compatible `LLM_INTERNAL` + Hybrid CLS:** `LLM_INTERNAL` is enabled by default for any external or local OpenAI-compatible API (`OpenAI`, `OpenRouter`, `vLLM`, `SGLang`, `Ollama`), combining `>300 turns/s` System-1 batch writes (`batch_write()`) with multi-turn `consolidate_windowed()` and 2-stage `LLM_INTERNAL` retrieval.
-- **Full Embedded Neocortical & Hypergraph Parity:** `EmbeddedCognitiveMemoryLayer` includes `SQLiteFactStore`, `SQLiteGraphStore`, SQLite `FTS5` Dentate Gyrus sparse BM25 search, and `<5ms` Bipartite Cortical Hypergraph Personalized PageRank — retiring `NoOpGraphStore` and `NoOpFactStore`.
-- **New Non-Declarative, Counterfactual & Multimodal APIs:** `feedback()` (Basal Ganglia Procedural Skill Playbooks + VTA Dopaminergic Reward Prediction Error synaptic updates), `simulate()` (Hippocampal Forward Preplay / Counterfactual Simulation), LC-NE & ACh Neuromodulatory Gain Control, Granularity-Aware Hippocampal Time Cells, GPU Cross-Encoder reranking, and `media=` Perirhinal Multimodal Sensory Engrams on `write()` across sync, async, and embedded clients. See [CHANGELOG](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/packages/py-cml/CHANGELOG.md).
+**What's new (3.1.0 — Cognitive Architecture & Whole-Brain Benchmark SOTA):**
+- **New All-Time Local `qwen3.8-27b` (`NVFP4` + `draft-mtp`, `\$0.00` API cost) SOTA Records (`2026-12-03`):** **71.01% Overall** (`1,695.0 / 2,387`, **73.41%** Factual Avg, **59.10%** Cognitive — `+19.70pp` over `v3.0` local and `+8.98pp` above Cloud `gpt-4o`, **91.93%** Adversarial, Gap halved to **14.31pp**, `0%` gold-cue WriteGate rejections) on LoCoMo-Plus, and **47.89% Full-Set** (`56.04%` Non-Abstention, `9.73s` avg Enterprise query latency — `2.78x` faster than `v3.0`) on LongMemEval-V2 `small`.
+- **High-Throughput Server-Side `write_batch()` (`POST /memory/write_batch`):** `>300 turns/s` System-1 batch encoding across `CognitiveMemoryLayer`, `AsyncCognitiveMemoryLayer`, `EmbeddedCognitiveMemoryLayer`, `NamespacedClient`/`AsyncNamespacedClient`, and `SessionScope`/`AsyncSessionScope`, with automatic `500`-turn HTTP chunking, response aggregation, and `eval_mode=True` WriteGate outcome auditing (`eval_outcomes`, `eval_details`).
+- **`ReadResponse` Cognitive & Executive Helpers + Top-Level Exports:** Added `result.working_memory`, `result.state_transitions`, `result.gotchas`, `result.format_invariant_constraints(header=...)`, `MemoryType.STATE_TRANSITION` (`"state_transition"`) and `MemoryType.GOTCHA` (`"gotcha"`), and top-level `cml` exports (`MemoryType`, `MemoryStatus`, `MemorySource`, `OperationType`, `ReadResponse`, `WriteResponse`, `WriteBatchTurn`, `WriteBatchResponse`, `TurnResponse`, `WindowConsolidateResponse`, `FeedbackResponse`, `SimulateResponse`).
+- **End-to-End `namespace` Isolation & Embedded AGM Belief Revision:** Added `namespace` support to `read()`, `read_stream()`, `get_context()`, `search()`, `consolidate_windowed()`, `WriteBatchTurn`, and `SQLiteMemoryStore` / `EmbeddedCognitiveMemoryLayer`, alongside `supersedes_id`, `valid_from`/`valid_to` expiration (`exclude_expired=True`), `:SUPERSEDES`/`:CONTRADICTS` lineage, and System-1 deterministic entity/relation extraction.
 
-**Previous (2.1.0):** Full Neuro-Cognitive & ActiveCML SDK parity (`ReadResponse.intrinsic_injection`, embedded `warnings`/`sufficiency`/`retrieval_meta`), default `768`-dim embeddings, and `[laya]` optional extra.
+```python
+from cml import CognitiveMemoryLayer, MemoryType, WriteBatchTurn
+
+with CognitiveMemoryLayer(api_key="sk-...", base_url="http://localhost:8000") as memory:
+    # High-throughput batch ingestion with WriteGate audit
+    batch = memory.write_batch(
+        [
+            WriteBatchTurn(
+                content="User switched to vegetarian meals after a shellfish scare.",
+                memory_type=MemoryType.STATE_TRANSITION,
+            ),
+            WriteBatchTurn(
+                content="GOTCHA: Never retry payment POST without an idempotency key.",
+                memory_type=MemoryType.GOTCHA,
+            ),
+        ],
+        eval_mode=True,
+    )
+    print(batch.turns_processed, batch.chunks_created, batch.eval_outcomes)
+
+    # Read with executive working-memory slice & invariant prompt formatting
+    result = memory.read("Where should we order dinner and handle checkout?")
+    print(result.working_memory)                 # active_goals, active_subtasks, recent_errors, entity_focus
+    print(result.state_transitions)              # MemoryItem records typed as STATE_TRANSITION
+    print(result.gotchas)                        # MemoryItem records typed as GOTCHA
+    print(result.format_invariant_constraints()) # [Causal], [State], [Goal], [Value], [Policy], [Gotcha]
+```
+
+**Previous (3.0.1):** Full SQLite Neocortical & Hypergraph parity (`SQLiteFactStore`, `SQLiteGraphStore`, `FTS5` BM25), Whole-Brain endpoints (`consolidate_windowed()`, `feedback()`, `simulate()`, `media=` on `write()`), and `#1` LoCoMo-Plus Official Table 1 (`69.99%` Factual / `50.12%` Cognitive). See [CHANGELOG](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/packages/py-cml/CHANGELOG.md).
 
 ---
 
@@ -127,7 +155,7 @@ with CognitiveMemoryLayer(api_key="sk-...", base_url="http://localhost:8000") as
 
 `SessionScope.write()`/`AsyncSessionScope.write()` call `/session/{session_id}/write`, and `SessionScope.read()`/`AsyncSessionScope.read()` call `/session/{session_id}/read`, so session wrappers stay path-scoped on both write and read.
 
-**Whole-Brain v3.0 operations** — Windowed consolidation, Dopaminergic RPE + Procedural Skill learning, Hippocampal Forward Preplay simulation, and Perirhinal multimodal attachments work identically on sync, async, and embedded clients:
+**Whole-Brain v3.1 operations** — Server-side batch ingestion (`write_batch`), Windowed consolidation, Dopaminergic RPE + Procedural Skill learning, Hippocampal Forward Preplay simulation, and Perirhinal multimodal attachments work identically on sync, async, and embedded clients:
 
 ```python
 with CognitiveMemoryLayer(api_key="sk-...", base_url="http://localhost:8000") as memory:
@@ -152,7 +180,7 @@ with CognitiveMemoryLayer(api_key="sk-...", base_url="http://localhost:8000") as
     )
 ```
 
-**More usage:** Timezone-aware retrieval with `read(..., user_timezone="America/New_York")` or `turn(..., user_timezone="America/New_York")`. Batch operations: `batch_write([{"content": "..."}, ...])` and `batch_read(["query1", "query2"])` for multiple writes or reads.
+**More usage:** Timezone-aware retrieval with `read(..., user_timezone="America/New_York")` or `turn(..., user_timezone="America/New_York")`. Batch operations: `write_batch([WriteBatchTurn(content="..."), ...])` (`>300 turns/s` server-side System-1 encoding with automatic 500-turn chunking), `batch_write([{"content": "..."}, ...])` (sequential compatibility), and `batch_read(["query1", "query2"])` for multiple reads.
 
 ---
 
@@ -181,17 +209,17 @@ Or pass a config object: `from cml import CMLConfig` then `CognitiveMemoryLayer(
 | Mode | Description |
 |------|-------------|
 | **Client** | Sync and async HTTP clients for a running CML server; context managers |
-| **Embedded** | In-process Whole-Brain engine (SQLite + FTS5 + local embeddings + `SQLiteFactStore`/`SQLiteGraphStore`/Hypergraph PPR); no server. Embedded `read()` forwards `memory_types`, `since`, and `until` across all retrieval pathways. |
+| **Embedded** | In-process Whole-Brain engine (SQLite + FTS5 + local embeddings + `SQLiteFactStore`/`SQLiteGraphStore`/Hypergraph PPR + AGM belief revision); no server. Embedded `read()` forwards `memory_types`, `namespace`, `since`, and `until` across all retrieval pathways with `exclude_expired=True` enforcement. |
 
-**Memory API:** `write`, `read`, `read_stream`, `read_safe`, `turn`, `update`, `forget`, `consolidate_windowed`, `feedback`, `simulate`, `stats`, `get_context`, `create_session`, `get_session_context`, `delete_all`, `remember` (alias for write), `search` (alias for read), `health`. Options: `user_timezone` on `read()`, `get_context()`, `search()`, and `turn()` for timezone-aware "today"/"yesterday"; `timestamp` on `write()`, `turn()`, and `remember()` for event time; `eval_mode` on `write()`/`remember()` for benchmark responses; `media` on `write()` for Perirhinal multimodal attachments. Write supports `context_tags`, `session_id`, `memory_type`, `namespace`, `metadata`, `agent_id`, `media`. Read supports `memory_types`, `since`, `until`, `response_format` (`packet` | `list` | `llm_context`).
+**Memory API:** `write`, `write_batch`, `read`, `read_stream`, `read_safe`, `turn`, `update`, `forget`, `consolidate_windowed`, `feedback`, `simulate`, `stats`, `get_context`, `create_session`, `get_session_context`, `delete_all`, `remember` (alias for write), `search` (alias for read), `health`. Options: `user_timezone` on `read()`, `get_context()`, `search()`, and `turn()` for timezone-aware "today"/"yesterday"; `namespace` on `write()`, `write_batch()`, `read()`, `read_stream()`, `get_context()`, `search()`, and `consolidate_windowed()`; `timestamp` on `write()`, `turn()`, and `remember()` for event time; `eval_mode` on `write()`, `write_batch()`, and `remember()` for benchmark auditing; `media` on `write()` for Perirhinal multimodal attachments. Write supports `context_tags`, `session_id`, `memory_type` (including `MemoryType.STATE_TRANSITION` and `MemoryType.GOTCHA`), `namespace`, `metadata`, `agent_id`, `media`. Read supports `memory_types`, `namespace`, `since`, `until`, `response_format` (`packet` | `list` | `llm_context`).
 
-**Response shape:** `ReadResponse` has `memories`, `facts`, `preferences`, `episodes`, `constraints`, `warnings`, `open_questions`, `sufficiency`, `retrieval_meta`, `intrinsic_injection` (convenience property for ActiveCML payloads), and `context` (formatted string for LLM injection).
+**Response shape:** `ReadResponse` has `memories`, `facts`, `preferences`, `episodes`, `constraints`, `warnings`, `open_questions`, `sufficiency`, `retrieval_meta`, `intrinsic_injection` (ActiveCML payload), `working_memory` (executive working-memory slice from `retrieval_meta`), `state_transitions` (`MemoryType.STATE_TRANSITION` memories), `gotchas` (`MemoryType.GOTCHA` memories), `format_invariant_constraints(header=...)` (structured `[Causal]`/`[State]`/`[Goal]`/`[Value]`/`[Policy]`/`[Gotcha]` system-prompt block), and `context` (formatted string for LLM injection).
 
-**Server compatibility:** The server supports `delete_all` (admin API key), read filters and `user_timezone`, response formats, write `metadata`, `memory_type`, and `media`, Whole-Brain v3.0 endpoints (`consolidate_windowed`, `feedback`, `simulate`), and session-scoped context. LLM-based extraction and consolidation are controlled by `FEATURES__USE_LLM_ENABLED`; see [Usage Documentation](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/docs/usage.md).
+**Server compatibility:** The server supports `delete_all` (admin API key), read filters (`namespace`, `memory_types`, `since`, `until`) and `user_timezone`, response formats, write `metadata`, `memory_type`, and `media`, Whole-Brain v3.1 endpoints (`write_batch`, `consolidate_windowed`, `feedback`, `simulate`), and session-scoped context. LLM-based extraction and consolidation are controlled by `FEATURES__USE_LLM_ENABLED`; see [Usage Documentation](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/docs/usage.md).
 
-**Session and namespace:** `memory.session(name=...)` (SessionScope) scopes writes/reads/turns to a session via session-scoped routes. `with_namespace(namespace)` returns a `NamespacedClient` (and async `AsyncNamespacedClient`) that injects namespace into write, update, and batch_write, and forwards `user_timezone`/`timestamp` on read/turn helpers.
+**Session and namespace:** `memory.session(name=...)` (`SessionScope`/`AsyncSessionScope`) scopes writes/batch writes/reads/turns to a session via session-scoped routes. `with_namespace(namespace)` returns a `NamespacedClient` (and async `AsyncNamespacedClient`) that automatically injects `namespace` into `write`, `write_batch`, `batch_write`, `update`, `read`, `read_stream`, `get_context`, `search`, and `consolidate_windowed`, and forwards `user_timezone`/`timestamp` on read/turn helpers.
 
-**Admin & batch:** `batch_write`, `batch_read`, `consolidate`, `run_forgetting`, `reconsolidate`, `admin_consolidate`, `admin_forget`, `with_namespace`, `iter_memories`, `list_tenants`, `component_health`. Dashboard admin (require `CML_ADMIN_API_KEY`): `dashboard_overview`, `dashboard_memories`, `dashboard_memory_detail`, `dashboard_facts`, `dashboard_invalidate_fact`, `dashboard_export_memories`, `dashboard_timeline`, `get_sessions` (active sessions from Redis), `get_rate_limits` (rate-limit usage per API key), `get_request_stats` (hourly request volume), `get_graph_stats`, `graph_overview`, `explore_graph`, `search_graph`, `dashboard_neo4j_config`, `get_config`/`update_config`, `get_labile_status`, `test_retrieval`, `get_jobs`, `bulk_memory_action`, `reset_database`.
+**Admin & batch:** `write_batch` (high-throughput `POST /memory/write_batch` with automatic 500-turn chunking), `batch_write` (sequential compatibility), `batch_read`, `consolidate`, `run_forgetting`, `reconsolidate`, `admin_consolidate`, `admin_forget`, `with_namespace`, `iter_memories`, `list_tenants`, `component_health`. Dashboard admin (require `CML_ADMIN_API_KEY`): `dashboard_overview`, `dashboard_memories`, `dashboard_memory_detail`, `dashboard_facts`, `dashboard_invalidate_fact`, `dashboard_export_memories`, `dashboard_timeline`, `get_sessions` (active sessions from Redis), `get_rate_limits` (rate-limit usage per API key), `get_request_stats` (hourly request volume), `get_graph_stats`, `graph_overview`, `explore_graph`, `search_graph`, `dashboard_neo4j_config`, `get_config`/`update_config`, `get_labile_status`, `test_retrieval`, `get_jobs`, `bulk_memory_action`, `reset_database`.
 
 **Embedded extras:** `EmbeddedConfig` for storage_mode, embedding/LLM, `auto_consolidate`, `auto_forget`. Export/import: `export_memories`, `import_memories` (and async `export_memories_async`, `import_memories_async`) for migration between embedded and server.
 
@@ -207,11 +235,11 @@ helper = CMLOpenAIHelper(memory, OpenAI())
 response = helper.chat("What should I eat tonight?", session_id="s1")
 ```
 
-**Developer:** `read_safe` (returns empty on connection/timeout), `memory.session(name=...)`, `configure_logging("DEBUG")`, typed models (`py.typed`). Typed exceptions: `AuthenticationError`, `AuthorizationError`, `ValidationError`, `RateLimitError`, `NotFoundError`, `ServerError`, `CMLConnectionError`, `CMLTimeoutError`. See [API Reference](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/packages/py-cml/docs/api-reference.md).
+**Developer:** `read_safe` (returns empty on connection/timeout), `memory.session(name=...)`, `configure_logging("DEBUG")`, typed models (`py.typed`), top-level `cml` exports (`MemoryType`, `MemoryStatus`, `MemorySource`, `OperationType`, `ReadResponse`, `WriteResponse`, `WriteBatchTurn`, `WriteBatchResponse`, `TurnResponse`, `WindowConsolidateResponse`, `FeedbackResponse`, `SimulateResponse`). Typed exceptions: `AuthenticationError`, `AuthorizationError`, `ValidationError`, `RateLimitError`, `NotFoundError`, `ServerError`, `CMLConnectionError`, `CMLTimeoutError`. See [API Reference](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/packages/py-cml/docs/api-reference.md).
 
-**Temporal fidelity:** Optional `timestamp` in `write()`, `turn()`, and `remember()` enables historical data replay for benchmarks, migration, and testing. See [Temporal Fidelity](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/packages/py-cml/docs/temporal-fidelity.md).
+**Temporal fidelity:** Optional `timestamp` in `write()`, `write_batch()` (`WriteBatchTurn`), `turn()`, and `remember()` enables historical data replay for benchmarks, migration, and testing. See [Temporal Fidelity](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/packages/py-cml/docs/temporal-fidelity.md).
 
-**Eval mode:** `eval_mode=True` in `write()` or `remember()` returns `eval_outcome` and `eval_reason` (stored/skipped and write-gate reason) for benchmark scripts. See [API Reference — Eval mode](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/packages/py-cml/docs/api-reference.md#eval-mode-write-gate).
+**Eval mode:** `eval_mode=True` in `write()`, `write_batch()`, or `remember()` returns `eval_outcome` / `eval_outcomes` and `eval_reason` / `eval_details` (stored/skipped and write-gate reason) for benchmark scripts. See [API Reference — Eval mode](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/packages/py-cml/docs/api-reference.md#eval-mode-write-gate).
 
 ---
 

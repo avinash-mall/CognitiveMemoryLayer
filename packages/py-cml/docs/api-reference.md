@@ -23,24 +23,24 @@ Set `CML_API_KEY` in `.env` or pass it directly. Use `with CognitiveMemoryLayer(
 ### Methods
 
 - **write(content, \*, context_tags, session_id, memory_type, namespace, metadata, turn_id, agent_id, timestamp, eval_mode=False, media=None)** → `WriteResponse` — Store new memory. Server enforces content length 1–100,000 characters. Request `metadata` is merged into the stored record; optional `memory_type` overrides automatic classification. When omitted and `FEATURES__USE_LLM_ENABLED` is true (server default), the LLM classifies the type in the unified extraction call. Optional `timestamp` (datetime) for event time; defaults to now. Optional `media` accepts a list of Perirhinal multimodal sensory attachments (`url`/`path`/`base64`/`caption`). When **eval_mode=True**, the client sends `X-Eval-Mode: true` and the response includes `eval_outcome` ("stored"|"skipped") and `eval_reason` (write-gate reason). Server-side: ~1 internal LLM call per chunk (default settings).
-- **read(query, \*, max_results, context_filter, memory_types, since, until, response_format="packet", user_timezone)** → `ReadResponse` — Search for memories. Optional timezone string e.g. `"America/New_York"` for "today" filters.
-- **read_stream(query, \*, max_results, context_filter, memory_types, since, until, user_timezone)** → `Iterator[MemoryItem]` (Async: `AsyncIterator[MemoryItem]`) — Stream memories via Server-Sent Events (SSE). Useful for progressive UI rendering.
+- **read(query, \*, max_results, context_filter, memory_types, since, until, response_format="packet", user_timezone, namespace)** → `ReadResponse` — Search for memories. Optional timezone string e.g. `"America/New_York"` for "today" filters, and optional `namespace` for strict namespace isolation.
+- **read_stream(query, \*, max_results, context_filter, memory_types, since, until, user_timezone, namespace)** → `Iterator[MemoryItem]` (Async: `AsyncIterator[MemoryItem]`) — Stream memories via Server-Sent Events (SSE). Useful for progressive UI rendering.
 - **read_safe(...)** → `ReadResponse` — Wraps `read()` but returns an empty response object instead of raising `ConnectionError` or `TimeoutError`. Use for non-critical injections.
 - **turn(user_message, \*, assistant_response, session_id, max_context_tokens=1500, timestamp, user_timezone=None)** → `TurnResponse` — Process a turn; retrieve context and optionally store exchange. Optional `timestamp` (datetime) for event time; defaults to now. Optional `user_timezone` for retrieval "today"/"yesterday" (e.g. `"America/New_York"`). Server-side: ~5–10 internal LLM calls (retrieve + 2 writes + reconsolidation). See [Configuration](configuration.md) for breakdown.
 - **update(memory_id, \*, text, confidence, importance, metadata, feedback)** → `UpdateResponse` — Update an existing memory.
 - **forget(\*, memory_ids, query, before, action="delete")** → `ForgetResponse` — Forget memories. At least one of memory_ids, query, before required.
-- **consolidate_windowed(\*, session_id=None, max_episodes=2000, use_llm=None)** → `WindowConsolidateResponse` — Run Windowed Micro-Sleep Consolidation (Hyperedge Engrams, Grounded Proustian Cue Pointers, Conway Tier-2 Chapter Gists, and Tier-3 Persistent DMN Self-Profiles).
+- **consolidate_windowed(\*, session_id=None, max_episodes=2000, use_llm=None, namespace=None)** → `WindowConsolidateResponse` — Run Windowed Micro-Sleep Consolidation (Hyperedge Engrams, Grounded Proustian Cue Pointers, Conway Tier-2 Chapter Gists, and Tier-3 Persistent DMN Self-Profiles), optionally scoped to `namespace`.
 - **feedback(outcome_reward, \*, expected_reward=0.5, query=None, memory_ids=None, correction_text=None, preferred_steps=None, session_id=None)** → `FeedbackResponse` — Submit VTA Dopaminergic Reward Prediction Error (RPE) feedback to adjust synaptic weights, mark conflicting memories `labile`, and compile Basal Ganglia Procedural Skill playbooks.
 - **simulate(scenario, \*, max_results=12, context_filter=None)** → `SimulateResponse` — Execute Hippocampal Forward Preplay / Counterfactual Simulation against stored constraints, DMN self-profiles, and procedural pitfalls.
 - **stats()** → `StatsResponse` — Memory statistics.
 - **health()** → `HealthResponse` — Server health check.
-- **get_context(query, \*, max_results=10, context_filter, memory_types, since, until, user_timezone)** → `str` — Formatted LLM context string.
+- **get_context(query, \*, max_results=10, context_filter, memory_types, since, until, user_timezone, namespace)** → `str` — Formatted LLM context string.
 - **create_session(\*, name, ttl_hours=24, metadata)** → `SessionResponse`
 - **get_session_context(session_id)** → `SessionContextResponse` — Session context is scoped to memories with that `session_id` when provided.
-- **session(\*, name, ttl_hours=24, metadata)** → context manager yielding `SessionScope`/`AsyncSessionScope` — session wrapper methods inject `session_id`; `SessionScope.write()` uses `/session/{session_id}/write` and `SessionScope.read()` uses `/session/{session_id}/read` for session-scoped behavior.
+- **session(\*, name, ttl_hours=24, metadata)** → context manager yielding `SessionScope`/`AsyncSessionScope` — session wrapper methods inject `session_id`; `SessionScope.write()` uses `/session/{session_id}/write`, `SessionScope.read()` uses `/session/{session_id}/read`, and `SessionScope.write_batch()` propagates `session_id` across batch turns.
 - **delete_all(\*, confirm=False)** → `int` — Delete all memories; requires confirm=True. Requires admin API key. Server implements DELETE /api/v1/memory/all.
 - **remember(content, \*\*kwargs)** — Alias for write. Also accepts `timestamp` and `eval_mode` parameters.
-- **search(query, \*\*kwargs)** — Alias for read.
+- **search(query, \*\*kwargs)** — Alias for read (supports `namespace`).
 
 ### Admin & Batch Methods
 
@@ -51,11 +51,12 @@ Set `CML_API_KEY` in `.env` or pass it directly. Use `with CognitiveMemoryLayer(
 - **reconsolidate(\*, tenant_id, user_id)** → `dict[str, Any]` — Release all labile state for a tenant (no belief revision). Requires admin API key.
 - **admin_consolidate(user_id)** → `dict[str, Any]` — Direct admin route helper for `POST /admin/consolidate/{user_id}`.
 - **admin_forget(user_id, \*, dry_run=True)** → `dict[str, Any]` — Direct admin route helper for `POST /admin/forget/{user_id}`.
-- **batch_write(items, \*, session_id, namespace)** → `list[WriteResponse]` — Write multiple memories sequentially.
+- **write_batch(turns, \*, session_id=None, namespace=None, eval_mode=False)** → `WriteBatchResponse` — High-throughput server-side batch ingestion (`POST /memory/write_batch`) with `>300 turns/s` System-1 encoding, automatic `500`-turn HTTP chunking + response aggregation, and `WriteBatchTurn` inputs (`content`, `memory_type`, `namespace`, `context_tags`, `session_id`, `metadata`, `turn_id`, `timestamp`). When **eval_mode=True**, sends `X-Eval-Mode: true` and populates `eval_outcomes` and per-turn `eval_details` (`WriteGate` audit). Available across sync, async, embedded, `NamespacedClient`, and `SessionScope` clients.
+- **batch_write(items, \*, session_id, namespace)** → `list[WriteResponse]` — Write multiple memories sequentially (retained for backward compatibility).
 - **batch_read(queries, \*, max_results, response_format)** → `list[ReadResponse]` — Execute multiple read queries.
 - **list_tenants()** → `DashboardTenantsResponse` — List all tenants with memory/fact/event counts and last activity.
 - **component_health()** → `DashboardComponentsResponse` — Detailed health status of all CML components.
-- **with_namespace(namespace)** → `NamespacedClient` — Create a namespace-scoped view.
+- **with_namespace(namespace)** → `NamespacedClient` — Create a namespace-scoped view (`NamespacedClient` / `AsyncNamespacedClient` automatically inject `namespace` into `write`, `write_batch`, `batch_write`, `update`, `read`, `read_stream`, `get_context`, `search`, and `consolidate_windowed`, and forward `user_timezone`/`timestamp` on read/turn helpers).
 - **iter_memories(\*, memory_types, status, batch_size)** → `Iterator[MemoryItem]` — Paginated iteration over memories.
 
 **New dashboard admin methods:**
@@ -114,12 +115,19 @@ When `timestamp` is not provided, it defaults to the current time. This feature 
 
 ### Eval mode (write gate)
 
-For benchmark or evaluation scripts, use **eval_mode=True** so the server returns whether each write was stored or skipped and why:
+For benchmark or evaluation scripts, use **eval_mode=True** on `write()`, `remember()`, or `write_batch()` so the server returns whether each write was stored or skipped and why:
 
 ```python
 resp = memory.write("User said okay.", eval_mode=True)
 print(resp.eval_outcome)  # "stored" or "skipped"
 print(resp.eval_reason)   # e.g. "1 chunk(s) stored" or "Below novelty threshold: ..."
+
+batch_resp = memory.write_batch(
+    [{"content": "User said okay."}],
+    eval_mode=True,
+)
+print(batch_resp.eval_outcomes)  # per-turn outcome summary
+print(batch_resp.eval_details)   # per-turn WriteGate audit reasons
 ```
 
 Use this to aggregate gating statistics (e.g. stored vs skipped counts and skip reasons) when running evaluations. Works with sync, async, and embedded clients.
@@ -130,16 +138,25 @@ Same methods as sync client, all async. Use `async with AsyncCognitiveMemoryLaye
 
 ## EmbeddedCognitiveMemoryLayer
 
-Same API as async client (including `consolidate_windowed`, `feedback`, `simulate`, and `media=` on `write`). Use `async with EmbeddedCognitiveMemoryLayer()` or pass `db_path` for persistence. Backed by SQLite + `FTS5` BM25 + `SQLiteFactStore` + `SQLiteGraphStore` + Bipartite Cortical Hypergraph PPR.
+Same API as async client (including `write_batch`, `consolidate_windowed`, `feedback`, `simulate`, `namespace` isolation on reads/consolidate, and `media=` on `write`). Use `async with EmbeddedCognitiveMemoryLayer()` or pass `db_path` for persistence. Backed by SQLite + `FTS5` BM25 + `SQLiteFactStore` + `SQLiteGraphStore` + Bipartite Cortical Hypergraph PPR, with v3.1 AGM belief revision (`supersedes_id`, `valid_from`/`valid_to`, `:SUPERSEDES`/`:CONTRADICTS` graph lineage, `exclude_expired=True` filtering, and System-1 deterministic entity/relation extraction).
 
-## Models
+## Models & Top-Level Exports
 
-- **MemoryType** — EPISODIC_EVENT, SEMANTIC_FACT, PREFERENCE, CONSTRAINT, CONVERSATION, MESSAGE, etc.
-- **MemoryStatus** — ACTIVE, SILENT, COMPRESSED, ARCHIVED, DELETED
-- **MemoryItem** — id, text, type, confidence, relevance, timestamp, metadata
-- **WriteResponse** — success, memory_id, chunks_created, message; when eval_mode was used, optional eval_outcome ("stored"|"skipped") and eval_reason.
-- **ReadResponse** — `context`, `memories`, `facts`, `preferences`, `episodes`, `constraints`, `warnings`, `open_questions`, `sufficiency`, `retrieval_meta`, and `intrinsic_injection` (ActiveCML convenience property).
-- **WindowConsolidateResponse, FeedbackResponse, SimulateResponse** — typed Whole-Brain v3.0 responses.
+All primary contract enums and response/batch models are exported directly from `cml`: `MemoryType`, `MemoryStatus`, `MemorySource`, `OperationType`, `ReadResponse`, `WriteResponse`, `WriteBatchTurn`, `WriteBatchResponse`, `TurnResponse`, `WindowConsolidateResponse`, `FeedbackResponse`, and `SimulateResponse`.
+
+- **MemoryType** — `EPISODIC_EVENT`, `SEMANTIC_FACT`, `PREFERENCE`, `CONSTRAINT`, `STATE_TRANSITION`, `GOTCHA`, `PROCEDURE`, `CONVERSATION`, `MESSAGE`, etc.
+- **MemoryStatus** — `ACTIVE`, `SILENT`, `COMPRESSED`, `ARCHIVED`, `DELETED`
+- **MemorySource** — `USER_EXPLICIT`, `AGENT_INFERRED`, etc.
+- **OperationType** — `ADD`, `UPDATE`, `DELETE`, `NOOP`, `REINFORCE`, `DECAY`
+- **MemoryItem** — `id`, `text`, `type`, `confidence`, `relevance`, `timestamp`, `metadata`
+- **WriteResponse** — `success`, `memory_id`, `chunks_created`, `message`; when `eval_mode` was used, optional `eval_outcome` (`"stored"`|`"skipped"`) and `eval_reason`.
+- **WriteBatchTurn / WriteBatchResponse** — batch turn input (`content`, `memory_type`, `namespace`, `context_tags`, `session_id`, `metadata`, `turn_id`, `timestamp`) and aggregated response (`success`, `turns_processed`, `chunks_created`, `message`, `eval_outcomes`, `eval_details`).
+- **ReadResponse** — `context`, `memories`, `facts`, `preferences`, `episodes`, `constraints`, `warnings`, `open_questions`, `sufficiency`, `retrieval_meta`, `intrinsic_injection` (ActiveCML convenience property), plus v3.1 helpers:
+  - `working_memory` — returns the Redis-backed executive working-memory slice (`active_goals`, `active_subtasks`, `recent_errors`, `recent_turns`, `entity_focus`) from `retrieval_meta` when present.
+  - `state_transitions` — typed list of `MemoryItem` records with `type == MemoryType.STATE_TRANSITION`.
+  - `gotchas` — typed list of `MemoryItem` records with `type == MemoryType.GOTCHA`.
+  - `format_invariant_constraints(header=...)` — renders `constraints` and `gotchas` as a structured hard-invariant system-prompt block (`[Causal]`, `[State]`, `[Goal]`, `[Value]`, `[Policy]`, `[Gotcha]`).
+- **WindowConsolidateResponse, FeedbackResponse, SimulateResponse** — typed Whole-Brain responses.
 - **DashboardFactItem / DashboardFactListResponse** — typed semantic fact responses used by `dashboard_facts()`.
 - **TurnResponse, UpdateResponse, ForgetResponse, StatsResponse, HealthResponse, SessionResponse, SessionContextResponse** — See docstrings in `cml.models`.
 

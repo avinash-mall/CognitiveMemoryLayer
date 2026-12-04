@@ -5,6 +5,7 @@ import os
 import sys
 import time
 from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select, text
@@ -43,8 +44,8 @@ async def dashboard_overview(
     """Comprehensive dashboard overview: total memories, semantic facts, storage estimates, and breakdowns by type and status. Optionally filter by tenant."""
     try:
         async with db.pg_session() as session:
-            mem_filter: list = []
-            fact_filter: list = []
+            mem_filter: list[Any] = []
+            fact_filter: list[Any] = []
             if tenant_id:
                 mem_filter.append(MemoryRecordModel.tenant_id == tenant_id)
                 fact_filter.append(SemanticFactModel.tenant_id == tenant_id)
@@ -55,14 +56,16 @@ async def dashboard_overview(
                 total_q = total_q.where(f)
             total = (await session.execute(total_q)).scalar() or 0
 
-            status_q = select(MemoryRecordModel.status, func.count()).group_by(
+            status_q: Any = select(MemoryRecordModel.status, func.count()).group_by(
                 MemoryRecordModel.status
             )
             for f in mem_filter:
                 status_q = status_q.where(f)
             by_status = {r[0]: r[1] for r in (await session.execute(status_q)).all()}
 
-            type_q = select(MemoryRecordModel.type, func.count()).group_by(MemoryRecordModel.type)
+            type_q: Any = select(MemoryRecordModel.type, func.count()).group_by(
+                MemoryRecordModel.type
+            )
             for f in mem_filter:
                 type_q = type_q.where(f)
             by_type = {r[0]: r[1] for r in (await session.execute(type_q)).all()}
@@ -175,7 +178,7 @@ async def dashboard_timeline(
     try:
         async with db.pg_session() as session:
             cutoff = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=days)
-            filters = [MemoryRecordModel.timestamp >= cutoff]
+            filters: list[Any] = [cast("Any", MemoryRecordModel.timestamp) >= cutoff]
             if tenant_id:
                 filters.append(MemoryRecordModel.tenant_id == tenant_id)
             q = (
@@ -336,7 +339,7 @@ async def dashboard_tenants(
     """List all tenants with memory counts, active session counts, and last activity. Used for tenant selector in dashboard."""
     try:
         async with db.pg_session() as session:
-            mem_q = select(
+            mem_q: Any = select(
                 MemoryRecordModel.tenant_id,
                 func.count().label("mem_count"),
                 func.count().filter(MemoryRecordModel.status == "active").label("active_count"),
@@ -347,9 +350,9 @@ async def dashboard_tenants(
             for r in mem_rows:
                 mem_map[r[0]] = {"count": r[1], "active": r[2], "last_mem": r[3]}
 
-            fact_q = select(SemanticFactModel.tenant_id, func.count().label("fact_count")).group_by(
-                SemanticFactModel.tenant_id
-            )
+            fact_q: Any = select(
+                SemanticFactModel.tenant_id, func.count().label("fact_count")
+            ).group_by(SemanticFactModel.tenant_id)
             fact_rows = (await session.execute(fact_q)).all()
             fact_map = {r[0]: r[1] for r in fact_rows}
 
@@ -420,7 +423,7 @@ async def dashboard_sessions(
                     break
 
         async with db.pg_session() as session:
-            sess_q = (
+            sess_q: Any = (
                 select(
                     MemoryRecordModel.source_session_id,
                     func.count().label("cnt"),

@@ -60,6 +60,9 @@ from .models import (
     TimelinePoint,
     UpdateMemoryRequest,
     UpdateMemoryResponse,
+    WriteBatchRequest,
+    WriteBatchResponse,
+    WriteBatchTurn,
     WriteMemoryRequest,
     WriteMemoryResponse,
 )
@@ -122,6 +125,9 @@ __all__ = [
     "TimelinePoint",
     "UpdateMemoryRequest",
     "UpdateMemoryResponse",
+    "WriteBatchRequest",
+    "WriteBatchResponse",
+    "WriteBatchTurn",
     "WriteMemoryRequest",
     "WriteMemoryResponse",
 ]

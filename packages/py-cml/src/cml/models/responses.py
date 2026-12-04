@@ -6,6 +6,7 @@ from typing import Any, TypedDict
 
 from pydantic import BaseModel, Field
 
+from cml_contracts.enums import MemoryType
 from cml_contracts.models import (
     ComponentStatus,
     ConfigItem,
@@ -52,6 +53,7 @@ from cml_contracts.models import (
     TimelinePoint,
     UpdateMemoryResponse,
     WindowConsolidateResponse,
+    WriteBatchResponse,
     WriteMemoryResponse,
 )
 
@@ -105,6 +107,7 @@ __all__ = [
     "TurnResponse",
     "UpdateResponse",
     "WindowConsolidateResponse",
+    "WriteBatchResponse",
     "WriteResponse",
 ]
 
@@ -184,6 +187,53 @@ class ReadResponse(ReadMemoryResponse):
             return None
         payload = self.retrieval_meta.get("intrinsic_injection")
         return payload if isinstance(payload, dict) else None
+
+    @property
+    def working_memory(self) -> dict[str, Any] | None:
+        """Return working-memory payload from retrieval_meta, if present."""
+        if not isinstance(self.retrieval_meta, dict):
+            return None
+        payload = self.retrieval_meta.get("working_memory")
+        return payload if isinstance(payload, dict) else None
+
+    @property
+    def state_transitions(self) -> list[MemoryItem]:
+        """Return state-transition memories present in this response."""
+        return [m for m in self.memories if m.type == MemoryType.STATE_TRANSITION]
+
+    @property
+    def gotchas(self) -> list[MemoryItem]:
+        """Return gotcha/trap memories present in this response."""
+        return [m for m in self.memories if m.type == MemoryType.GOTCHA]
+
+    def format_invariant_constraints(
+        self,
+        *,
+        header: str = "## Hard Invariant User Constraints (Must Obey)",
+    ) -> str:
+        """Format constraints and gotchas into a deterministic prompt block."""
+        seen_ids: set[Any] = set()
+        items: list[MemoryItem] = []
+        for item in (*self.constraints, *self.gotchas):
+            if item.id in seen_ids:
+                continue
+            seen_ids.add(item.id)
+            items.append(item)
+        if not items:
+            return ""
+
+        lines = [header]
+        for item in items:
+            meta = item.metadata or {}
+            raw_axis = meta.get("constraint_type") or meta.get("category")
+            if isinstance(raw_axis, str) and raw_axis.strip():
+                axis_label = raw_axis.strip().replace("_", " ").title()
+            elif item.type == MemoryType.GOTCHA:
+                axis_label = "Gotcha"
+            else:
+                axis_label = "Constraint"
+            lines.append(f"- [{axis_label}] {item.text}")
+        return "\n".join(lines)
 
     def __str__(self) -> str:
         lines = [f"Query: {self.query} ({self.total_count} results, {self.elapsed_ms:.0f}ms)"]

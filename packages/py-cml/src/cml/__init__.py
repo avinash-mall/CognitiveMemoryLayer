@@ -20,7 +20,21 @@ from cml.exceptions import (
     ValidationError,
 )
 from cml.integrations import CMLOpenAIHelper
-from cml.models import HealthResponse
+from cml.models import (
+    FeedbackResponse,
+    HealthResponse,
+    MemorySource,
+    MemoryStatus,
+    MemoryType,
+    OperationType,
+    ReadResponse,
+    SimulateResponse,
+    TurnResponse,
+    WindowConsolidateResponse,
+    WriteBatchResponse,
+    WriteBatchTurn,
+    WriteResponse,
+)
 from cml.utils.logging import configure_logging
 
 __all__ = [
@@ -37,13 +51,25 @@ __all__ = [
     "ConnectionError",
     "EmbeddedCognitiveMemoryLayer",
     "EmbeddedConfig",
+    "FeedbackResponse",
     "HealthResponse",
+    "MemorySource",
+    "MemoryStatus",
+    "MemoryType",
     "NamespacedClient",
     "NotFoundError",
+    "OperationType",
     "RateLimitError",
+    "ReadResponse",
     "ServerError",
+    "SimulateResponse",
     "TimeoutError",
+    "TurnResponse",
     "ValidationError",
+    "WindowConsolidateResponse",
+    "WriteBatchResponse",
+    "WriteBatchTurn",
+    "WriteResponse",
     "__version__",
     "configure_logging",
 ]

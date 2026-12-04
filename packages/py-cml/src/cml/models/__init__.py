@@ -16,6 +16,8 @@ from cml.models.requests import (
     TurnRequest,
     UpdateRequest,
     WindowConsolidateRequest,
+    WriteBatchRequest,
+    WriteBatchTurn,
     WriteRequest,
 )
 from cml.models.responses import (
@@ -68,6 +70,7 @@ from cml.models.responses import (
     TurnResponse,
     UpdateResponse,
     WindowConsolidateResponse,
+    WriteBatchResponse,
     WriteResponse,
 )
 
@@ -142,6 +145,9 @@ __all__ = [
     "UpdateResponse",
     "WindowConsolidateRequest",
     "WindowConsolidateResponse",
+    "WriteBatchRequest",
+    "WriteBatchResponse",
+    "WriteBatchTurn",
     "WriteRequest",
     "WriteResponse",
 ]

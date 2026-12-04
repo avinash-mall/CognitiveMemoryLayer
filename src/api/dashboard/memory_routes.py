@@ -3,7 +3,7 @@
 import json
 import math
 from datetime import datetime
-from typing import cast
+from typing import Any, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -67,7 +67,9 @@ async def dashboard_memories(
                 count_q = count_q.where(f)
             total = (await session.execute(count_q)).scalar() or 0
 
-            sort_col = getattr(MemoryRecordModel, sort_by, MemoryRecordModel.timestamp)
+            sort_col: Any = (
+                getattr(MemoryRecordModel, sort_by, None) or MemoryRecordModel.written_at
+            )
             order_col = sort_col.desc() if order == "desc" else sort_col.asc()
             q = (
                 select(MemoryRecordModel)

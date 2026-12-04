@@ -348,7 +348,7 @@ class PostgresMemoryStore(MemoryStoreBase):
                     q = q.where(
                         or_(
                             MemoryRecordModel.valid_to.is_(None),
-                            MemoryRecordModel.valid_to >= now,
+                            cast("Any", MemoryRecordModel.valid_to) >= now,
                         )
                     )
             fetch_k = top_k + 4 if (ecphory_enabled and not explicit_status) else top_k

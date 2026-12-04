@@ -585,8 +585,8 @@ async def dashboard_quality_overview(
         }
 
         async with db.pg_session() as session:
-            mem_filters = []
-            fact_filters = []
+            mem_filters: list[Any] = []
+            fact_filters: list[Any] = []
             if tenant_id:
                 mem_filters.append(MemoryRecordModel.tenant_id == tenant_id)
                 fact_filters.append(SemanticFactModel.tenant_id == tenant_id)
@@ -594,7 +594,7 @@ async def dashboard_quality_overview(
             low_conf_memories_q = (
                 select(MemoryRecordModel)
                 .where(
-                    MemoryRecordModel.confidence < 0.4,
+                    cast("Any", MemoryRecordModel.confidence) < 0.4,
                     MemoryRecordModel.status == MemoryStatus.ACTIVE.value,
                     *mem_filters,
                 )
@@ -605,7 +605,7 @@ async def dashboard_quality_overview(
                 select(func.count())
                 .select_from(MemoryRecordModel)
                 .where(
-                    MemoryRecordModel.confidence < 0.4,
+                    cast("Any", MemoryRecordModel.confidence) < 0.4,
                     MemoryRecordModel.status == MemoryStatus.ACTIVE.value,
                     *mem_filters,
                 )
@@ -624,7 +624,7 @@ async def dashboard_quality_overview(
                 select(SemanticFactModel)
                 .where(
                     SemanticFactModel.is_current.is_(True),
-                    SemanticFactModel.evidence_count <= 1,
+                    cast("Any", SemanticFactModel.evidence_count) <= 1,
                     *fact_filters,
                 )
                 .limit(5)
@@ -635,7 +635,7 @@ async def dashboard_quality_overview(
                 .select_from(SemanticFactModel)
                 .where(
                     SemanticFactModel.is_current.is_(True),
-                    SemanticFactModel.evidence_count <= 1,
+                    cast("Any", SemanticFactModel.evidence_count) <= 1,
                     *fact_filters,
                 )
             )

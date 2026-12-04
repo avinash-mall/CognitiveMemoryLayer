@@ -7,6 +7,7 @@ type-safe, and free of duplicated logic.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
@@ -25,6 +26,9 @@ from cml.models import (
     TurnRequest,
     UpdateRequest,
     WindowConsolidateRequest,
+    WriteBatchRequest,
+    WriteBatchResponse,
+    WriteBatchTurn,
     WriteRequest,
 )
 
@@ -294,6 +298,113 @@ def validate_batch_write_items(items: list[dict[str, Any]]) -> None:
             raise ValidationError(
                 f"Each item must be a dict with a 'content' key; item at index {i} is invalid"
             )
+
+
+def normalize_write_batch_turns(
+    turns: Sequence[WriteBatchTurn | dict[str, Any]],
+    *,
+    session_id: str | None = None,
+    namespace: str | None = None,
+) -> list[dict[str, Any]]:
+    """Validate and normalize write_batch turns while preserving datetime timestamps."""
+    if isinstance(turns, (str, bytes)) or not turns:
+        raise ValidationError("turns must be a non-empty sequence of WriteBatchTurn or dict items")
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(turns):
+        if isinstance(item, WriteBatchTurn):
+            raw = item.model_dump(exclude_none=False)
+        elif isinstance(item, dict):
+            raw = dict(item)
+        else:
+            raise ValidationError(
+                f"Each turn must be a WriteBatchTurn or dict; item at index {idx} is {type(item).__name__}"
+            )
+        if raw.get("session_id") is None and session_id is not None:
+            raw["session_id"] = session_id
+        if raw.get("namespace") is None and namespace is not None:
+            raw["namespace"] = namespace
+        try:
+            validated = WriteBatchTurn.model_validate(raw)
+        except PydanticValidationError as exc:
+            raise ValidationError(str(exc)) from exc
+        normalized.append(
+            {
+                "content": validated.content,
+                "session_id": validated.session_id,
+                "context_tags": validated.context_tags,
+                "memory_type": validated.memory_type,
+                "namespace": validated.namespace,
+                "metadata": validated.metadata,
+                "turn_id": validated.turn_id,
+                "timestamp": validated.timestamp,
+            }
+        )
+    return normalized
+
+
+def build_write_batch_chunks(
+    turns: Sequence[WriteBatchTurn | dict[str, Any]],
+    *,
+    session_id: str | None = None,
+    namespace: str | None = None,
+    chunk_size: int = 500,
+) -> list[dict[str, Any]]:
+    """Validate turns, apply defaults, and split into <=chunk_size WriteBatchRequest bodies."""
+    if chunk_size < 1 or chunk_size > 500:
+        raise ValidationError("chunk_size must be between 1 and 500")
+    normalized = normalize_write_batch_turns(
+        turns,
+        session_id=session_id,
+        namespace=namespace,
+    )
+    return [
+        _dump_request(WriteBatchRequest, turns=normalized[i : i + chunk_size])
+        for i in range(0, len(normalized), chunk_size)
+    ]
+
+
+def merge_write_batch_responses(responses: list[WriteBatchResponse]) -> WriteBatchResponse:
+    """Merge one or more chunked WriteBatchResponse payloads into a single summary."""
+    if not responses:
+        return WriteBatchResponse(
+            success=True,
+            turns_processed=0,
+            chunks_created=0,
+            message="Batch wrote 0 turns",
+        )
+    if len(responses) == 1:
+        return responses[0]
+
+    turns_processed = sum(r.turns_processed for r in responses)
+    chunks_created = sum(r.chunks_created for r in responses)
+    success = all(r.success for r in responses)
+
+    merged_outcomes: dict[str, int] | None = None
+    for resp in responses:
+        if resp.eval_outcomes is not None:
+            if merged_outcomes is None:
+                merged_outcomes = {}
+            for key, count in resp.eval_outcomes.items():
+                merged_outcomes[key] = merged_outcomes.get(key, 0) + count
+
+    merged_details: list[dict[str, Any]] | None = None
+    for resp in responses:
+        if resp.eval_details is not None:
+            if merged_details is None:
+                merged_details = []
+            merged_details.extend(resp.eval_details)
+
+    return WriteBatchResponse(
+        success=success,
+        turns_processed=turns_processed,
+        chunks_created=chunks_created,
+        message=(
+            f"Batch wrote {turns_processed} turns across {len(responses)} chunks "
+            f"({chunks_created} chunks created)"
+        ),
+        eval_outcomes=merged_outcomes,
+        eval_details=merged_details,
+    )
 
 
 def optional_tenant_params(tenant_id: str | None) -> dict[str, Any]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID
@@ -21,6 +22,8 @@ from cml.models import (
     StatsResponse,
     TurnResponse,
     UpdateResponse,
+    WriteBatchResponse,
+    WriteBatchTurn,
     WriteResponse,
 )
 from cml.models.enums import MemoryType
@@ -611,6 +614,7 @@ class EmbeddedCognitiveMemoryLayer:
         since: datetime | None = None,
         until: datetime | None = None,
         user_timezone: str | None = None,
+        namespace: str | None = None,
     ) -> str:
         """Convenience: return LLM context string."""
         result = await self.read(
@@ -621,6 +625,7 @@ class EmbeddedCognitiveMemoryLayer:
             since=since,
             until=until,
             user_timezone=user_timezone,
+            namespace=namespace,
             format="llm_context",
         )
         return result.context
@@ -629,9 +634,15 @@ class EmbeddedCognitiveMemoryLayer:
         """Alias for write()."""
         return await self.write(content, **kwargs)
 
-    async def search(self, query: str, **kwargs: Any) -> ReadResponse:
+    async def search(
+        self,
+        query: str,
+        *,
+        namespace: str | None = None,
+        **kwargs: Any,
+    ) -> ReadResponse:
         """Alias for read()."""
-        return await self.read(query, **kwargs)
+        return await self.read(query, namespace=namespace, **kwargs)
 
     async def consolidate_windowed(
         self,
@@ -751,6 +762,28 @@ class EmbeddedCognitiveMemoryLayer:
             "memories_scanned": report.memories_scanned,
             "operations_applied": report.result.operations_applied,
         }
+
+    async def write_batch(
+        self,
+        turns: Sequence[WriteBatchTurn | dict[str, Any]],
+        *,
+        session_id: str | None = None,
+        namespace: str | None = None,
+        eval_mode: bool = False,
+    ) -> WriteBatchResponse:
+        """Write multiple turns via the orchestrator's System-1 fast-path batch method."""
+        self._ensure_initialized()
+        normalized_turns = ep.normalize_write_batch_turns(
+            turns,
+            session_id=session_id,
+            namespace=namespace,
+        )
+        result = await self._orchestrator.write_batch(
+            tenant_id=self._config.tenant_id,
+            turns=normalized_turns,
+            eval_mode=eval_mode,
+        )
+        return WriteBatchResponse(**result)
 
     async def batch_write(
         self,

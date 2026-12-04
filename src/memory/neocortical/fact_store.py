@@ -93,7 +93,7 @@ class SemanticFactStore:
                         SemanticFactModel.is_current.is_(True),
                         or_(
                             SemanticFactModel.valid_to.is_(None),
-                            SemanticFactModel.valid_to >= now,
+                            typing_cast("Any", SemanticFactModel.valid_to) >= now,
                         ),
                     )
                 )
@@ -123,7 +123,7 @@ class SemanticFactStore:
                 q = q.where(
                     or_(
                         SemanticFactModel.valid_to.is_(None),
-                        SemanticFactModel.valid_to >= now,
+                        typing_cast("Any", SemanticFactModel.valid_to) >= now,
                     )
                 )
             q = q.order_by(
@@ -163,7 +163,7 @@ class SemanticFactStore:
                 q = q.where(
                     or_(
                         SemanticFactModel.valid_to.is_(None),
-                        SemanticFactModel.valid_to >= now,
+                        typing_cast("Any", SemanticFactModel.valid_to) >= now,
                     )
                 )
             q = q.order_by(
@@ -262,7 +262,7 @@ class SemanticFactStore:
                         SemanticFactModel.is_current.is_(True),
                         or_(
                             SemanticFactModel.valid_to.is_(None),
-                            SemanticFactModel.valid_to >= now,
+                            typing_cast("Any", SemanticFactModel.valid_to) >= now,
                         ),
                         or_(*clauses),
                     )
@@ -324,7 +324,7 @@ class SemanticFactStore:
                         SemanticFactModel.is_current.is_(True),
                         or_(
                             SemanticFactModel.valid_to.is_(None),
-                            SemanticFactModel.valid_to >= now,
+                            typing_cast("Any", SemanticFactModel.valid_to) >= now,
                         ),
                         func.lower(SemanticFactModel.subject).in_(list(lower_to_orig.keys())),
                     )

@@ -54,6 +54,8 @@ cml-eval run-locomo \
 | `--verbose` | off | Emit per-sample retrieval diagnostics |
 | `--ingestion-workers N` | 10 | Concurrent workers for Phase A |
 
+> **v3.1 Diagnostics & Consolidation:** `cml.eval` preserves 4-axis Cognitive labels (`causal`, `state`, `goal`, `value`), integrates `POST /memory/consolidate_windowed` (with a 1,800s timeout for large uncached conversations), audits `WriteGate` gold-cue outcomes (`eval_outcomes` / `eval_details`), and disables Qwen thinking tokens during `phase_c_judge` for fast local judging.
+>
 > **Performance tip:** Server-side rate limiting is disabled by default (`AUTH__RATE_LIMIT_REQUESTS_PER_MINUTE=0`). Keep it disabled for local eval runs, and also consider `EMBEDDING_INTERNAL__LOCAL_BATCH_SIZE=64` plus `UVICORN_WORKERS=4` for higher throughput. See [evaluation/README.md](../../../evaluation/README.md) for details.
 
 ### `validate` — Validate evaluation output artifacts
@@ -78,6 +80,8 @@ cml-eval report \
 | `--method` | `CML` | Method name shown in the table |
 | `--no-title` | off | Omit the table title/description |
 
+Reports per-category accuracy, 4-axis Cognitive breakdown (`causal`, `state`, `goal`, `value`), `WriteGate` gold-cue audit stats, and packet-level `EvRecall@Packet` & `ConstraintSurfaced` diagnostics when present in the summary artifact.
+
 ### `compare` — Compare scores with paper baselines
 
 ```bash
@@ -86,7 +90,7 @@ cml-eval compare \
   --method "CML+gpt-4o-mini"
 ```
 
-Prints a comparison table against the LoCoMo-Plus paper baselines (Table 1, arXiv:2602.10715) including Qwen, GPT-4o, Gemini, RAG, Mem0, SeCom, and A-Mem.
+Prints a comparison table against the LoCoMo-Plus paper baselines (Table 1, arXiv:2602.10715) including Qwen, GPT-4o, Gemini, RAG, Mem0, SeCom, and A-Mem, including 4-axis Cognitive & `EvRecall@Packet` / `ConstraintSurfaced` diagnostics when available.
 
 ## Python API
 

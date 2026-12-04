@@ -70,40 +70,12 @@ from cml_contracts.models import (
     UpdateMemoryResponse,
     WindowConsolidateRequest,
     WindowConsolidateResponse,
+    WriteBatchRequest,
+    WriteBatchResponse,
+    WriteBatchTurn,
     WriteMemoryRequest,
     WriteMemoryResponse,
 )
-
-
-class WriteBatchTurn(BaseModel):
-    """A single turn within a batch write request."""
-
-    content: str = Field(..., min_length=1, max_length=100_000)
-    session_id: str | None = None
-    context_tags: list[str] | None = None
-    memory_type: str | None = None
-    namespace: str | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
-    turn_id: str | None = None
-    timestamp: datetime | None = None
-
-
-class WriteBatchRequest(BaseModel):
-    """Request to write multiple turns in a single call."""
-
-    turns: list[WriteBatchTurn] = Field(..., min_length=1, max_length=500)
-
-
-class WriteBatchResponse(BaseModel):
-    """Response from batch write operation."""
-
-    success: bool
-    turns_processed: int = 0
-    chunks_created: int = 0
-    message: str = ""
-    eval_outcomes: dict[str, int] | None = None
-    eval_details: list[dict[str, Any]] | None = None
-
 
 # ---- Dashboard Explainability / Workbench Schemas ----
 

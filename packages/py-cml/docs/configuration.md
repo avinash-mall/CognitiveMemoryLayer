@@ -93,6 +93,8 @@ Key server-side flags that affect SDK responses:
 
 | Server Variable | Default | Effect on SDK |
 |----------------|---------|---------------|
+| `FEATURES__BATCH_WRITE_SYSTEM1_FASTPATH` | `true` | Fast-paths `/memory/write_batch` (`write_batch()`) through System-1 GPU encoding at `>300 turns/s`, leaving multi-turn LLM extraction to `consolidate_windowed()`. |
+| `FEATURES__WORKING_MEMORY_CONTEXT_BINDING_ENABLED` | `true` | Enables Redis-backed executive working memory (`WorkingMemoryManager`), populating `ReadResponse.working_memory` (`active_goals`, `active_subtasks`, `recent_errors`, `recent_turns`, `entity_focus`). |
 | `FEATURES__CONSTRAINT_EXTRACTION_ENABLED` | `true` | When enabled, the server extracts cognitive constraints (goals, values, policies, states, causal rules) at write time. `ReadResponse.constraints` will contain constraint memories when a decision-style query triggers constraint retrieval. |
 | `FEATURES__USE_LLM_CONSTRAINT_EXTRACTOR` | `true` | When on, constraints come from unified LLM extraction only; rule-based `ConstraintExtractor` is skipped. |
 | `FEATURES__USE_LLM_SALIENCE_REFINEMENT` | `true` | When on, salience/importance come from unified extractor; rule-based boosts skipped. |

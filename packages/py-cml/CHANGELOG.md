@@ -7,8 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] — 2026-12-04
+
 ### Added
 
+- **High-Throughput Server-Side `write_batch()` (`POST /memory/write_batch`)** across `CognitiveMemoryLayer`, `AsyncCognitiveMemoryLayer`, `EmbeddedCognitiveMemoryLayer`, `NamespacedClient`, `AsyncNamespacedClient`, and `SessionScope`/`AsyncSessionScope` (`WriteBatchTurn`, `WriteBatchRequest`, `WriteBatchResponse` unified in `cml_contracts.models`): `>300 turns/s` System-1 batch encoding, automatic `500`-turn HTTP chunking + response aggregation, and `eval_mode=True` WriteGate outcome auditing (`eval_outcomes`, `eval_details`). Existing sequential `batch_write()` remains unchanged for backward compatibility.
+- **Differentiated v3.1 `MemoryType` Enums & Top-Level `cml` Exports**: added `MemoryType.STATE_TRANSITION` (`"state_transition"`) and `MemoryType.GOTCHA` (`"gotcha"`), and exported `MemoryType`, `MemoryStatus`, `MemorySource`, `OperationType`, `ReadResponse`, `WriteResponse`, `WriteBatchTurn`, `WriteBatchResponse`, `TurnResponse`, `WindowConsolidateResponse`, `FeedbackResponse`, and `SimulateResponse` directly from `cml`.
+- **`ReadResponse` v3.1 Cognitive & Executive Helpers**:
+  - `result.working_memory`: returns the Redis-backed executive working-memory slice (`active_goals`, `active_subtasks`, `recent_errors`, `recent_turns`, `entity_focus`) from `retrieval_meta` when present.
+  - `result.state_transitions` and `result.gotchas`: typed accessors filtering `STATE_TRANSITION` and `GOTCHA` memories.
+  - `result.format_invariant_constraints(header=...)`: renders `result.constraints` and `result.gotchas` as a structured hard-invariant system-prompt block (`[Causal]`, `[State]`, `[Goal]`, `[Value]`, `[Policy]`, `[Gotcha]`).
+- **End-to-End `namespace` Isolation on Read/Consolidate/Helpers**: added `namespace` support to `read()`, `read_stream()`, `get_context()`, `search()`, `consolidate_windowed()`, `WriteBatchTurn`, and `SQLiteMemoryStore` / `EmbeddedCognitiveMemoryLayer`, with automatic namespace injection in `NamespacedClient` and `AsyncNamespacedClient`.
+- **v3.1 Embedded SQLite AGM Belief Revision & Validity Intervals**: wired `supersedes_id`, `valid_from`, `valid_to`, `:SUPERSEDES` / `:CONTRADICTS` graph lineage, `exclude_expired=True` filtering, and System-1 deterministic entity/relation extraction in `SQLiteMemoryStore` and `SQLiteGraphStore` / `SQLiteFactStore`.
+- **LoCoMo-Plus 4-Axis Cognitive Diagnostics & Local Qwen Thinking Control (`cml.eval`)**: preserved 4-axis (`causal`, `state`, `goal`, `value`) Cognitive labels, integrated `/memory/consolidate_windowed` (1,800s timeout for large uncached conversations), added `WriteGate` gold-cue audit + `EvRecall@Packet` & `ConstraintSurfaced` diagnostics in `cml-eval report`/`compare`, and disabled Qwen thinking tokens during `phase_c_judge` for fast local judging.
 - **LoCoMo-Plus Ingestion, Speaker Mapping & Structured CoT Evaluation (`cml.eval.locomo`)**:
   - Preserved `[Shared photo: <blip_caption>]` descriptions and wrapped multi-line turns in `_parse_input_prompt_into_turns()`.
   - Stripped self-contaminating future `trigger_query` turns (`_strip_cognitive_trigger_turns()`), restored dynamic `session_k` boundaries from `turn_timestamps`, and mapped raw `A:`/`B:` speakers to conversation participants in `format_cognitive_trigger_and_prompt()`.

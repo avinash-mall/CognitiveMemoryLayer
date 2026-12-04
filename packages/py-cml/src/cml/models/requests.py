@@ -17,6 +17,8 @@ from cml_contracts.models import (
     SimulateRequest,
     UpdateMemoryRequest,
     WindowConsolidateRequest,
+    WriteBatchRequest,
+    WriteBatchTurn,
     WriteMemoryRequest,
 )
 
@@ -35,6 +37,8 @@ __all__ = [
     "TurnRequest",
     "UpdateRequest",
     "WindowConsolidateRequest",
+    "WriteBatchRequest",
+    "WriteBatchTurn",
     "WriteRequest",
 ]
 

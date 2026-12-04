@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Literal, cast
@@ -45,6 +45,8 @@ from cml.models import (
     TurnResponse,
     UpdateResponse,
     WindowConsolidateResponse,
+    WriteBatchResponse,
+    WriteBatchTurn,
     WriteResponse,
 )
 from cml.transport import HTTPTransport
@@ -383,6 +385,7 @@ class CognitiveMemoryLayer:
         since: datetime | None = None,
         until: datetime | None = None,
         user_timezone: str | None = None,
+        namespace: str | None = None,
     ) -> str:
         """Retrieve memories formatted as an LLM context string."""
         return self.read(
@@ -393,6 +396,7 @@ class CognitiveMemoryLayer:
             since=since,
             until=until,
             user_timezone=user_timezone,
+            namespace=namespace,
             response_format="llm_context",
         ).context
 
@@ -435,6 +439,7 @@ class CognitiveMemoryLayer:
         until: datetime | None = None,
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
+        namespace: str | None = None,
     ) -> ReadResponse:
         """Alias for read(): retrieve memories by query."""
         return self.read(
@@ -446,6 +451,7 @@ class CognitiveMemoryLayer:
             until=until,
             response_format=response_format,
             user_timezone=user_timezone,
+            namespace=namespace,
         )
 
     # ---- Whole-Brain v3.0 operations ----
@@ -564,6 +570,34 @@ class CognitiveMemoryLayer:
         return self._transport.request(
             "POST", f"/admin/forget/{user_id}", params={"dry_run": dry_run}, use_admin_key=True
         )
+
+    def write_batch(
+        self,
+        turns: Sequence[WriteBatchTurn | dict[str, Any]],
+        *,
+        session_id: str | None = None,
+        namespace: str | None = None,
+        eval_mode: bool = False,
+    ) -> WriteBatchResponse:
+        """Write multiple turns via the server-backed System-1 fast-path batch endpoint."""
+        chunks = ep.build_write_batch_chunks(
+            turns,
+            session_id=session_id,
+            namespace=namespace,
+        )
+        headers = ep.eval_mode_headers(eval_mode)
+        responses = [
+            WriteBatchResponse(
+                **self._transport.request(
+                    "POST",
+                    "/memory/write_batch",
+                    json=chunk_body,
+                    extra_headers=headers,
+                )
+            )
+            for chunk_body in chunks
+        ]
+        return ep.merge_write_batch_responses(responses)
 
     def batch_write(
         self,
@@ -1026,6 +1060,22 @@ class SessionScope:
             timestamp=timestamp,
         )
 
+    def write_batch(
+        self,
+        turns: Sequence[WriteBatchTurn | dict[str, Any]],
+        *,
+        session_id: str | None = None,
+        namespace: str | None = None,
+        eval_mode: bool = False,
+    ) -> WriteBatchResponse:
+        """Write multiple turns scoped to this session."""
+        return self._parent.write_batch(
+            turns,
+            session_id=session_id if session_id is not None else self.session_id,
+            namespace=namespace,
+            eval_mode=eval_mode,
+        )
+
 
 class NamespacedClient:
     """Namespace-scoped wrapper around a sync CML client."""
@@ -1084,6 +1134,22 @@ class NamespacedClient:
             timestamp=timestamp,
         )
 
+    def write_batch(
+        self,
+        turns: Sequence[WriteBatchTurn | dict[str, Any]],
+        *,
+        session_id: str | None = None,
+        namespace: str | None = None,
+        eval_mode: bool = False,
+    ) -> WriteBatchResponse:
+        """Write multiple turns scoped to this namespace."""
+        return self._parent.write_batch(
+            turns,
+            session_id=session_id,
+            namespace=namespace if namespace is not None else self._namespace,
+            eval_mode=eval_mode,
+        )
+
     def batch_write(
         self,
         items: list[dict[str, Any]],
@@ -1096,10 +1162,13 @@ class NamespacedClient:
         )
 
     def read(self, query: str, **kwargs: Any) -> ReadResponse:
-        kwargs.setdefault("namespace", self._namespace)
+        if kwargs.get("namespace") is None:
+            kwargs["namespace"] = self._namespace
         return self._parent.read(query, **kwargs)
 
     def search(self, query: str, **kwargs: Any) -> ReadResponse:
+        if kwargs.get("namespace") is None:
+            kwargs["namespace"] = self._namespace
         return self.read(query, **kwargs)
 
     def read_stream(self, query: str, **kwargs: Any) -> Iterator[MemoryItem]:
@@ -1127,6 +1196,8 @@ class NamespacedClient:
         return self._parent.delete_all(confirm=confirm)
 
     def get_context(self, query: str, **kwargs: Any) -> str:
+        if kwargs.get("namespace") is None:
+            kwargs["namespace"] = self._namespace
         return self._parent.get_context(query, **kwargs)
 
     def consolidate_windowed(self, **kwargs: Any) -> WindowConsolidateResponse:
