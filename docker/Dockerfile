@@ -18,7 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements-runtime.txt ./
-COPY pyproject.toml hatch_build.py ./
+COPY pyproject.toml hatch_build.py VERSION ./
 COPY packages/py-cml ./packages/py-cml
 
 RUN pip install -r requirements-runtime.txt \
@@ -43,7 +43,7 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 
 COPY src ./src
 COPY scripts ./scripts
-COPY alembic.ini ./
+COPY alembic.ini VERSION ./
 COPY migrations ./migrations/
 COPY docker/entrypoint.sh /entrypoint.sh
 
@@ -79,7 +79,7 @@ RUN pip install -r requirements-test.txt
 
 FROM test-dependencies AS test
 
-COPY pyproject.toml README.md hatch_build.py ./
+COPY pyproject.toml README.md hatch_build.py VERSION ./
 COPY evaluation ./evaluation
 COPY examples ./examples
 COPY src ./src
