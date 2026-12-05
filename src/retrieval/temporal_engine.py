@@ -41,6 +41,22 @@ def _format_delta(d1: datetime, d2: datetime) -> str:
     return f"~{years:g} years ({months} months)"
 
 
+def _truncate_boundary(text: str, limit: int = 240) -> str:
+    """Truncate text at a sentence or word boundary up to ``limit`` chars."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    min_cut = limit // 2
+    for sep in (". ", "! ", "? "):
+        pos = head.rfind(sep)
+        if pos >= min_cut:
+            return head[: pos + 1].rstrip()
+    space_pos = head.rfind(" ")
+    if space_pos >= min_cut:
+        return head[:space_pos].rstrip() + "..."
+    return head.rstrip() + "..."
+
+
 class HippocampalTimeCellEngine:
     """Synthesizes deterministic chronological ordering & duration helpers for MemoryPacket."""
 
@@ -57,8 +73,12 @@ class HippocampalTimeCellEngine:
                 continue
             disp = str(meta.get("event_date_display") or "").strip()
             if not disp:
-                ev_raw = str(meta.get("event_date") or "")[:10]
-                disp = ev_raw if ev_raw else ev_dt.strftime("%Y-%m-%d")
+                ev_raw = str(meta.get("event_date") or "").strip()
+                disp = (
+                    ev_raw[:10]
+                    if len(ev_raw) >= 10 and "T" in ev_raw
+                    else (ev_raw or ev_dt.strftime("%Y-%m-%d"))
+                )
             said_str = said_dt.strftime("%Y-%m-%d") if said_dt else ""
             label = (
                 f"{disp} (spoken {said_str})"
@@ -66,7 +86,8 @@ class HippocampalTimeCellEngine:
                 else (disp or said_str)
             )
             spk = str(meta.get("speaker") or "").strip()
-            txt = str(getattr(rec, "text", "") or "").strip().replace("\n", " ")[:110]
+            raw_txt = str(getattr(rec, "text", "") or "").strip().replace("\n", " ")
+            txt = _truncate_boundary(raw_txt, limit=240)
             anchored.append((ev_dt, label, spk, txt))
 
         if len(anchored) < 2:

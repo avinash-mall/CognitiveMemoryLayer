@@ -70,6 +70,8 @@ class HybridRetriever(GraphExpansionMixin):
         debug: bool = False,
         *,
         skip_expansion: bool = False,
+        track_access: bool = True,
+        skip_contiguity: bool = False,
     ) -> list[RetrievedMemory]:
         """Execute a retrieval plan with enforced timeouts. Holistic: tenant-only."""
         from ..core.config import get_settings
@@ -124,7 +126,11 @@ class HybridRetriever(GraphExpansionMixin):
             if timeouts_enabled:
                 coros = [
                     self._execute_step_with_timeout(
-                        tenant_id, step, context_filter, query_embedding
+                        tenant_id,
+                        step,
+                        context_filter,
+                        query_embedding,
+                        track_access=track_access,
                     )
                     for step in group_steps
                 ]
@@ -153,7 +159,13 @@ class HybridRetriever(GraphExpansionMixin):
             else:
                 group_results = await asyncio.gather(
                     *[
-                        self._execute_step(tenant_id, step, context_filter, query_embedding)
+                        self._execute_step(
+                            tenant_id,
+                            step,
+                            context_filter,
+                            query_embedding,
+                            track_access=track_access,
+                        )
                         for step in group_steps
                     ],
                     return_exceptions=True,
@@ -317,7 +329,8 @@ class HybridRetriever(GraphExpansionMixin):
                     )
 
         if not skip_expansion:
-            await self._expand_temporal_contiguity(tenant_id, all_results)
+            if not skip_contiguity:
+                await self._expand_temporal_contiguity(tenant_id, all_results)
             await self._resolve_prospective_parents(tenant_id, all_results, query_embedding)
             await self._expand_second_hop_recollection(
                 tenant_id,
@@ -398,12 +411,20 @@ class HybridRetriever(GraphExpansionMixin):
         step: RetrievalStep,
         context_filter: list[str] | None = None,
         query_embedding: list[float] | None = None,
+        *,
+        track_access: bool = True,
     ) -> RetrievalResult:
         """Execute a step wrapped in its own timeout."""
         timeout_s = step.timeout_ms / 1000.0
         try:
             return await asyncio.wait_for(
-                self._execute_step(tenant_id, step, context_filter, query_embedding),
+                self._execute_step(
+                    tenant_id,
+                    step,
+                    context_filter,
+                    query_embedding,
+                    track_access=track_access,
+                ),
                 timeout=timeout_s,
             )
         except TimeoutError:
@@ -431,6 +452,8 @@ class HybridRetriever(GraphExpansionMixin):
         step: RetrievalStep,
         context_filter: list[str] | None = None,
         query_embedding: list[float] | None = None,
+        *,
+        track_access: bool = True,
     ) -> RetrievalResult:
         """Execute a single retrieval step. Holistic: tenant-only."""
         start = time.perf_counter()
@@ -439,13 +462,21 @@ class HybridRetriever(GraphExpansionMixin):
                 items = await self._retrieve_facts(tenant_id, step)
             elif step.source == RetrievalSource.VECTOR:
                 items = await self._retrieve_vector(
-                    tenant_id, step, context_filter, query_embedding
+                    tenant_id,
+                    step,
+                    context_filter,
+                    query_embedding,
+                    track_access=track_access,
                 )
             elif step.source == RetrievalSource.GRAPH:
                 items = await self._retrieve_graph(tenant_id, step, query_embedding)
             elif step.source == RetrievalSource.CONSTRAINTS:
                 items = await self._retrieve_constraints(
-                    tenant_id, step, context_filter, query_embedding
+                    tenant_id,
+                    step,
+                    context_filter,
+                    query_embedding,
+                    track_access=track_access,
                 )
             else:
                 items = []
@@ -566,12 +597,48 @@ class HybridRetriever(GraphExpansionMixin):
                 )
         return results[: step.top_k]
 
+    async def _search_hippocampal(
+        self,
+        tenant_id: str,
+        *,
+        query: str,
+        top_k: int,
+        context_filter: list[str] | None,
+        filters: dict[str, Any],
+        query_embedding: list[float] | None,
+        track_access: bool,
+    ) -> list[Any]:
+        """Search hippocampal store, passing track_access=False when supported."""
+        if track_access is False:
+            try:
+                return await self.hippocampal.search(
+                    tenant_id,
+                    query=query,
+                    top_k=top_k,
+                    context_filter=context_filter,
+                    filters=filters,
+                    query_embedding=query_embedding,
+                    track_access=track_access,
+                )
+            except TypeError:
+                pass
+        return await self.hippocampal.search(
+            tenant_id,
+            query=query,
+            top_k=top_k,
+            context_filter=context_filter,
+            filters=filters,
+            query_embedding=query_embedding,
+        )
+
     async def _retrieve_vector(
         self,
         tenant_id: str,
         step: RetrievalStep,
         context_filter: list[str] | None = None,
         query_embedding: list[float] | None = None,
+        *,
+        track_access: bool = True,
     ) -> list[dict[str, Any]]:
         """Retrieve via vector similarity search. Holistic: tenant-only."""
         filters: dict[str, Any] = {"exclude_expired": True}
@@ -581,13 +648,14 @@ class HybridRetriever(GraphExpansionMixin):
             filters["type"] = step.memory_types
         if step.min_confidence > 0:
             filters["min_confidence"] = step.min_confidence
-        records = await self.hippocampal.search(
+        records = await self._search_hippocampal(
             tenant_id,
             query=step.query or "",
             top_k=step.top_k,
             context_filter=context_filter,
             filters=filters,
             query_embedding=query_embedding,
+            track_access=track_access,
         )
         return [
             {
@@ -608,6 +676,8 @@ class HybridRetriever(GraphExpansionMixin):
         step: RetrievalStep,
         context_filter: list[str] | None = None,
         query_embedding: list[float] | None = None,
+        *,
+        track_access: bool = True,
     ) -> list[dict[str, Any]]:
         """Retrieve active constraints via vector search + semantic fact lookup.
 
@@ -628,13 +698,14 @@ class HybridRetriever(GraphExpansionMixin):
                 if k in step.time_filter:
                     constraint_filters[k] = step.time_filter[k]
         try:
-            records = await self.hippocampal.search(
+            records = await self._search_hippocampal(
                 tenant_id,
                 query=step.query or "",
                 top_k=step.top_k,
                 context_filter=context_filter,
                 filters=constraint_filters,
                 query_embedding=query_embedding,
+                track_access=track_access,
             )
             for r in records:
                 results.append(
@@ -688,6 +759,69 @@ class HybridRetriever(GraphExpansionMixin):
                             )
                         )
 
+            import re as _re
+
+            _c_stopwords = {
+                "the",
+                "a",
+                "an",
+                "and",
+                "or",
+                "but",
+                "of",
+                "in",
+                "on",
+                "at",
+                "to",
+                "for",
+                "from",
+                "with",
+                "by",
+                "is",
+                "am",
+                "are",
+                "was",
+                "were",
+                "be",
+                "been",
+                "do",
+                "did",
+                "does",
+                "have",
+                "has",
+                "had",
+                "should",
+                "would",
+                "could",
+                "can",
+                "will",
+                "what",
+                "when",
+                "where",
+                "who",
+                "why",
+                "how",
+                "i",
+                "me",
+                "my",
+                "you",
+                "your",
+                "we",
+                "our",
+                "they",
+                "their",
+                "it",
+                "its",
+                "this",
+                "that",
+                "user",
+            }
+            q_tokens = {
+                w
+                for w in _re.findall(r"[a-z0-9]+", (step.query or "").lower())
+                if w not in _c_stopwords and len(w) >= 2
+            }
+
             existing_texts = {str(r.get("text", "")) for r in results}
             for fact in facts:
                 fact_val = str(fact.value).strip() if fact.value else ""
@@ -703,6 +837,21 @@ class HybridRetriever(GraphExpansionMixin):
                 if fact_text in existing_texts:
                     continue
                 existing_texts.add(fact_text)
+
+                fact_subj = str(getattr(fact, "subject", "") or "").strip()
+                f_tokens = {
+                    w
+                    for w in _re.findall(r"[a-z0-9]+", f"{fact_subj} {fact_val}".lower())
+                    if w not in _c_stopwords and len(w) >= 2
+                }
+                if q_tokens and f_tokens:
+                    shared_c = q_tokens & f_tokens
+                    denom = max(1, min(len(q_tokens), max(3, len(f_tokens))))
+                    overlap_ratio = len(shared_c) / denom
+                else:
+                    overlap_ratio = 0.0
+                fact_rel = round(min(0.82, 0.42 + 0.45 * overlap_ratio), 4)
+
                 results.append(
                     {
                         "type": MemoryType.CONSTRAINT.value,
@@ -711,7 +860,7 @@ class HybridRetriever(GraphExpansionMixin):
                         "text": fact_text,
                         "value": fact.value,
                         "confidence": fact.confidence,
-                        "relevance": 0.75,
+                        "relevance": fact_rel,
                         "record": fact,
                     }
                 )

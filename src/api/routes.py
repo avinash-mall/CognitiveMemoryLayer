@@ -231,6 +231,8 @@ async def _execute_read_memory(
         read_kwargs["namespace"] = body.namespace
     if source_session_id is not None:
         read_kwargs["source_session_id"] = source_session_id
+    if getattr(body, "fast_mode", False):
+        read_kwargs["skip_llm_probing"] = True
     packet = await orchestrator.read(**read_kwargs)
     elapsed_ms = (datetime.now(UTC) - start).total_seconds() * 1000
 
@@ -610,17 +612,20 @@ async def read_memory_stream(
 
     async def event_generator():
         try:
-            packet = await orchestrator.read(
-                tenant_id=auth.tenant_id,
-                query=body.query,
-                max_results=body.max_results,
-                context_filter=body.context_filter,
-                memory_types=memory_type_values,
-                since=body.since,
-                until=body.until,
-                user_timezone=body.user_timezone,
-                namespace=body.namespace,
-            )
+            stream_kwargs: dict[str, Any] = {
+                "tenant_id": auth.tenant_id,
+                "query": body.query,
+                "max_results": body.max_results,
+                "context_filter": body.context_filter,
+                "memory_types": memory_type_values,
+                "since": body.since,
+                "until": body.until,
+                "user_timezone": body.user_timezone,
+                "namespace": body.namespace,
+            }
+            if getattr(body, "fast_mode", False):
+                stream_kwargs["skip_llm_probing"] = True
+            packet = await orchestrator.read(**stream_kwargs)
             for mem in packet.all_memories:
                 item = _to_memory_item(mem)
                 yield f"data: {json.dumps(item.model_dump(), default=str)}\n\n"

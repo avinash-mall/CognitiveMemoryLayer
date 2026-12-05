@@ -1,0 +1,186 @@
+# Cognitive Memory Layer — Historical Evaluations, Breakdowns & Reproduction
+
+> **Related Docs:** [README](../README.md) · [Architecture & Neuroscience](./architecture.md) · [Usage & API Guide](./usage.md) · [Full Evaluation Report](../evaluation/EVALUATION_REPORT.md)
+
+This document preserves the complete **cross-version benchmark history** (`v2.1` through `v3.2`), **4-axis cognitive breakdowns**, **LongMemEval-V2 ability-pillar breakdowns**, **retrieval latency profiles**, and **CLI reproduction commands** for **LoCoMo-Plus** (`2,387` samples) and **LongMemEval-V2** (`451` questions). For the latest `v3.2` headline comparison against external baselines, see [README.md](../README.md#evaluation); for full error-slice diagnostics and methodology, see [evaluation/EVALUATION_REPORT.md](../evaluation/EVALUATION_REPORT.md).
+
+---
+
+## Table of Contents
+
+- [LoCoMo-Plus Benchmark History (`2,387` Samples)](#locomo-plus-benchmark-history-2387-samples)
+- [LoCoMo-Plus 4-Axis Implicit Cognitive Breakdown (`401` Samples)](#locomo-plus-4-axis-implicit-cognitive-breakdown-401-samples)
+- [LongMemEval-V2 Benchmark History (`451` Questions)](#longmemeval-v2-benchmark-history-451-questions)
+- [LongMemEval-V2 Ability Pillar Breakdown (`451` Questions)](#longmemeval-v2-ability-pillar-breakdown-451-questions)
+- [Retrieval Latency & Throughput Benchmarks (`v3.2`)](#retrieval-latency--throughput-benchmarks-v32)
+- [CLI Reproduction Commands](#cli-reproduction-commands)
+
+---
+
+## LoCoMo-Plus Benchmark History (`2,387` Samples)
+
+Evaluated across **all `2,387` samples (`0` errors)** — `1,986` LoCoMo factual questions across 5 categories plus `401` **Cognitive** cue–trigger instances (Li et al., 2026, [arXiv:2602.10715](https://arxiv.org/abs/2602.10715)).
+
+### Longitudinal CML Progression & External Baselines
+
+| System / Version | Backbone / Judge | Single-hop (`841`) | Multi-hop (`282`) | Temporal (`321`) | Common-sense (`96`) | Adversarial (`446`) | **Factual Avg (`1,986`)** | **Cognitive (`401`)** | **Overall (`2,387`)** | **Gap** ↓ | API Cost | Artifact |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **CML v3.2 Whole-Brain** (`2026-12-05`) | `qwen4-35b-a3b` (`NVFP4`, local) | **`79.43%`** | **`55.32%`** | `68.54%` | `52.60%` | `91.26%` | **`75.60%`** | `55.11%` | **`72.16%`** | `20.49` | **`$0.00`** | [Summary JSON](../evaluation/results/locomo_plus/locomo_plus_2026-12-05_cml_v3_2_qwen4_35b_a3b_wholebrain_full_2387_summary.json) |
+| **CML v3.1 Whole-Brain** (`2026-12-03`) | `qwen3.8-27b` (`NVFP4`, local) | `74.61%` | `51.06%` | **`70.72%`** | `51.56%` | **`91.93%`** | `73.41%` | **`59.10%`** | `71.01%` | **`14.31`** | **`$0.00`** | [Summary JSON](../evaluation/results/locomo_plus/locomo_plus_2026-12-03_cml_v3_1_qwen38_wholebrain_full_2387_summary.json) |
+| **CML v3.1 Official Table 1** (`2026-11-27`) | `openai/gpt-4o` + `gemini-2.5-flash` | `71.70%` | `47.87%` | `60.59%` | `50.52%` | `91.70%` | `69.99%` | `50.12%` | `66.65%` | `19.87` | `$8.41` | [Summary JSON](../evaluation/results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json) |
+| **CML v3.1 Zero-LLM-Store** (`2026-12-03`) | `qwen3.8-27b` (`FEATURES__USE_LLM_ENABLED=false` write) | — | — | — | — | **`92.60%`** | — | — | — | — | **`$0.00`** | [Summary JSON](../evaluation/results/locomo_plus/locomo_plus_2026-12-03_cml_v3_1_qwen38_zero_llm_store_full_2387_summary.json) |
+| **CML v3.0 Cloud Table 1** (`2026-11-26`) | `openai/gpt-4o` + `gemini-2.5-flash` | — | — | — | — | — | — | — | — | — | Cloud | [Summary JSON](../evaluation/results/locomo_plus/locomo_plus_2026-11-26_cml_v3_gpt4o_gemini25flash_full_2387_summary.json) |
+| **CML v3.0 Local** (`2026-11-25`) | `qwen3.8-27b` (local) | `70.21%` | `47.52%` | `70.25%` | — | `82.06%` | `68.40%` | `39.40%` | `63.53%` | `29.00` | **`$0.00`** | [Summary JSON](../evaluation/results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json) |
+| **CML v2.1 Local** (`2026-11-24`) | `qwen3.8-27b` (local) | — | — | — | — | `80.27%` | `59.06%` | `37.41%` | `55.43%` | `21.65` | **`$0.00`** | See `CHANGELOG.md` |
+| **A-Mem** | `gpt-4o` | `76.90%` | `55.60%` | `49.30%` | `68.10%` | `35.20%` | `59.64%` | `42.44%` | — | `17.20` | Cloud | Paper Table 1 |
+| **SeCom** | `gpt-4o` | `77.60%` | `50.90%` | `42.30%` | `71.40%` | `31.80%` | `57.53%` | `42.63%` | — | `14.90` | Cloud | Paper Table 1 |
+| **Mem0** | `gpt-4o` | `80.20%` | `48.10%` | `39.40%` | `66.20%` | `30.50%` | `57.24%` | `41.44%` | — | `15.80` | Cloud | Paper Table 1 |
+| **RAG (`text-embedding-large`)** | `gpt-4o` | `49.76%` | `22.78%` | `40.00%` | `21.35%` | `59.73%` | `45.32%` | `29.77%` | — | `15.55` | Cloud | Paper Table 1 |
+| **Gemini-2.5-Pro (1M)** | Full Context | `77.83%` | `52.48%` | `73.83%` | `63.54%` | `73.03%` | `71.78%` | `45.72%` | — | `26.06` | Cloud | Paper Table 1 |
+| **Gemini-2.5-Flash (1M)** | Full Context | `77.71%` | `54.26%` | `66.04%` | `66.67%` | `65.84%` | `69.25%` | `44.58%` | — | `24.67` | Cloud | Paper Table 1 |
+| **GPT-4o** | Full Context | `78.13%` | `52.30%` | `45.79%` | `69.79%` | `48.99%` | `62.99%` | `41.94%` | — | `21.05` | Cloud | Paper Table 1 |
+| **GPT-4.1** | Full Context | `80.30%` | `53.90%` | `58.88%` | `72.92%` | `37.30%` | `62.21%` | `43.58%` | — | `18.63` | Cloud | Paper Table 1 |
+
+> *External baselines from LoCoMo-Plus Table 1 ([arXiv:2602.10715](https://arxiv.org/abs/2602.10715), `gemini-2.5-flash` judge; **Factual Avg** = sample-weighted mean across `1,986` factual items; **Gap** = `Factual Avg - Cognitive`). See the linked JSON artifacts for complete per-category splits on `v3.0` Cloud and `v3.1` Zero-LLM-Store.*
+
+---
+
+## LoCoMo-Plus 4-Axis Implicit Cognitive Breakdown (`401` Samples)
+
+Comparison across the 4 implicit cognitive constraint axes (`Causal`, `State`, `Value`, `Goal`) comparing `v3.1` (`qwen3.8-27b`) and `v3.2` (`qwen4-35b-a3b` + `BA10` Prospective Goal/Value Indexing):
+
+| Cognitive Axis (`401`) | `v3.1` (`qwen3.8-27b`) | `v3.2` (`qwen4-35b-a3b` + `BA10`) | Constraint Surfaced (`27B` / `35B`) | Key CML Mechanism Driving Performance |
+| :--- | :---: | :---: | :---: | :--- |
+| **`Causal`** (`101` — past mishaps, injuries, scares) | **`72.28%`** | `69.31%` | `97.03%` / `95.05%` | Grounded Proustian Cue Pointers + 4-angle Cognitive HyDE |
+| **`State`** (`100` — active conditions, diagnoses, limits) | **`65.00%`** | `51.00%` | `98.00%` / `97.00%` | `MemoryType.STATE_TRANSITION` + Redis Executive Working Memory |
+| **`Value`** (`100` — core principles, boundaries, ethics) | **`53.00%`** | `45.00%` (`40.0%` EvRecall) | **`100.00%`** / `96.00%` | Conway Tier-3 DMN Self-Profiles + zero-decay `[Value]` invariants |
+| **`Goal`** (`100` — long-horizon plans, commitments) | `46.00%` | **`55.00%`** (`+9.00pp`, `44.0%` EvRecall) | `98.00%` / `94.00%` | `BA10` Prospective Goal/Value Indexing + `AssociativeResidualAdapter` |
+| **Total `Cognitive` (`401`)** | **`59.10%`** | `55.11%` | **`98.25%`** / `95.51%` | **`0 / 688`** `WriteGate` gold-cue drops across `213,936` ingested turns |
+
+---
+
+## LongMemEval-V2 Benchmark History (`451` Questions)
+
+Evaluated across **all `451` questions (`0` errors)** of **LongMemEval-V2** (`LME-V2-Small`: `240` **Web** across Magento storefront, Magento Admin CMS, and Reddit/Postmill + `211` **Enterprise** ServiceNow/WorkArena, including `29` multimodal `question_image` screenshots, `~25M` tokens per haystack; Wu et al., 2026, [arXiv:2605.12493](https://arxiv.org/pdf/2605.12493.pdf)).
+
+### Longitudinal CML Progression & External Baselines (`LME-V2-Small`, `451` Questions)
+
+| System / Version | Family | Reader / Judge | Static (`189`) | Dynamic (`127`) | Workflow (`106`) | Gotchas (`29`) | **Overall (`451`)** | Latency | API Cost | Artifact |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **CML v3.2 Neuro-Faithful** (`2026-12-05`) | Neuro Memory | `qwen4-35b-a3b` (`32k` ctx, local) | **`56.61%`** | **`56.69%`** | **`76.42%`** | **`65.52%`** | **`61.86%`** (`60.68%` non-abs, **`64.84%`** abs, **`58.26` LAFS**) | **`12.10s`** (`10.8s` Web / `13.6s` Ent.) | **`$0.00`** | [Summary JSON](../evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-05_cml_qwen435ba3b_small_full_451_v32_neuro_summary.json) |
+| **CML v3.1 `18k`** (`2026-12-03`) | Neuro Memory | `qwen3.8-27b` (`--ctx-size 18432`, local) | `47.09%` | `43.31%` | `54.72%` | `48.28%` | `47.89%` (`56.04%` non-abs, `27.34%` abs, `50.00%` Web, `45.50%` Ent.) | **`9.73s`** Ent. (`20.0s` all) | **`$0.00`** | [Summary JSON](../evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-03_cml_qwen3827b_small_full_451_v31_qwen38_18k_summary.json) |
+| **CML v3.1 `14k` Local** (`2026-11-27`) | Neuro Memory | `qwen3.8-27b` (`IQ3_S` + DFlash 2, local) | — | — | `61.32%` (`90.48%` Web) | `51.72%` (`66.67%` Web) | `47.67%` (`56.97%` non-abs) | `19.65s` (`13.17s` Web) | **`$0.00`** | [Summary JSON](../evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json) |
+| **CML v3.1 + `gpt-5.2` Judge** (`2026-11-28`) | Neuro Memory | `qwen3.8-27b` + `openai/gpt-5.2` | `44.44%` | `39.37%` | `61.32%` | `37.93%` | `46.56%` (`55.73%` non-abs) | `19.65s` | **`$0.43`** | [Summary JSON](../evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json) |
+| **CML v3.1 Official Paper Protocol** (`2026-11-28`) | Neuro Memory | `Qwen3.5-9B` + `openai/gpt-5.2` | `47.62%` (`60.00%` Web) | `36.22%` | `51.89%` | `34.48%` | `44.57%` (`54.80%` non-abs, `50.00%` Web) | `40.70s` | `$6.91` | [Summary JSON](../evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json) |
+| **AgentRunbook-R** *(Multi-Turn 3-Pool)* | Active RAG | `Qwen3.5-9B` + `Qwen3-Embed-8B` + `gpt-5.2` | `66.10%` | `58.30%` | `52.80%` | `31.00%` | `58.60%` | `26.90s` | Cloud | Paper |
+| **Perpetual Recall V3** *(Equinox Labs)* | Hybrid Retrieval | `Qwen3.5-9B` + `gpt-5.2` | `58.20%` | `46.46%` | `56.60%` | `37.93%` | `53.22%` | `1.96s` | Cloud | Leaderboard |
+| **RAG: `query -> slice + notes`** | RAG Baseline | `Qwen3.5-9B` + `Qwen3-Embed-8B` + `gpt-5.2` | `52.40%` | `49.60%` | `52.80%` | `41.40%` | `51.00%` | `0.20s` | Cloud | Paper |
+| **RAG: `query -> slice`** | RAG Baseline | `Qwen3.5-9B` + `Qwen3-Embed-8B` + `gpt-5.2` | `47.10%` | `42.50%` | `41.50%` | `20.70%` | `42.80%` | `0.10s` | Cloud | Paper |
+| **OPS-Agentic-Memory-v1 / AgentRunbook-C / Codex** | Coding Sandbox | `gpt-5.4-mini` (`xhigh`) bash/grep + `gpt-5.2` | `80.4–87.8%` | `67.0–81.1%` | `57.5–76.4%` | `48.3–58.6%` | `69.9–81.4%` | `108–177s` | Cloud | Paper |
+| **Frontier Parametric Only** *(No Memory)* | LLM Weights Only | `Kimi-K2.5` / `Claude Opus 4.6` / `GPT-5.2` | `0.0–18.3%` | `0.0–19.7%` | `3.2–14.7%` | `17.1–37.9%` | `4.7–14.1%` | `0s` | Cloud | Paper |
+
+---
+
+## LongMemEval-V2 Ability Pillar Breakdown (`451` Questions)
+
+| Ability Pillar (`451`) | `v3.2` Neuro-Faithful (`qwen4-35b-a3b`) & `v3.1` Highlights | Key CML Mechanism Driving Performance |
+| :--- | :--- | :--- |
+| **Workflow / Procedure (`106`)** | **`76.42%`** Full (**`78.38%`** Non-Abst, **`88.10%`** Web, **`65.62%`** Ent.); `v3.1` `61.32%` (`90.48%` Web `27B` + `gpt-5.2`) | **`Basal Ganglia` `ProceduralSkill` chunking** + synthesized workflow playbooks & `chapter_gist` summaries |
+| **Environment Gotchas (`29`)** | **`65.52%`** Full (**`73.33%`** Web, **`57.14%`** Ent. — surpassing `108–177s` Cloud coding sandboxes!) | Explicit `[FAILED TRAJECTORY / ENVIRONMENT GOTCHA]` callouts + `question_image` landmarks + Proustian cues |
+| **Premise Abstention (`128` `-abs`)** | **`64.84%`** Overall (**`71.88%`** `procedure-abs`, **`63.41%`** `dynamic-abs`, **`61.82%`** `static-abs`; `2.37x` over `v3.1`) | **Prefrontal Diagnostic Recall-to-Reject** + strict query-privacy scoping + CA1 `unsupported_premise` alerts |
+| **Dynamic State Transitions (`127`)** | **`56.69%`** Dynamic Pillar (**`57.14%`** Enterprise Non-Abst; `51.43%` Ent. `27B`) | **Bi-Temporal State Supersession** + cross-trajectory mutation retrieval across `pgvector` + BM25 + PPR |
+| **Static UI & Forms (`189`)** | **`56.61%`** Static Pillar (**`61.67%`** Web Non-Abst; `60.00%` Web `9B` + `gpt-5.2`) | **All-Sessions Canonical Ecphory** + `2,200`-char AXTree indexing + `max_images=2` screenshots + Cross-Encoder |
+
+---
+
+## Retrieval Latency & Throughput Benchmarks (`v3.2`)
+
+| Workload / Stage | Measured Performance | Mechanism |
+| :--- | :---: | :--- |
+| **L1 Embedding Cache Hit** | **`0.025ms`** | In-process LRU + binary `float32` Redis embedding cache |
+| **50,896-Row `pgvector` HNSW Search** | **`27.4ms`** | `hnsw.iterative_scan = relaxed_order` + `004_multivariate_tenant_stats` (`0` timeouts) |
+| **Fast-Mode Read (`fast_mode=True`)** | **`211ms` median** (`1.72s` 4-subquery Ent.) | `15.6x` speedup + `265ms` INT8 CPU Cross-Encoder (`2.38s–2.50s` Whole-Brain single-hop/adversarial; `7.17s` Hybrid 4-subquery) |
+| **System-1 Batch Write (`write_batch`)** | **`>300 turns/s`** | `POST /memory/write_batch` (`500`-turn chunking, `0 / 688` gold-cue drops) |
+
+---
+
+## CLI Reproduction Commands
+
+### Reproducing LoCoMo-Plus (`2,387` Samples)
+
+```bash
+# 1. Build the official 2,387-sample unified dataset
+cd evaluation/locomo_plus/data && python unified_input.py && cd ../../..
+
+# 2a. 100%-Local SOTA Run ($0.00 API cost: local OpenAI-compatible server e.g. qwen4-35b-a3b / qwen3.8-27b)
+python evaluation/scripts/run_locomo_openrouter_batch.py \
+  --unified-file evaluation/locomo_plus/data/unified_input_samples_v2.json \
+  --out-dir evaluation/outputs/locomo_plus/cml_v3_1_qwen38_wholebrain_full_2387 \
+  --cml-url http://localhost:8000 \
+  --consolidate-windowed \
+  --base-url http://127.0.0.1:8023/v1 \
+  --model qwen3.8-27b \
+  --judge-model qwen3.8-27b \
+  --sync-workers 2
+
+# 2b. Official Table 1 Cloud QA + Judge (openai/gpt-4o + google/gemini-2.5-flash)
+python evaluation/scripts/run_locomo_openrouter_batch.py \
+  --unified-file evaluation/locomo_plus/data/unified_input_samples_v2.json \
+  --out-dir evaluation/outputs/locomo_plus/cml_v3_1_gpt4o_gemini25flash_full_2387 \
+  --cml-url http://localhost:8000 \
+  --skip-ingestion \
+  --base-url https://openrouter.ai/api/v1 \
+  --model openai/gpt-4o \
+  --judge-model google/gemini-2.5-flash \
+  --sync-workers 10 \
+  --qa-max-tokens 200 \
+  --judge-max-tokens 160
+```
+
+Unified SDK CLI harness:
+
+```bash
+cml-eval run-full --repo-root .
+```
+
+### Reproducing LongMemEval-V2 (`451` Questions)
+
+```bash
+# 1. Download, symlink screenshots, and validate dataset (xiaowu0162/longmemeval-v2)
+cd evaluation/longmemeval_v2
+python data/download_data.py --data-root data/longmemeval_v2
+python data/prepare_data.py --data-root data/longmemeval_v2 --mode symlink
+python data/validate_data.py --data-root data/longmemeval_v2 --tier small
+cd ../..
+
+# 2a. 100%-Local Run ($0.00 API cost: local OpenAI-compatible server e.g. qwen3.8-27b / qwen4-35b-a3b)
+python evaluation/scripts/run_longmemeval_v2_local.py --tier small --preingest-only --consolidate-windowed
+python evaluation/scripts/run_longmemeval_v2_local.py \
+  --tier small \
+  --methods cml \
+  --local-base-url http://127.0.0.1:8023/v1 \
+  --local-model qwen3.8-27b \
+  --cml-url http://127.0.0.1:8000 \
+  --memory-context-max-tokens 16500 \
+  --skip-existing \
+  --resume
+
+# 2b. Official Paper Models (Qwen/Qwen3.5-9B Reader + openai/gpt-5.2 Judge + CML LLM_INTERNAL)
+export EVALUATOR_API_KEY=...   # OpenRouter key for openai/gpt-5.2 (medium reasoning)
+bash evaluation/scripts/serve_qwen35_9b.sh &
+python evaluation/scripts/run_longmemeval_v2_local.py --tier small --preingest-only --consolidate-windowed
+python evaluation/scripts/run_longmemeval_v2_local.py \
+  --tier small \
+  --methods cml \
+  --local-base-url http://127.0.0.1:8023/v1 \
+  --local-model Qwen/Qwen3.5-9B \
+  --evaluator-model openai/gpt-5.2 \
+  --evaluator-base-url https://openrouter.ai/api/v1 \
+  --evaluator-api-key-env EVALUATOR_API_KEY \
+  --cml-url http://127.0.0.1:8000 \
+  --memory-context-max-tokens 16500 \
+  --skip-existing \
+  --resume
+```
+
+See [evaluation/README.md](../evaluation/README.md) and [evaluation/EVALUATION_REPORT.md](../evaluation/EVALUATION_REPORT.md) for runner flags, checkpoint formats, and error-slice analysis.

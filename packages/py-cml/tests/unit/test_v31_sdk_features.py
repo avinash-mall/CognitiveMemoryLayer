@@ -33,8 +33,8 @@ from cml.models import MemoryItem, WriteBatchRequest
 
 
 def test_version_and_top_level_exports() -> None:
-    """Verify v3.1.0 version and all new top-level cml exports."""
-    assert cml.__version__ == "3.1.0"
+    """Verify current package version and all top-level cml exports."""
+    assert cml.__version__ == "3.2.0"
     assert MemoryType.STATE_TRANSITION == "state_transition"
     assert MemoryType.GOTCHA == "gotcha"
     assert MemoryStatus.ACTIVE == "active"
@@ -434,3 +434,57 @@ def test_read_response_v31_cognitive_and_executive_helpers() -> None:
     assert empty_resp.state_transitions == []
     assert empty_resp.gotchas == []
     assert empty_resp.format_invariant_constraints() == ""
+
+
+def test_build_read_body_fast_mode_omitted_by_default_and_included_when_true() -> None:
+    """build_read_body omits fast_mode unless fast_mode=True."""
+    from cml._endpoints import build_read_body
+
+    default_body = build_read_body(query="hi")
+    assert "fast_mode" not in default_body
+
+    fast_body = build_read_body(query="hi", fast_mode=True)
+    assert fast_body["fast_mode"] is True
+
+
+def test_sync_read_fast_mode_forwarding(cml_config: CMLConfig) -> None:
+    """CognitiveMemoryLayer.read forwards fast_mode=True and omits it by default."""
+    client = CognitiveMemoryLayer(config=cml_config)
+    client._transport.request = MagicMock(  # type: ignore[method-assign]
+        side_effect=[
+            {"query": "hi", "memories": [], "total_count": 0, "elapsed_ms": 1.0},
+            {"query": "hi", "memories": [], "total_count": 0, "elapsed_ms": 1.0},
+        ]
+    )
+
+    client.read("hi")
+    client.read("hi", fast_mode=True)
+
+    call0 = client._transport.request.call_args_list[0]
+    call1 = client._transport.request.call_args_list[1]
+    assert call0[0] == ("POST", "/memory/read")
+    assert "fast_mode" not in call0[1]["json"]
+    assert call1[0] == ("POST", "/memory/read")
+    assert call1[1]["json"]["fast_mode"] is True
+
+
+@pytest.mark.asyncio
+async def test_async_read_fast_mode_forwarding(cml_config: CMLConfig) -> None:
+    """AsyncCognitiveMemoryLayer.read forwards fast_mode=True and omits it by default."""
+    client = AsyncCognitiveMemoryLayer(config=cml_config)
+    client._transport.request = AsyncMock(  # type: ignore[method-assign]
+        side_effect=[
+            {"query": "hi", "memories": [], "total_count": 0, "elapsed_ms": 1.0},
+            {"query": "hi", "memories": [], "total_count": 0, "elapsed_ms": 1.0},
+        ]
+    )
+
+    await client.read("hi")
+    await client.read("hi", fast_mode=True)
+
+    call0 = client._transport.request.call_args_list[0]
+    call1 = client._transport.request.call_args_list[1]
+    assert call0[0] == ("POST", "/memory/read")
+    assert "fast_mode" not in call0[1]["json"]
+    assert call1[0] == ("POST", "/memory/read")
+    assert call1[1]["json"]["fast_mode"] is True

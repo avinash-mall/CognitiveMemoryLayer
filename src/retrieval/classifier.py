@@ -75,6 +75,49 @@ _PREFERENCE_ENTITY_HINTS = (
     (r"\blanguage\b", "language"),
     (r"\bbook\b", "book"),
 )
+_FAST_ENTITY_STOPWORDS = frozenset(
+    {
+        "what",
+        "when",
+        "where",
+        "who",
+        "whom",
+        "whose",
+        "which",
+        "why",
+        "how",
+        "should",
+        "would",
+        "could",
+        "can",
+        "did",
+        "does",
+        "do",
+        "is",
+        "are",
+        "was",
+        "were",
+        "will",
+        "has",
+        "have",
+        "had",
+        "the",
+        "this",
+        "that",
+        "tell",
+        "describe",
+        "explain",
+        "list",
+        "name",
+        "give",
+    }
+)
+_FAST_TIME_REF_RE = re.compile(
+    r"(?:yesterday|today|last\s+(?:week|month|year)|in\s+(?:19|20)\d{2}|"
+    r"(?:january|february|march|april|may|june|july|august|september|october|november|december)\s*(?:19|20)?\d{0,4}|"
+    r"\b(?:19|20)\d{2}\b)",
+    re.IGNORECASE,
+)
 
 CLASSIFICATION_PROMPT = """Classify this query for a memory retrieval system.
 
@@ -115,6 +158,8 @@ class QueryClassifier:
         self,
         query: str,
         recent_context: str | None = None,
+        *,
+        fast_only: bool = False,
     ) -> QueryAnalysis:
         """Classify a query and extract relevant information."""
         from ..core.config import get_settings
@@ -122,7 +167,9 @@ class QueryClassifier:
         settings = get_settings().features
 
         result: QueryAnalysis | None = None
-        if self.llm and settings.use_llm_enabled:
+        if fast_only:
+            result = self._fast_classify(query)
+        elif self.llm and settings.use_llm_enabled:
             result = await self._llm_classify(query, recent_context=recent_context)
 
         if result is None:
@@ -152,6 +199,60 @@ class QueryClassifier:
             result.suggested_sources = self._get_sources_for_intent(QueryIntent.CONSTRAINT_CHECK)
             result.suggested_top_k = self._get_top_k_for_intent(QueryIntent.CONSTRAINT_CHECK)
         return result
+
+    def _fast_classify(self, query: str) -> QueryAnalysis:
+        """Deterministic System-1 query classification without LLM round-trip."""
+        intent = QueryIntent.GENERAL_QUESTION
+        confidence = 0.65
+        try:
+            from ..core.laya_system1 import LayaSystem1Engine
+
+            routing = LayaSystem1Engine.classify_query_routing(query)
+            intent_map = {
+                "multi_hop": QueryIntent.MULTI_HOP,
+                "temporal": QueryIntent.TEMPORAL_QUERY,
+                "preference": QueryIntent.PREFERENCE_LOOKUP,
+            }
+            intent = intent_map.get(routing.intent, QueryIntent.GENERAL_QUESTION)
+            confidence = float(routing.confidence)
+        except Exception:
+            pass
+
+        entities: list[str] = []
+        seen_low: set[str] = set()
+        try:
+            from ..utils.ner import extract_fast_entities_and_relations
+
+            fast_ents, _ = extract_fast_entities_and_relations(query)
+            for ent in fast_ents:
+                name = (
+                    getattr(ent, "normalized", None) or getattr(ent, "text", None) or str(ent)
+                ).strip()
+                if name and name.lower() not in seen_low:
+                    seen_low.add(name.lower())
+                    entities.append(name)
+        except Exception:
+            pass
+
+        for span in re.findall(r"\b[A-Z][a-zA-Z0-9]{2,}\b", query or ""):
+            low = span.lower()
+            if low in _FAST_ENTITY_STOPWORDS or low in seen_low:
+                continue
+            seen_low.add(low)
+            entities.append(span)
+
+        m_time = _FAST_TIME_REF_RE.search(query or "")
+        time_reference = m_time.group(0).strip() if m_time else None
+
+        return QueryAnalysis(
+            original_query=query,
+            intent=intent,
+            confidence=confidence,
+            entities=entities,
+            time_reference=time_reference,
+            suggested_sources=self._get_sources_for_intent(intent),
+            suggested_top_k=self._get_top_k_for_intent(intent),
+        )
 
     def _apply_constraint_heuristics(self, analysis: QueryAnalysis) -> None:
         query = (analysis.original_query or "").strip().lower()

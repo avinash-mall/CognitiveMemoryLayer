@@ -5,6 +5,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import urlparse
+from weakref import WeakKeyDictionary
 
 import redis.asyncio as redis
 import structlog
@@ -75,6 +76,46 @@ def _attach_pool_metrics(engine: AsyncEngine) -> None:
         DB_POOL_INVALIDATIONS_TOTAL.inc()
 
 
+_ENGINE_DEFAULT_EF_SEARCH: WeakKeyDictionary[Any, int] = WeakKeyDictionary()
+
+
+def get_engine_default_ef_search(bind: Any) -> int | None:
+    """Return session-level default HNSW ef_search configured on an engine, if any."""
+    if bind is None:
+        return None
+    sync_eng = getattr(bind, "sync_engine", bind)
+    try:
+        return _ENGINE_DEFAULT_EF_SEARCH.get(sync_eng)
+    except TypeError:
+        return None
+
+
+def _attach_pgvector_session_defaults(engine: AsyncEngine, ef_search: int) -> None:
+    """Set default HNSW ef_search on new physical PG connections to skip per-query SET LOCAL."""
+    try:
+        from sqlalchemy import event
+    except Exception:
+        return
+
+    ef_val = int(ef_search)
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _on_connect(dbapi_connection, _connection_record) -> None:
+        cur = dbapi_connection.cursor()
+        try:
+            cur.execute(f"SET hnsw.ef_search = {ef_val}")
+        except Exception:
+            pass
+        try:
+            cur.execute("SET hnsw.iterative_scan = 'relaxed_order'")
+        except Exception:
+            pass
+        finally:
+            cur.close()
+
+    _ENGINE_DEFAULT_EF_SEARCH[engine.sync_engine] = ef_val
+
+
 class DatabaseManager:
     """Manager for database connections (explicit lifecycle)."""
 
@@ -106,6 +147,8 @@ class DatabaseManager:
             pool_pre_ping=True,
         )
         _attach_pool_metrics(self.pg_engine)
+        if settings.features.hnsw_ef_search_tuning:
+            _attach_pgvector_session_defaults(self.pg_engine, settings.retrieval.hnsw_ef_search)
         self.pg_session_factory = async_sessionmaker(
             self.pg_engine,
             class_=AsyncSession,

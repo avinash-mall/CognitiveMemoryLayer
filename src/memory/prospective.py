@@ -18,7 +18,7 @@ class ProspectiveTrigger:
 
     condition_cue: str
     implication: str
-    trigger_type: str  # "causal_constraint" | "event_intention" | "temporal_plan"
+    trigger_type: str  # "causal_constraint" | "event_intention" | "temporal_plan" | "goal_commitment" | "value_self_guide"
     confidence: float = 0.72
 
 
@@ -73,6 +73,26 @@ _CAUSAL_IMPLICATION_RULES: list[tuple[re.Pattern[str], str, str, str]] = [
         "Caregiving/household responsibility ({match}): requires pet/family-friendly arrangements and affects travel or schedule flexibility.",
         "event_intention",
     ),
+    # BA10 Goal Commitment -> productivity, learning, habits, self-improvement
+    (
+        re.compile(
+            r"\b(?:signed up for|working toward|goal is to|trying to build a habit|resolved to|learning how to|practicing|saving to buy|committing to|want to get better at|started a course|organizing my)\b([^.!?;]*)",
+            re.IGNORECASE,
+        ),
+        "productivity, learning, courses, habits, progress, self-improvement, routine, tools",
+        "Active personal goal ({match}): ongoing commitment shaping priorities, time allocation, and relevant recommendations.",
+        "goal_commitment",
+    ),
+    # BA10 Value Self-Guide -> priorities, lifestyle, shopping, advice
+    (
+        re.compile(
+            r"\b(?:important to me|core value|i value|prefer (?:simple|durable|repairable|quality|secondhand|handmade|experiences over)|don't care about flashy|prioritize self-care|carving out [^.!?;]*?\btime|believe in|matter(?:s)? more than money|ethical|sustainability|mindful)\b([^.!?;]*)",
+            re.IGNORECASE,
+        ),
+        "shopping, appliances, upgrades, materialism, priorities, lifestyle, boundaries, advice",
+        "Core personal value ({match}): guides decisions, purchases, lifestyle boundaries, and preferred advice.",
+        "value_self_guide",
+    ),
 ]
 
 
@@ -80,7 +100,7 @@ class ProspectiveMemoryEngine:
     """Synthesizes BA10 prospective triggers and resolves prospective hits to parent episodes."""
 
     @classmethod
-    def induce_triggers(cls, text: str, max_count: int = 4) -> list[ProspectiveTrigger]:
+    def induce_triggers(cls, text: str, max_count: int = 6) -> list[ProspectiveTrigger]:
         """Fast System-1 deterministic induction of prospective triggers from text."""
         if not isinstance(text, str) or len(text.strip()) < 10:
             return []
@@ -106,7 +126,7 @@ class ProspectiveMemoryEngine:
         return triggers[:max_count]
 
     @classmethod
-    def induce_implication_strings(cls, text: str, max_count: int = 4) -> list[str]:
+    def induce_implication_strings(cls, text: str, max_count: int = 6) -> list[str]:
         """Return formatted implication strings suitable for prospective embedding records."""
         return [
             f"{t.implication} (Relevant for: {t.condition_cue})"

@@ -197,6 +197,44 @@ class ReadResponse(ReadMemoryResponse):
         return payload if isinstance(payload, dict) else None
 
     @property
+    def reality_monitoring(self) -> dict[str, Any] | None:
+        """Return CA1 Reality Monitoring payload from retrieval_meta, if present."""
+        if not isinstance(self.retrieval_meta, dict):
+            return None
+        payload = self.retrieval_meta.get("reality_monitoring")
+        return payload if isinstance(payload, dict) else None
+
+    @property
+    def procedural_skills(self) -> list[str]:
+        """Return Basal Ganglia procedural skill identifiers from retrieval_meta."""
+        if not isinstance(self.retrieval_meta, dict):
+            return []
+        raw = self.retrieval_meta.get("procedural_skills")
+        if not isinstance(raw, (list, tuple)):
+            return []
+        return [str(x) for x in raw]
+
+    @property
+    def dmn_self_profiles(self) -> list[str]:
+        """Return DMN self-profile cues from retrieval_meta."""
+        if not isinstance(self.retrieval_meta, dict):
+            return []
+        raw = self.retrieval_meta.get("dmn_self_profiles")
+        if not isinstance(raw, (list, tuple)):
+            return []
+        return [str(x) for x in raw]
+
+    @property
+    def preplay_alerts(self) -> list[str]:
+        """Return Hippocampal Forward Preplay alerts from retrieval_meta."""
+        if not isinstance(self.retrieval_meta, dict):
+            return []
+        raw = self.retrieval_meta.get("preplay_alerts")
+        if not isinstance(raw, (list, tuple)):
+            return []
+        return [str(x) for x in raw]
+
+    @property
     def state_transitions(self) -> list[MemoryItem]:
         """Return state-transition memories present in this response."""
         return [m for m in self.memories if m.type == MemoryType.STATE_TRANSITION]

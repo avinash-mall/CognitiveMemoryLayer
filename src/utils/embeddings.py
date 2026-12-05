@@ -2,9 +2,12 @@
 
 import asyncio
 import hashlib
+import json
 import re
+import struct
 import threading
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -313,8 +316,11 @@ class MockEmbeddingClient(EmbeddingClient):
         return [await self.embed(t) for t in texts]
 
 
+_BG_CACHE_TASKS: set[asyncio.Task[Any]] = set()
+
+
 class CachedEmbeddings(EmbeddingClient):
-    """Wrapper that caches embeddings in Redis."""
+    """Wrapper that caches embeddings in process-local LRU + Redis."""
 
     def __init__(
         self,
@@ -325,10 +331,91 @@ class CachedEmbeddings(EmbeddingClient):
         self.client = client
         self.redis = redis_client
         self.ttl = ttl_seconds
+        self._lru: OrderedDict[str, EmbeddingResult] = OrderedDict()
+        self._lru_max: int = 8192
+        self._lru_lock = threading.Lock()
 
     @property
     def dimensions(self) -> int:
         return self.client.dimensions
+
+    @staticmethod
+    def _serialize_cached(result: EmbeddingResult) -> bytes:
+        vec = result.embedding
+        header_json_bytes = json.dumps(
+            {"m": result.model, "d": result.dimensions, "t": result.tokens_used},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return b"CMLF32:" + header_json_bytes + b"\x00" + struct.pack(f"<{len(vec)}f", *vec)
+
+    @staticmethod
+    def _deserialize_cached(raw: bytes | str) -> EmbeddingResult:
+        if isinstance(raw, bytes) and raw.startswith(b"CMLF32:"):
+            payload = raw[7:]
+            sep_idx = payload.find(b"\x00")
+            if sep_idx < 0:
+                raise ValueError("Invalid CMLF32 embedding cache entry")
+            header = json.loads(payload[:sep_idx].decode("utf-8"))
+            vec_bytes = payload[sep_idx + 1 :]
+            if len(vec_bytes) % 4 != 0:
+                raise ValueError("Corrupted CMLF32 float buffer")
+            n = len(vec_bytes) // 4
+            vec = list(struct.unpack(f"<{n}f", vec_bytes)) if n else []
+            return EmbeddingResult(
+                embedding=vec,
+                model=str(header["m"]),
+                dimensions=int(header["d"]),
+                tokens_used=int(header["t"]),
+            )
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        return EmbeddingResult(**json.loads(raw))
+
+    def _lru_get(self, key: str) -> EmbeddingResult | None:
+        with self._lru_lock:
+            res = self._lru.get(key)
+            if res is not None:
+                self._lru.move_to_end(key)
+            return res
+
+    def _lru_put(self, key: str, value: EmbeddingResult) -> None:
+        with self._lru_lock:
+            self._lru[key] = value
+            self._lru.move_to_end(key)
+            while len(self._lru) > self._lru_max:
+                self._lru.popitem(last=False)
+
+    def _lru_put_many(self, items: list[tuple[str, EmbeddingResult]]) -> None:
+        if not items:
+            return
+        with self._lru_lock:
+            for key, value in items:
+                self._lru[key] = value
+                self._lru.move_to_end(key)
+            while len(self._lru) > self._lru_max:
+                self._lru.popitem(last=False)
+
+    async def _redis_setex_bg(self, cache_key: str, result: EmbeddingResult) -> None:
+        try:
+            payload = self._serialize_cached(result)
+            await self.redis.setex(cache_key, self.ttl, payload)
+        except Exception:
+            try:
+                # Fallback for string-only test mocks
+                await self.redis.setex(
+                    cache_key,
+                    self.ttl,
+                    json.dumps(
+                        {
+                            "embedding": result.embedding,
+                            "model": result.model,
+                            "dimensions": result.dimensions,
+                            "tokens_used": result.tokens_used,
+                        }
+                    ),
+                )
+            except Exception:
+                pass
 
     def _cache_key(self, text: str) -> str:
         h = hashlib.sha256(text.encode()).hexdigest()[:32]
@@ -343,55 +430,73 @@ class CachedEmbeddings(EmbeddingClient):
         return f"emb:{model_id}:{self.dimensions}:{h}"
 
     async def embed(self, text: str) -> EmbeddingResult:
-        import json
-
         cache_key = self._cache_key(text)
-        cached = await self.redis.get(cache_key)
-        if cached:
-            data = json.loads(cached)
-            return EmbeddingResult(**data)
+        lru_hit = self._lru_get(cache_key)
+        if lru_hit is not None:
+            return lru_hit
+
+        try:
+            cached = await self.redis.get(cache_key)
+            if cached:
+                res = self._deserialize_cached(cached)
+                self._lru_put(cache_key, res)
+                return res
+        except Exception:
+            pass
+
         result = await self.client.embed(text)
-        await self.redis.setex(
-            cache_key,
-            self.ttl,
-            json.dumps(
-                {
-                    "embedding": result.embedding,
-                    "model": result.model,
-                    "dimensions": result.dimensions,
-                    "tokens_used": result.tokens_used,
-                }
-            ),
-        )
+        self._lru_put(cache_key, result)
+        try:
+            task = asyncio.create_task(self._redis_setex_bg(cache_key, result))
+            _BG_CACHE_TASKS.add(task)
+            task.add_done_callback(_BG_CACHE_TASKS.discard)
+        except RuntimeError:
+            pass
         return result
 
     async def embed_batch(self, texts: list[str]) -> list[EmbeddingResult]:
-        """Batch embed with Redis MGET/pipeline for efficient cache access."""
-        import json
+        """Batch embed with in-process LRU + Redis MGET/pipeline for efficient cache access."""
+        if not texts:
+            return []
 
         cache_keys = [self._cache_key(t) for t in texts]
+        results: list[EmbeddingResult | None] = [None] * len(texts)
+        redis_miss_indices: list[int] = []
 
-        # Batch cache lookup (MGET instead of NxGET)
+        with self._lru_lock:
+            for i, ck in enumerate(cache_keys):
+                hit = self._lru.get(ck)
+                if hit is not None:
+                    self._lru.move_to_end(ck)
+                    results[i] = hit
+                else:
+                    redis_miss_indices.append(i)
+
+        if not redis_miss_indices:
+            return [r for r in results if r is not None]
+
+        # Batch cache lookup (MGET instead of NxGET) only for LRU misses
+        miss_keys = [cache_keys[i] for i in redis_miss_indices]
         try:
-            cached_values = await self.redis.mget(*cache_keys)
+            cached_values = await self.redis.mget(*miss_keys)
         except Exception:
-            # Fallback: no cache
-            cached_values = [None] * len(texts)
+            cached_values = [None] * len(miss_keys)
 
-        results: list[tuple[int, EmbeddingResult | None]] = []
         uncached_texts: list[str] = []
         uncached_indices: list[int] = []
+        lru_to_populate: list[tuple[str, EmbeddingResult]] = []
 
-        for i, cached in enumerate(cached_values):
+        for idx, cached in zip(redis_miss_indices, cached_values, strict=False):
             if cached:
                 try:
-                    results.append((i, EmbeddingResult(**json.loads(cached))))
+                    res = self._deserialize_cached(cached)
+                    results[idx] = res
+                    lru_to_populate.append((cache_keys[idx], res))
                     continue
                 except Exception:
                     pass  # Corrupted cache entry
-            results.append((i, None))
-            uncached_texts.append(texts[i])
-            uncached_indices.append(i)
+            uncached_texts.append(texts[idx])
+            uncached_indices.append(idx)
 
         # Batch compute uncached
         if uncached_texts:
@@ -402,31 +507,25 @@ class CachedEmbeddings(EmbeddingClient):
                     "counts must match"
                 )
 
+            for idx, result in zip(uncached_indices, computed, strict=False):
+                results[idx] = result
+                lru_to_populate.append((cache_keys[idx], result))
+
             # Batch cache store (pipeline instead of NxSETEX)
             try:
                 pipe = self.redis.pipeline()
                 for idx, result in zip(uncached_indices, computed, strict=False):
-                    results[idx] = (idx, result)
                     pipe.setex(
                         cache_keys[idx],
                         self.ttl,
-                        json.dumps(
-                            {
-                                "embedding": result.embedding,
-                                "model": result.model,
-                                "dimensions": result.dimensions,
-                                "tokens_used": result.tokens_used,
-                            }
-                        ),
+                        self._serialize_cached(result),
                     )
                 await pipe.execute()
             except Exception:
-                # Cache write failure — results are still valid
-                for idx, result in zip(uncached_indices, computed, strict=False):
-                    results[idx] = (idx, result)
+                pass  # Cache write failure — results are still valid
 
-        results.sort(key=lambda x: x[0])
-        return [r for _, r in results if r is not None]
+        self._lru_put_many(lru_to_populate)
+        return [r for r in results if r is not None]
 
 
 class BatchingEmbeddingClient(EmbeddingClient):

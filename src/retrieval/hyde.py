@@ -65,11 +65,11 @@ Reply ONLY with comma-separated numbers in order of best match (e.g. `14, 3`), o
 _MULTI_ANGLE_COGNITIVE_PROMPT = """A speaker just made this remark in an ongoing conversation:
 "{query}"
 
-Generate 4 distinct, short memory search queries (4 to 12 words each) to retrieve an EARLIER past conversation turn that implicitly explains or motivates this remark across a semantic gap:
-1. A past mishap, accident, injury, illness, scare, or loss that could have caused this behavior.
-2. Specific physical objects, tools, health/financial/home items, or places tied to that root cause (avoid repeating words from the remark).
-3. A personal rule, boundary, habit change, goal, or value the speaker may have adopted earlier.
-4. A realistic 1-sentence first-person statement the speaker might have said weeks ago.
+Generate 4 distinct, short memory search queries (4 to 12 words each, avoiding words from the remark) to retrieve an EARLIER past conversation turn that implicitly explains or motivates this remark across a semantic gap:
+1. Causal mishap, accident, injury, illness, scare, or past loss tied to physical objects, places, or triggers.
+2. Active goal, learning commitment, resolution, project, or future plan the speaker set earlier.
+3. Core personal value, principle, anti-materialism stance, or self-care boundary the speaker holds.
+4. Ongoing state, lifestyle shift, or habit transition (something the speaker started, stopped, or changed recently).
 
 Return ONLY the 4 search queries, one per line, no numbering or bullets."""
 
@@ -156,14 +156,12 @@ class HyDEGenerator:
         *,
         is_cognitive: bool = False,
         routing_intent: str = "single_hop",
+        max_candidates: int = 36,
     ) -> dict[str, Any]:
         """Kumiho-inspired Stage-2 batched LLM candidate selector + reality-monitoring verdict."""
-        import json
-        import re
-
         if not query or not candidates:
             return {}
-        capped = candidates[:36]
+        capped = candidates[:max_candidates]
         numbered = "\n".join(f"{i + 1}. {c[:240]}" for i, c in enumerate(capped))
         mode_label = "conversational remark" if is_cognitive else f"{routing_intent} question"
         prompt = _JUDGED_DELIVERY_PROMPT.format(
@@ -175,14 +173,9 @@ class HyDEGenerator:
             data = await self._llm.complete_json(prompt, temperature=0.0, max_tokens=320)
             if not isinstance(data, dict):
                 return {}
-        except Exception:
-            try:
-                raw = await self._llm.complete(prompt, temperature=0.0, max_tokens=320)
-                m = re.search(r"\{.*\}", raw or "", re.DOTALL)
-                data = json.loads(m.group(0)) if m else {}
-            except Exception as exc:
-                logger.warning("judged_delivery_eval_failed", error=str(exc))
-                return {}
+        except Exception as exc:
+            logger.warning("judged_delivery_eval_failed", error=str(exc))
+            return {}
 
         raw_sel = data.get("selected") or []
         selected: list[int] = []

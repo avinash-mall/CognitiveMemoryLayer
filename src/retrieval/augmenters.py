@@ -62,6 +62,7 @@ class RetrievalAugmentersMixin:
         memory_types: list[str] | None = None,
         source_session_id: str | None = None,
         namespace: str | None = None,
+        precomputed_hypos: list[str] | None = None,
     ) -> list[list[Any]]:
         """Run Stage-1 multi-angle query reformulation / HyDE across dense, BM25, and PPR."""
         import asyncio
@@ -91,18 +92,21 @@ class RetrievalAugmentersMixin:
                 use_multi_angle = True
 
             hypos: list[str] = []
-            if use_multi_angle and hasattr(self._hyde_generator, "expand_multi_angle_queries"):
-                hypos = await self._hyde_generator.expand_multi_angle_queries(
-                    query,
-                    is_cognitive=is_cognitive,
-                    routing_intent=routing_intent,
-                )
-            if not hypos:
-                if is_cognitive and hasattr(self._hyde_generator, "generate_cognitive_cues"):
-                    hypos = await self._hyde_generator.generate_cognitive_cues(query)
-                else:
-                    hypo = await self._hyde_generator.generate_hypothetical_memory(query)
-                    hypos = [hypo] if hypo else []
+            if precomputed_hypos is not None:
+                hypos = list(precomputed_hypos)
+            else:
+                if use_multi_angle and hasattr(self._hyde_generator, "expand_multi_angle_queries"):
+                    hypos = await self._hyde_generator.expand_multi_angle_queries(
+                        query,
+                        is_cognitive=is_cognitive,
+                        routing_intent=routing_intent,
+                    )
+                if not hypos:
+                    if is_cognitive and hasattr(self._hyde_generator, "generate_cognitive_cues"):
+                        hypos = await self._hyde_generator.generate_cognitive_cues(query)
+                    else:
+                        hypo = await self._hyde_generator.generate_hypothetical_memory(query)
+                        hypos = [hypo] if hypo else []
 
             if not hypos:
                 return []
@@ -153,6 +157,8 @@ class RetrievalAugmentersMixin:
                         context_filter=context_filter,
                         query_embedding=emb,
                         skip_expansion=True,
+                        track_access=False,
+                        skip_contiguity=True,
                     )
                 )
                 if run_bm25:
@@ -273,6 +279,9 @@ class RetrievalAugmentersMixin:
                 plan,
                 context_filter=context_filter,
                 query_embedding=emb.embedding,
+                skip_expansion=True,
+                track_access=False,
+                skip_contiguity=True,
             )
         except Exception as exc:
             _logger.debug("persona_profile_augment_failed", error=str(exc))
@@ -374,7 +383,10 @@ class RetrievalAugmentersMixin:
                 return []
             allowed_types = set(memory_types) if memory_types else None
             now_utc = naive_utc(datetime.now(UTC))
-            records = await store.get_by_ids_batch(uuids)
+            try:
+                records = await store.get_by_ids_batch(uuids, lightweight=True)
+            except TypeError:
+                records = await store.get_by_ids_batch(uuids)
             out: list[RetrievedMemory] = []
             for rec in records:
                 r_status = getattr(rec, "status", "active")
@@ -513,35 +525,56 @@ class RetrievalAugmentersMixin:
         if not seeds:
             return memories
 
+        import asyncio
+
         existing_ids = {str(m.record.id) for m in memories}
         session_cache: dict[str, list[Any]] = {}
         added: list[RetrievedMemory] = []
         window = timedelta(minutes=30)
 
+        pending_windows: dict[str, tuple[str, Any]] = {}
+        for seed_mem in seeds:
+            rec = seed_mem.record
+            ts = rec.timestamp
+            sid = rec.source_session_id
+            if not sid or ts is None:
+                continue
+            sess_key = f"{sid}:{ts.isoformat()[:16]}"
+            if sess_key not in pending_windows:
+                pending_windows[sess_key] = (sid, ts)
+
+        async def _fetch_window(sid: str, ts_val: Any) -> list[Any]:
+            filters = {
+                "source_session_id": sid,
+                "status": "active",
+                "since": ts_val - window,
+                "until": ts_val + window,
+            }
+            try:
+                maybe_coro = scan_fn(tenant_id, filters=filters, limit=200, lightweight=True)
+            except TypeError:
+                maybe_coro = scan_fn(tenant_id, filters=filters, limit=200)
+            if not hasattr(maybe_coro, "__await__"):
+                raise TypeError("scan_fn_not_awaitable")
+            return (await maybe_coro) or []
+
+        window_keys = list(pending_windows.keys())
+        try:
+            fetched_windows = await asyncio.gather(
+                *[_fetch_window(*pending_windows[w_key]) for w_key in window_keys]
+            )
+        except Exception as exc:
+            _logger.debug("post_merge_contiguity_failed", error=str(exc))
+            return memories
+
+        for w_key, rows in zip(window_keys, fetched_windows, strict=True):
+            session_cache[w_key] = rows
+
         for seed_mem in seeds:
             rec = seed_mem.record
             ts = rec.timestamp
             sess_key = f"{rec.source_session_id}:{ts.isoformat()[:16]}"
-            rows = session_cache.get(sess_key)
-            if rows is None:
-                try:
-                    maybe_coro = scan_fn(
-                        tenant_id,
-                        filters={
-                            "source_session_id": rec.source_session_id,
-                            "status": "active",
-                            "since": ts - window,
-                            "until": ts + window,
-                        },
-                        limit=200,
-                    )
-                    if not hasattr(maybe_coro, "__await__"):
-                        return memories
-                    rows = await maybe_coro
-                    session_cache[sess_key] = rows or []
-                except Exception as exc:
-                    _logger.debug("post_merge_contiguity_failed", error=str(exc))
-                    return memories
+            rows = session_cache.get(sess_key) or []
             for nb in _neighbours_of(rec, rows, k):
                 nb_id = str(getattr(nb, "id", ""))
                 if not nb_id or nb_id in existing_ids:

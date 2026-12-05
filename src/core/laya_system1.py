@@ -34,6 +34,28 @@ logger = structlog.get_logger(__name__)
 _COGNITIVE_DIALOGUE_RE = re.compile(
     r"^\s*(?:[A-Z][a-zA-Z0-9_]{0,15}\s*:|User\s*:|Speaker\s*[AB]\s*:)",
 )
+_SELF_REFLECTION_QUESTION_RE = re.compile(
+    r"^\s*(?:do\s+you\s+think\s+i(?:'m|\s+am|\s+was|\s+should|\s+might|\s+can|\s+could|\s+have)?\b|"
+    r"should\s+i\b|would\s+you\s+recommend\s+(?:i|me)\b|"
+    r"am\s+i\s+(?:being|overreacting|too|wrong|crazy)\b|"
+    r"why\s+do\s+i\s+(?:feel|keep|always|never|get|hate|avoid|worry)\b|"
+    r"how\s+(?:do|can|should)\s+i\s+(?:deal|cope|handle|stop|avoid|feel|decide|manage)\b|"
+    r"what\s+should\s+i\b|"
+    r"is\s+it\s+(?:normal|weird|okay|ok|bad|wrong)\s+(?:that|for\s+me|if\s+i)\b|"
+    r"have\s+you\s+ever\s+felt\b)",
+    re.IGNORECASE,
+)
+_FACTUAL_WH_QUESTION_RE = re.compile(
+    r"^\s*(?:when\s+(?:did|was|were|will|has|have|had)\b|"
+    r"what\s+(?:did|was|were|books?|activities|hobbies|places|things|projects|items|"
+    r"countries|events|instruments|sports|movies|songs|pets|awards|classes|workshops|"
+    r"time|date|year|month|kind|type|color|name|job)\b|"
+    r"where\s+(?:did|was|were|has|have|is|are)\b|"
+    r"who\s+(?:did|was|were|is|are|has|have)\b|"
+    r"which\s+|"
+    r"how\s+(?:many|long|much|often|old|far)\b)",
+    re.IGNORECASE,
+)
 _TEMPORAL_QUERY_RE = re.compile(
     r"\b(?:when\s+did|when\s+was|when\s+will|what\s+date|what\s+year|what\s+month|"
     r"what\s+time|how\s+long\s+ago|how\s+many\s+(?:days|weeks|months|years)|"
@@ -43,9 +65,16 @@ _TEMPORAL_QUERY_RE = re.compile(
 _MULTIHOP_QUERY_RE = re.compile(
     r"\b(?:how\s+many\s+times|how\s+many\s+\w+\s+has|how\s+many\s+\w+\s+did|"
     r"list\s+all|all\s+the\s+|both\s+|compare\s+|in\s+common|which\s+authors|"
-    r"what\s+(?:activities|books|hobbies|places|things|projects|items|countries|events|instruments|sports|movies|songs)\b|"
-    r"where\s+has\s+\w+\s+\w+ed\b|where\s+did\s+\w+\s+move\s+from|"
-    r"what\s+else|multiple|altogether|in\s+total)\b",
+    r"what\s+(?:activities|books|hobbies|places|things|projects|items|countries|events|"
+    r"instruments|sports|movies|songs|pets|awards|classes|workshops)"
+    r"(?:\s+(?:does|did|has|have|had)\s+[^?]{1,60}?\b(?:partake(?:\s+in)?|do|done|read|"
+    r"visit(?:ed)?|have|had|play(?:ed)?|attend(?:ed)?|join(?:ed)?|paint(?:ed)?|make|made|"
+    r"collect(?:ed)?|own(?:ed)?|win|won|take|taken)\b)?|"
+    r"where\s+(?:has|have|did)\s+[^?]{1,60}?\b(?:camp(?:ed)?|go|gone|went|been|"
+    r"travel(?:ed|led)?|visit(?:ed)?|live(?:d)?|stay(?:ed)?|move(?:d)?\s+from|"
+    r"hike(?:d)?|volunteer(?:ed)?|work(?:ed)?|stud(?:y|ied))\b|"
+    r"where\s+has\s+\w+\s+\w+(?:ed|en|ne)\b|where\s+did\s+\w+\s+move\s+from|"
+    r"what\s+(?:else|other)|multiple|altogether|in\s+total)\b",
     re.IGNORECASE,
 )
 _COMMON_SENSE_QUERY_RE = re.compile(
@@ -167,8 +196,19 @@ class LayaSystem1Engine:
                 recommended_max_episodes=default_focused,
             )
 
-        # 1. Conversational empathy / Cognitive cue (e.g. "A: I cancelled that restaurant...")
-        if _COGNITIVE_DIALOGUE_RE.match(q) and not q.endswith("?"):
+        # 1. Conversational empathy / Cognitive cue (including ?-ending self-reflection & advice cues)
+        is_dialogue_prefix = bool(_COGNITIVE_DIALOGUE_RE.match(q))
+        body_q = _COGNITIVE_DIALOGUE_RE.sub("", q, count=1).strip() if is_dialogue_prefix else q
+        is_cog_turn = (
+            is_dialogue_prefix
+            and (
+                not body_q.endswith("?")
+                or bool(_SELF_REFLECTION_QUESTION_RE.match(body_q))
+                or not _FACTUAL_WH_QUESTION_RE.match(body_q)
+            )
+        ) or bool(_SELF_REFLECTION_QUESTION_RE.match(q))
+
+        if is_cog_turn:
             return QueryRoutingDecision(
                 intent="cognitive_empathy",
                 needs_wide_context=False,

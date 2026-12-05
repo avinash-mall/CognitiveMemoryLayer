@@ -197,6 +197,7 @@ class AsyncCognitiveMemoryLayer:
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
         namespace: str | None = None,
+        fast_mode: bool = False,
     ) -> ReadResponse:
         """Retrieve memories by query."""
         self._ensure_same_loop()
@@ -210,6 +211,7 @@ class AsyncCognitiveMemoryLayer:
             response_format=response_format,
             user_timezone=user_timezone,
             namespace=namespace,
+            fast_mode=fast_mode,
         )
         return ReadResponse(**(await self._transport.request("POST", "/memory/read", json=body)))
 
@@ -225,6 +227,7 @@ class AsyncCognitiveMemoryLayer:
         until: datetime | None = None,
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
+        fast_mode: bool = False,
     ) -> ReadResponse:
         """Retrieve memories scoped to a specific session id."""
         self._ensure_same_loop()
@@ -237,6 +240,7 @@ class AsyncCognitiveMemoryLayer:
             until=until,
             response_format=response_format,
             user_timezone=user_timezone,
+            fast_mode=fast_mode,
         )
         return ReadResponse(
             **(await self._transport.request("POST", f"/session/{session_id}/read", json=body))
@@ -253,6 +257,7 @@ class AsyncCognitiveMemoryLayer:
         until: datetime | None = None,
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
+        fast_mode: bool = False,
     ) -> ReadResponse:
         """Read with graceful degradation on connection/timeout failure."""
         self._ensure_same_loop()
@@ -266,6 +271,7 @@ class AsyncCognitiveMemoryLayer:
                 until=until,
                 response_format=response_format,
                 user_timezone=user_timezone,
+                fast_mode=fast_mode,
             )
         except ConnectionError:
             logger.warning("CML server unreachable, returning empty context", exc_info=False)
@@ -284,6 +290,7 @@ class AsyncCognitiveMemoryLayer:
         since: datetime | None = None,
         until: datetime | None = None,
         user_timezone: str | None = None,
+        fast_mode: bool = False,
     ) -> AsyncIterator[MemoryItem]:
         """Stream memories incrementally via Server-Sent Events (SSE)."""
         self._ensure_same_loop()
@@ -295,6 +302,7 @@ class AsyncCognitiveMemoryLayer:
             since=since,
             until=until,
             user_timezone=user_timezone,
+            fast_mode=fast_mode,
         )
         async for data in self._transport.stream_sse("/memory/read/stream", json_body=body):
             yield MemoryItem(**data)
@@ -421,6 +429,7 @@ class AsyncCognitiveMemoryLayer:
         until: datetime | None = None,
         user_timezone: str | None = None,
         namespace: str | None = None,
+        fast_mode: bool = False,
     ) -> str:
         """Retrieve memories formatted as an LLM context string."""
         self._ensure_same_loop()
@@ -434,6 +443,7 @@ class AsyncCognitiveMemoryLayer:
             user_timezone=user_timezone,
             namespace=namespace,
             response_format="llm_context",
+            fast_mode=fast_mode,
         )
         return result.context
 
@@ -478,6 +488,7 @@ class AsyncCognitiveMemoryLayer:
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
         namespace: str | None = None,
+        fast_mode: bool = False,
     ) -> ReadResponse:
         """Alias for read(): retrieve memories by query."""
         self._ensure_same_loop()
@@ -491,6 +502,7 @@ class AsyncCognitiveMemoryLayer:
             response_format=response_format,
             user_timezone=user_timezone,
             namespace=namespace,
+            fast_mode=fast_mode,
         )
 
     # ---- Whole-Brain v3.0 operations ----
@@ -684,11 +696,15 @@ class AsyncCognitiveMemoryLayer:
         *,
         max_results: int = 10,
         response_format: Literal["packet", "list", "llm_context"] = "packet",
+        fast_mode: bool = False,
     ) -> list[ReadResponse]:
         """Execute multiple read queries concurrently."""
         self._ensure_same_loop()
         tasks = [
-            self.read(q, max_results=max_results, response_format=response_format) for q in queries
+            self.read(
+                q, max_results=max_results, response_format=response_format, fast_mode=fast_mode
+            )
+            for q in queries
         ]
         return list(await asyncio.gather(*tasks))
 
@@ -1126,6 +1142,7 @@ class AsyncSessionScope:
         until: datetime | None = None,
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
+        fast_mode: bool = False,
     ) -> ReadResponse:
         return await self._parent._read_session(
             self.session_id,
@@ -1137,6 +1154,7 @@ class AsyncSessionScope:
             until=until,
             response_format=response_format,
             user_timezone=user_timezone,
+            fast_mode=fast_mode,
         )
 
     async def turn(

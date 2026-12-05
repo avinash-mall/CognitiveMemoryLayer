@@ -86,8 +86,9 @@ def build_read_body(
     response_format: Literal["packet", "list", "llm_context"] = "packet",
     user_timezone: str | None = None,
     namespace: str | None = None,
+    fast_mode: bool = False,
 ) -> dict[str, Any]:
-    return _dump_request(
+    payload = _dump_request(
         ReadRequest,
         by_alias=True,
         query=query,
@@ -99,7 +100,11 @@ def build_read_body(
         format=response_format,
         user_timezone=user_timezone,
         namespace=namespace,
+        fast_mode=fast_mode,
     )
+    if not fast_mode:
+        payload.pop("fast_mode", None)
+    return payload
 
 
 def build_read_stream_body(
@@ -112,8 +117,9 @@ def build_read_stream_body(
     until: datetime | None = None,
     user_timezone: str | None = None,
     namespace: str | None = None,
+    fast_mode: bool = False,
 ) -> dict[str, Any]:
-    return _dump_request(
+    payload = _dump_request(
         ReadRequest,
         by_alias=True,
         query=query,
@@ -124,7 +130,11 @@ def build_read_stream_body(
         until=until,
         user_timezone=user_timezone,
         namespace=namespace,
+        fast_mode=fast_mode,
     )
+    if not fast_mode:
+        payload.pop("fast_mode", None)
+    return payload
 
 
 def empty_read_response(query: str) -> ReadResponse:

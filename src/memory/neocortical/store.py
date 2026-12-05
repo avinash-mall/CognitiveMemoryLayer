@@ -1,5 +1,6 @@
 """Neocortical store: semantic memory facade (graph + fact store)."""
 
+import inspect
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -300,9 +301,21 @@ class NeocorticalStore:
         tenant_id: str,
         query: str,
         limit: int = 10,
+        namespace: str | None = None,
+        include_superseded: bool = False,
     ) -> list[dict[str, Any]]:
         """Search semantic memory by text. Holistic: tenant-only."""
-        facts = await self.facts.search_facts(tenant_id, query, limit)
+        kwargs: dict[str, Any] = {}
+        try:
+            params = inspect.signature(self.facts.search_facts).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if has_var_kw or "namespace" in params:
+                kwargs["namespace"] = namespace
+            if has_var_kw or "include_superseded" in params:
+                kwargs["include_superseded"] = include_superseded
+        except (TypeError, ValueError):
+            pass
+        facts = await self.facts.search_facts(tenant_id, query, limit, **kwargs)
         return [
             {
                 "type": "fact",
@@ -312,6 +325,8 @@ class NeocorticalStore:
                 "category": f.category.value,
                 "context_tags": list(f.context_tags),
                 "valid_from": f.valid_from,
+                "valid_to": f.valid_to,
+                "is_current": f.is_current,
                 "updated_at": f.updated_at,
                 "created_at": f.created_at,
             }

@@ -13,6 +13,84 @@ from ..utils.similarity import jaccard, word_set
 _STABLE_TYPES = {MemoryType.CONSTRAINT, MemoryType.GOTCHA}
 _STABLE_CONSTRAINT_TYPES = {"value", "policy", "identity", "causal", "gotcha"}
 _SEMI_STABLE_CONSTRAINT_TYPES = {"state", "goal"}
+_MTT_TEMPORAL_TOKENS = frozenset(
+    {
+        "weekend",
+        "weekends",
+        "ago",
+        "yesterday",
+        "morning",
+        "evening",
+        "tonight",
+        "before",
+        "after",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    }
+)
+_MTT_STOPWORDS = frozenset(
+    {
+        "i",
+        "me",
+        "my",
+        "we",
+        "our",
+        "you",
+        "your",
+        "he",
+        "she",
+        "they",
+        "them",
+        "it",
+        "its",
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "but",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "of",
+        "with",
+        "from",
+        "by",
+        "as",
+        "is",
+        "am",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "have",
+        "has",
+        "had",
+        "do",
+        "did",
+        "does",
+        "this",
+        "that",
+        "these",
+        "those",
+        "there",
+        "here",
+        "so",
+        "very",
+        "just",
+        "really",
+        "also",
+    }
+)
 
 
 @dataclass
@@ -43,10 +121,15 @@ class MemoryReranker:
         max_results: int | None = None,
         *,
         ce_temperature: float = 1.0,
+        skip_cross_encoder: bool = False,
     ) -> list[RetrievedMemory]:
         """Rerank memories by combined score, Cross-Encoder discrimination, and diversity."""
         ranked, _ = await self.rerank_with_breakdown(
-            memories, query, max_results=max_results, ce_temperature=ce_temperature
+            memories,
+            query,
+            max_results=max_results,
+            ce_temperature=ce_temperature,
+            skip_cross_encoder=skip_cross_encoder,
         )
         return ranked
 
@@ -57,6 +140,7 @@ class MemoryReranker:
         max_results: int | None = None,
         *,
         ce_temperature: float = 1.0,
+        skip_cross_encoder: bool = False,
     ) -> tuple[list[RetrievedMemory], list[dict[str, Any]]]:
         """Rerank memories and return score breakdowns for explain mode."""
         if not memories:
@@ -71,7 +155,7 @@ class MemoryReranker:
         base_scores = {i: breakdowns[i]["base_score"] for i in breakdowns}
 
         # Prefrontal / Perirhinal Cross-Encoder discrimination over top-64 candidates
-        if query and query.strip():
+        if query and query.strip() and not skip_cross_encoder:
             try:
                 from ..core.config import get_settings
 
@@ -88,9 +172,12 @@ class MemoryReranker:
 
                     from .cross_encoder import get_cross_encoder
 
+                    ce_scorer = get_cross_encoder()
+                    ce_scorer._ensure_loaded()
+                    ce_cap = 40 if ce_scorer.device == "cpu" else 64
                     top_indices = sorted(
                         base_scores.keys(), key=lambda k: base_scores[k], reverse=True
-                    )[:64]
+                    )[:ce_cap]
 
                     def _format_ce_doc(m: RetrievedMemory) -> str:
                         rec = m.record
@@ -102,7 +189,7 @@ class MemoryReranker:
                         )
                         ev_disp = str(
                             meta.get("event_date_display") or meta.get("event_date") or ""
-                        )[:16]
+                        )[:72]
                         date_hdr = ""
                         if said and ev_disp and ev_disp != said:
                             date_hdr = f"[{said}, refers to {ev_disp}] "
@@ -115,7 +202,7 @@ class MemoryReranker:
 
                     pair_texts = [_format_ce_doc(memories[i]) for i in top_indices]
                     ce_scores = await asyncio.to_thread(
-                        get_cross_encoder().score_pairs,
+                        ce_scorer.score_pairs,
                         query,
                         pair_texts,
                         temperature=ce_temperature,
@@ -123,8 +210,13 @@ class MemoryReranker:
                     eff_w = min(0.32, ce_weight)
                     for idx_pos, ce_prob in zip(top_indices, ce_scores, strict=False):
                         mem = memories[idx_pos]
-                        meta = mem.record.metadata or {}
-                        breakdowns[idx_pos]["cross_encoder"] = round(ce_prob, 4)
+                        meta = mem.record.metadata
+                        if not isinstance(meta, dict):
+                            meta = {}
+                            mem.record.metadata = meta
+                        ce_rounded = round(ce_prob, 4)
+                        meta["_ce_score"] = ce_rounded
+                        breakdowns[idx_pos]["cross_encoder"] = ce_rounded
                         blended = (1.0 - eff_w) * base_scores[idx_pos] + eff_w * ce_prob
                         if (
                             meta.get("_proustian_promoted")
@@ -186,27 +278,39 @@ class MemoryReranker:
 
         if gist_words_by_key:
             q_ws = word_set(query) if query else frozenset()
+            q_clean = {tok.strip(".,!?;:\"'()[]{}") for tok in q_ws} - {""}
             for idx, mem in enumerate(memories):
                 fact_key = (mem.record.metadata or {}).get("consolidated_into_fact_key")
                 if fact_key and fact_key in gist_words_by_key:
                     ep_ws = word_sets.get(idx, frozenset())
                     gist_ws = gist_words_by_key[fact_key]
-                    # Multiple-Trace Complementary Shield: if the query asks for specific
-                    # tokens present in the source episode that the gist generalized away,
-                    # soften the demotion so multi-hop/temporal details remain accessible.
-                    unique_detail_hits = q_ws & (ep_ws - gist_ws)
-                    if unique_detail_hits:
-                        penalty = base_scores[idx] * (self.config.consolidated_penalty * 0.25)
+                    # Multiple-Trace Complementary Shield: preserve verbatim source
+                    # episodes carrying query-relevant tokens, temporal/numeric specificity,
+                    # or >=4 extra content tokens omitted by the consolidated gist.
+                    ep_extra = ep_ws - gist_ws
+                    ep_extra_clean = {tok.strip(".,!?;:\"'()[]{}") for tok in ep_extra} - {""}
+                    ep_extra_content = {tok for tok in ep_extra_clean if tok not in _MTT_STOPWORDS}
+                    has_temporal_or_num = any(
+                        any(ch.isdigit() for ch in tok) or tok in _MTT_TEMPORAL_TOKENS
+                        for tok in ep_extra_clean
+                    )
+                    if (
+                        (q_ws & ep_extra)
+                        or (q_clean & ep_extra_clean)
+                        or has_temporal_or_num
+                        or len(ep_extra_content) >= 4
+                    ):
+                        penalty = 0.0
                         breakdowns[idx]["notes"].append("multiple_trace_detail_preserved")
                     else:
                         penalty = base_scores[idx] * self.config.consolidated_penalty
-                    base_scores[idx] -= penalty
-                    breakdowns[idx]["notes"].append("demoted_superseded_by_gist")
+                        base_scores[idx] -= penalty
+                        breakdowns[idx]["notes"].append("demoted_superseded_by_gist")
 
         scored = [(score, memories[idx], idx) for idx, score in base_scores.items()]
 
         scored.sort(key=lambda x: x[0], reverse=True)
-        diverse = self._apply_diversity_with_indices(scored, max_results)
+        diverse = self._apply_diversity_with_indices(scored, max_results, word_sets=word_sets)
 
         ranked_memories: list[RetrievedMemory] = []
         ranked_breakdowns: list[dict[str, Any]] = []
@@ -369,6 +473,7 @@ class MemoryReranker:
         self,
         scored: list[tuple[float, RetrievedMemory, int]],
         max_results: int,
+        word_sets: dict[int, frozenset[str]] | None = None,
     ) -> list[tuple[float, RetrievedMemory, int]]:
         """Apply the same diversity strategy while preserving original indices."""
         if len(scored) <= max_results:
@@ -382,8 +487,13 @@ class MemoryReranker:
                 best_idx = 0
                 best_mmr = float("-inf")
                 for i, (score, mem, idx) in enumerate(candidates):
-                    _ = idx
-                    max_sim = max(jaccard(mem.record.text, s[1].record.text) for s in selected)
+                    if word_sets is not None:
+                        mem_ws = word_sets.get(idx, frozenset())
+                        max_sim = max(
+                            jaccard(mem_ws, word_sets.get(s[2], frozenset())) for s in selected
+                        )
+                    else:
+                        max_sim = max(jaccard(mem.record.text, s[1].record.text) for s in selected)
                     mmr = score - self.config.diversity_threshold * max_sim
                     if mmr > best_mmr:
                         best_mmr = mmr

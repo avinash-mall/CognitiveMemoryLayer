@@ -588,6 +588,7 @@ class HippocampalStore:
         context_filter: list[str] | None = None,
         filters: dict[str, Any] | None = None,
         query_embedding: list[float] | None = None,
+        track_access: bool = True,
     ) -> list[MemoryRecord]:
         if query_embedding is None:
             emb_result = await self.embeddings.embed(query)
@@ -602,11 +603,11 @@ class HippocampalStore:
             filters=filters,
         )
         # Batch update access tracking: atomic increment to avoid lost update (BUG-02)
-        now = datetime.now(UTC)
-        for record in results:
-            record.access_count += 1
-            record.last_accessed_at = now
-        if results:
+        if track_access and results:
+            now = datetime.now(UTC)
+            for record in results:
+                record.access_count += 1
+                record.last_accessed_at = now
             if hasattr(self.store, "increment_access_counts"):
                 await self.store.increment_access_counts([r.id for r in results], now)
             else:

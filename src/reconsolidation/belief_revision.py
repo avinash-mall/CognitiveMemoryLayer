@@ -49,6 +49,14 @@ class BeliefRevisionEngine:
 
     _STABLE_CONSTRAINT_TYPES = frozenset({"value", "policy"})
     _VOLATILE_CONSTRAINT_TYPES = frozenset({"state", "goal"})
+    _EPISODIC_TYPES = frozenset(
+        {
+            MemoryType.EPISODIC_EVENT,
+            MemoryType.CONVERSATION,
+            MemoryType.MESSAGE,
+            MemoryType.OBSERVATION,
+        }
+    )
 
     @staticmethod
     def _extract_constraint_type(record: MemoryRecord) -> str | None:
@@ -148,6 +156,10 @@ class BeliefRevisionEngine:
         now = datetime.now(UTC)
         meta = dict(old_memory.metadata)
         meta["superseded"] = True
+        is_episodic = old_memory.type in self._EPISODIC_TYPES
+        if is_episodic:
+            meta["is_current"] = False
+            meta["superseded_at"] = now.isoformat()
         lineage = meta.get("supersession_lineage", [])
         if not isinstance(lineage, list):
             lineage = []
@@ -160,18 +172,24 @@ class BeliefRevisionEngine:
             }
         )
         meta["supersession_lineage"] = lineage[-5:]
+        update_patch: dict[str, Any] = {
+            "valid_to": now,
+            "status": MemoryStatus.ACTIVE.value if is_episodic else MemoryStatus.ARCHIVED.value,
+            "metadata": meta,
+        }
+        update_reason = (
+            "Bi-temporal supersession - marking historical while keeping episodic trace active"
+            if is_episodic
+            else "Archiving as historical - superseded by newer information"
+        )
         return RevisionPlan(
             strategy=RevisionStrategy.TIME_SLICE,
             operations=[
                 RevisionOperation(
                     op_type=OperationType.UPDATE,
                     target_id=old_memory.id,
-                    patch={
-                        "valid_to": now,
-                        "status": MemoryStatus.ARCHIVED.value,
-                        "metadata": meta,
-                    },
-                    reason="Archiving as historical - superseded by newer information",
+                    patch=update_patch,
+                    reason=update_reason,
                 ),
                 RevisionOperation(
                     op_type=OperationType.ADD,

@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-05
+
+### Added
+
+- **Six Neuro-Computational Whole-Brain Pillars**:
+  - **Multiple Trace Theory (MTT) Verbatim Shield**: preserves raw hippocampal episodic traces from destructive neocortical abstraction loss via CLS stratified slot allocation.
+  - **`BA10` Prospective Goal/Value Indexing (`src/memory/prospective.py`)**: `ProspectiveMemoryEngine` indexes future goal/value intention triggers and surfaces parent-episode ecphory at read time, lifting LoCoMo-Plus `goal` accuracy by `+9.00pp` to **`55.00%`**.
+  - **`vlPFC` Interference Gating**: suppresses competing, superseded, and off-namespace distractors during candidate selection.
+  - **`CA3–PFC` Session-`IOR` Multi-Hop Loop**: Inhibition-of-Return prevents re-visiting already-traversed bridge entities across iterative 2-hop recollection passes.
+  - **Prefrontal Diagnostic Recall-to-Reject (`src/retrieval/reality_monitor.py`)**: verifies missing presuppositions and speaker-attribution evidence prior to answering, lifting LongMemEval-V2 premise abstention to **`64.84%` (`2.37x` over `v3.1`)**.
+  - **Basal Ganglia `ProceduralSkill` Compilation & Bi-Temporal Reconsolidation**: compiles workflow and environment-gotcha skill playbooks from VTA dopaminergic RPE feedback (`/memory/feedback`) while enforcing AGM `valid_to` supersession across vector, BM25, fact, graph, and PPR pathways.
+- **3-Tier Retrieval Latency Optimizations (`fast_mode`, HNSW `iterative_scan`, Embedding Cache & INT8 Cross-Encoder)**:
+  - **`fast_mode=True`**: bypasses heavy LLM expansion/reranking stages to deliver **`211ms` median** read latency (`15.6x` speedup; `1.72s` on 4-subquery 50,896-row Enterprise fan-outs; `2.38s–2.50s` Whole-Brain single-hop/adversarial reads).
+  - **`004_multivariate_tenant_stats` & `pgvector` HNSW `iterative_scan = relaxed_order`**: eliminates planner misestimates on multi-tenant 50,896-row Enterprise haystacks, achieving **`27.4ms`** HNSW search with `0` timeouts.
+  - **L1 LRU + Binary `float32` Redis Embedding Cache**: **`0.025ms`** L1 embedding cache hits with compact binary `float32` Redis serialization.
+  - **INT8 CPU Cross-Encoder (`src/retrieval/cross_encoder.py`)**: **`265ms`** quantized CPU reranking fallback alongside CUDA FP16 true-logit scoring.
+- **`py-cml` `3.2.0` Embedded SQLite Parity (`packages/py-cml`)**:
+  - 100%-feature-equivalent single-file `SQLite + FTS5` + `SQLiteFactStore` + `SQLiteGraphStore` + Bipartite Cortical Hypergraph + formal AGM belief revision + `read(..., fast_mode=...)` + `write_batch()` (`>300 turns/s`) + `consolidate_windowed()` + `simulate()` + `feedback()` with zero server dependencies.
+- **All-Time 100%-Local `qwen4-35b-a3b` (`NVFP4`, `$0.00` API cost) SOTA Benchmarks (`2026-12-05`, `0` errors)**:
+  - **LoCoMo-Plus Whole-Brain (`2,387` samples)** — [`evaluation/results/locomo_plus/locomo_plus_2026-12-05_cml_v3_2_qwen4_35b_a3b_wholebrain_full_2387_summary.json`](evaluation/results/locomo_plus/locomo_plus_2026-12-05_cml_v3_2_qwen4_35b_a3b_wholebrain_full_2387_summary.json): **`72.16%` Overall (`1,722.5 / 2,387`)**, **`75.60%` Factual Avg**, **`79.43%` Single-hop**, **`55.32%` Multi-hop**, `68.54%` Temporal, `52.60%` Common-sense, **`91.26%` Adversarial**, and **`55.11%` Cognitive** (`69.31%` `causal`, `51.00%` `state`, `45.00%` `value`, **`55.00%` `goal` [`+9.00pp`]**; `95.51%` Constraint Surfaced).
+  - **LongMemEval-V2 `small` (`451` questions, `32k` ctx)** — [`evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-05_cml_qwen435ba3b_small_full_451_v32_neuro_summary.json`](evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-05_cml_qwen435ba3b_small_full_451_v32_neuro_summary.json): **`61.86%` Full-Set (`+13.97pp` over `v3.1`)**, `60.68%` Non-Abstention, **`64.84%` Abstention (`2.37x` lift; `71.88%` `procedure-abs`, `63.41%` `dynamic-abs`, `61.82%` `static-abs`)**, **`58.26` LAFS (`+2.50` Pareto Frontier gain)**, **`76.42%` Workflow** (`88.10%` Web / `65.62%` Enterprise), **`65.52%` Gotchas** (`73.33%` Web / `57.14%` Enterprise), `56.69%` Dynamic, `56.61%` Static, `66.25%` Web / `56.87%` Enterprise, at **`12.10s` mean latency** (`10.8s` Web / `13.6s` Enterprise) — surpassing Cloud `AgentRunbook-R` (`58.60%` @ `26.90s`) at `2.22x` lower latency and `$0.00` API cost.
+
+### Changed
+
+- **Documentation Streamlining & Migration**:
+  - Streamlined root `README.md` (`CML v3.2`) to highlight core capabilities, quick-start SDK/Docker usage, and latest `v3.2` evaluation results against external baselines.
+  - Added [`docs/architecture.md`](docs/architecture.md) containing the 8 neuroscience foundations, 4-pathway ecphory architecture, 17 `MemoryType` profiles, module-mapping tables, and academic references.
+  - Added [`docs/evaluations.md`](docs/evaluations.md) preserving historical `v2.1`–`v3.1` benchmark runs, 4-axis cognitive breakdowns, LongMemEval-V2 ability-pillar breakdowns, latency benchmarks, and CLI reproduction commands.
+  - Updated [`docs/usage.md`](docs/usage.md) with prerequisites, model weights/offline mode, `.env` template, `./docker/up.sh` operations, Python SDK & full `curl` examples, and cross-links.
+
 ## [3.1.0] — 2026-12-04
 
 ### Added

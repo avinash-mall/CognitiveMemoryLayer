@@ -7,7 +7,9 @@ Directly powers 'Cognitive', 'Common-Sense', and interpersonal reasoning queries
 
 from __future__ import annotations
 
+import asyncio
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -195,20 +197,115 @@ class ConceptualSelfProfile:
             evidence_count=int(data.get("evidence_count") or 1),
         )
 
-    def format_compact(self) -> str:
-        parts: list[str] = []
+    def format_compact(self, query: str = "") -> str:
+        q_clean = (query or "").strip()
+        if not q_clean:
+            parts: list[str] = []
+            if self.career_identity:
+                parts.append(f"Identity/Background: {'; '.join(self.career_identity[:4])}")
+            if self.traits:
+                parts.append(f"Traits: {', '.join(self.traits[:5])}")
+            if self.values:
+                parts.append(f"Values: {'; '.join(self.values[:4])}")
+            if self.boundaries_fears:
+                parts.append(f"Boundaries/Sensitivities: {'; '.join(self.boundaries_fears[:5])}")
+            if self.goals:
+                parts.append(f"Goals: {'; '.join(self.goals[:4])}")
+            if self.habits:
+                parts.append(f"Habits: {'; '.join(self.habits[:4])}")
+            if not parts:
+                return ""
+            return f"**{self.subject}** — " + " | ".join(parts)
+
+        _stop = frozenset(
+            {
+                "the",
+                "and",
+                "for",
+                "that",
+                "this",
+                "with",
+                "from",
+                "what",
+                "when",
+                "where",
+                "which",
+                "who",
+                "why",
+                "how",
+                "did",
+                "does",
+                "are",
+                "was",
+                "were",
+                "have",
+                "has",
+                "had",
+                "will",
+                "would",
+                "could",
+                "should",
+                "can",
+                "about",
+                "into",
+                "your",
+                "their",
+                "his",
+                "her",
+                "she",
+                "they",
+                "them",
+                "you",
+                "not",
+            }
+        )
+        q_tokens = {w for w in re.findall(r"[a-z0-9]{3,}", q_clean.lower()) if w not in _stop}
+        if not q_tokens:
+            q_tokens = set(re.findall(r"[a-z0-9]+", q_clean.lower()))
+
+        def _overlap(item: str) -> int:
+            item_tokens = {w for w in re.findall(r"[a-z0-9]{3,}", item.lower()) if w not in _stop}
+            if not item_tokens:
+                item_tokens = set(re.findall(r"[a-z0-9]+", item.lower()))
+            return len(q_tokens & item_tokens)
+
+        def _rank(items: list[str]) -> list[str]:
+            return sorted(items, key=_overlap, reverse=True)
+
+        ranked_traits = _rank(self.traits)
+        ranked_values = _rank(self.values)
+        ranked_goals = _rank(self.goals)
+        ranked_habits = _rank(self.habits)
+        ranked_bf = _rank(self.boundaries_fears)
+
+        matched_bf = [x for x in ranked_bf if _overlap(x) > 0]
+        zero_bf = [x for x in ranked_bf if _overlap(x) == 0]
+        selected_bf = (matched_bf + zero_bf[:2])[:5]
+
+        gv_score = max((_overlap(x) for x in (self.goals + self.values)), default=0)
+        bf_score = max((_overlap(x) for x in self.boundaries_fears), default=0)
+
+        parts = []
         if self.career_identity:
             parts.append(f"Identity/Background: {'; '.join(self.career_identity[:4])}")
-        if self.traits:
-            parts.append(f"Traits: {', '.join(self.traits[:5])}")
-        if self.values:
-            parts.append(f"Values: {'; '.join(self.values[:4])}")
-        if self.boundaries_fears:
-            parts.append(f"Boundaries/Sensitivities: {'; '.join(self.boundaries_fears[:5])}")
-        if self.goals:
-            parts.append(f"Goals: {'; '.join(self.goals[:4])}")
-        if self.habits:
-            parts.append(f"Habits: {'; '.join(self.habits[:4])}")
+        if ranked_traits:
+            parts.append(f"Traits: {', '.join(ranked_traits[:5])}")
+        if gv_score > bf_score:
+            if ranked_goals:
+                parts.append(f"Goals: {'; '.join(ranked_goals[:4])}")
+            if ranked_values:
+                parts.append(f"Values: {'; '.join(ranked_values[:4])}")
+            if selected_bf:
+                parts.append(f"Boundaries/Sensitivities: {'; '.join(selected_bf)}")
+        else:
+            if ranked_values:
+                parts.append(f"Values: {'; '.join(ranked_values[:4])}")
+            if selected_bf:
+                parts.append(f"Boundaries/Sensitivities: {'; '.join(selected_bf)}")
+            if ranked_goals:
+                parts.append(f"Goals: {'; '.join(ranked_goals[:4])}")
+        if ranked_habits:
+            parts.append(f"Habits: {'; '.join(ranked_habits[:4])}")
         if not parts:
             return ""
         return f"**{self.subject}** — " + " | ".join(parts)
@@ -226,42 +323,46 @@ class PersistentDMNStore:
         self.sqlite_store = sqlite_store
         self._cache: dict[str, dict[str, ConceptualSelfProfile]] = {}
         self._hydrated: set[str] = set()
+        self._hydrate_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def _ensure_hydrated(self, tenant_id: str) -> dict[str, ConceptualSelfProfile]:
         if tenant_id in self._hydrated:
             return self._cache.setdefault(tenant_id, {})
-        self._hydrated.add(tenant_id)
-        bucket = self._cache.setdefault(tenant_id, {})
+        async with self._hydrate_locks[tenant_id]:
+            if tenant_id in self._hydrated:
+                return self._cache.setdefault(tenant_id, {})
+            bucket = self._cache.setdefault(tenant_id, {})
 
-        if self.pg_session_factory is not None:
-            try:
-                from sqlalchemy import select
+            if self.pg_session_factory is not None:
+                try:
+                    from sqlalchemy import select
 
-                from ..storage.models import DMNSelfProfileModel
+                    from ..storage.models import DMNSelfProfileModel
 
-                async with self.pg_session_factory() as session:
-                    res = await session.execute(
-                        select(DMNSelfProfileModel).where(
-                            DMNSelfProfileModel.tenant_id == tenant_id
+                    async with self.pg_session_factory() as session:
+                        res = await session.execute(
+                            select(DMNSelfProfileModel).where(
+                                DMNSelfProfileModel.tenant_id == tenant_id
+                            )
                         )
-                    )
-                    for row in res.scalars().all():
-                        prof = ConceptualSelfProfile.from_dict(
-                            row.subject, dict(row.profile_json or {})
-                        )
-                        prof.evidence_count = int(row.evidence_count or 1)
-                        bucket[row.subject.lower()] = prof
-            except Exception:
-                pass
+                        for row in res.scalars().all():
+                            prof = ConceptualSelfProfile.from_dict(
+                                row.subject, dict(row.profile_json or {})
+                            )
+                            prof.evidence_count = int(row.evidence_count or 1)
+                            bucket[row.subject.lower()] = prof
+                except Exception:
+                    pass
 
-        if self.sqlite_store is not None and hasattr(self.sqlite_store, "load_dmn_profiles"):
-            try:
-                loaded = await self.sqlite_store.load_dmn_profiles(tenant_id)
-                for subj, data in loaded.items():
-                    bucket[subj.lower()] = ConceptualSelfProfile.from_dict(subj, data)
-            except Exception:
-                pass
+            if self.sqlite_store is not None and hasattr(self.sqlite_store, "load_dmn_profiles"):
+                try:
+                    loaded = await self.sqlite_store.load_dmn_profiles(tenant_id)
+                    for subj, data in loaded.items():
+                        bucket[subj.lower()] = ConceptualSelfProfile.from_dict(subj, data)
+                except Exception:
+                    pass
 
+            self._hydrated.add(tenant_id)
         return bucket
 
     async def apply_deltas(self, tenant_id: str, deltas: list[dict[str, Any]]) -> int:
@@ -343,5 +444,5 @@ class PersistentDMNStore:
             if key in q_low or any(part in q_low for part in key.split() if len(part) >= 3)
         ]
         selected = matched if matched else list(bucket.values())[:3]
-        lines = [prof.format_compact() for prof in selected[:3]]
+        lines = [prof.format_compact(query=query) for prof in selected[:3]]
         return [ln for ln in lines if ln]

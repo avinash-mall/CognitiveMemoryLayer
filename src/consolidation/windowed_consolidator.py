@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -34,6 +35,7 @@ from ..utils.logging_config import get_logger
 logger = get_logger(__name__)
 
 _PROMPT_VERSION = "v3.1-exhaustive-conway-hypergraph-1"
+_PROMPT_VERSION_V32 = "v3.2-exhaustive-conway-hypergraph-1"
 
 _SINGLETON_PREDICATES = frozenset(
     {
@@ -85,6 +87,17 @@ Return ONLY valid JSON matching this exact schema (no markdown fences):
     {{"speaker": "Name", "traits": [], "values": [], "boundaries_fears": [], "goals": [], "habits": [], "career_identity": []}}
   ]
 }}"""
+
+_WINDOW_CONSOLIDATION_PROMPT_V32 = _WINDOW_CONSOLIDATION_PROMPT.replace(
+    "4. Extract up to 6 N-ary hyperedges linking multi-entity events/states, and up to 6 proustian_pointers for ANY past mishap, scare, injury, allergy, regret, boundary, habit change, goal, or value — writing 3-5 short future search scenarios (3-10 words each, ZERO word overlap with the original turn) where that hidden past experience would matter later.",
+    '4. Extract up to 6 N-ary hyperedges linking multi-entity events/states, and up to 6 proustian_pointers for ANY past mishap, scare, injury, allergy, regret, boundary, habit change, explicit personal goal commitment (constraint_type="goal"), or personal value/self-guide (constraint_type="value") — writing 3-5 short future search scenarios (3-10 words each, ZERO word overlap with the original turn) where that hidden past experience, goal, or value would matter later.',
+)
+
+
+def _active_prompt() -> tuple[str, str]:
+    if os.environ.get("CML_PROMPT_V32") == "1":
+        return (_PROMPT_VERSION_V32, _WINDOW_CONSOLIDATION_PROMPT_V32)
+    return (_PROMPT_VERSION, _WINDOW_CONSOLIDATION_PROMPT)
 
 
 class _WindowExtractionCache:
@@ -199,6 +212,7 @@ class WindowedMicroSleepConsolidator:
         dmn_store: PersistentDMNStore | None = None,
         window_size: int = 18,
         max_concurrency: int = 6,
+        procedural_engine: Any | None = None,
     ) -> None:
         self.episodic_store = episodic_store
         self.neocortical_store = neocortical_store
@@ -206,6 +220,7 @@ class WindowedMicroSleepConsolidator:
         self.llm_client = llm_client
         self.window_size = max(4, window_size)
         self.max_concurrency = max(1, max_concurrency)
+        self.procedural_engine = procedural_engine
         if dmn_store is not None:
             self.dmn_store = dmn_store
         else:
@@ -259,6 +274,66 @@ class WindowedMicroSleepConsolidator:
         ):
             return "state"
         return "causal"
+
+    @staticmethod
+    def _build_proustian_pointer_record(
+        *,
+        tenant_id: str,
+        parent_ep: MemoryRecord,
+        speaker: str,
+        lesson: str,
+        scenarios: list[str],
+        p_axis: str,
+    ) -> tuple[str, MemoryRecordCreate]:
+        cue_text = (
+            f"[Proustian Cue -> {speaker or 'Speaker'}] {lesson}. "
+            f"Triggered by: {'; '.join(scenarios[:5])}"
+        ).strip()
+        ptr_key = f"proustian:{parent_ep.id}:{hashlib.md5(cue_text.encode()).hexdigest()[:10]}"
+        parent_meta = parent_ep.metadata or {}
+        rec_create = MemoryRecordCreate(
+            tenant_id=tenant_id,
+            context_tags=list(parent_ep.context_tags or ["conversation"]),
+            source_session_id=parent_ep.source_session_id,
+            namespace=parent_ep.namespace,
+            type=MemoryType.CONSTRAINT,
+            text=cue_text,
+            key=ptr_key[:190],
+            timestamp=parent_ep.timestamp,
+            confidence=0.85,
+            importance=0.82,
+            decay_rate=0.0,
+            entities=[EntityMention(text=speaker, normalized=speaker, entity_type="PERSON")]
+            if speaker
+            else [],
+            metadata={
+                "proustian_cue_pointer": True,
+                "is_prospective_index": True,
+                "parent_episode_id": str(parent_ep.id),
+                "prospective_scenarios": scenarios[:5],
+                "speaker": speaker,
+                **(
+                    {
+                        "trajectory_id": str(parent_meta["trajectory_id"]),
+                        "state_index": int(parent_meta.get("state_index", -1)),
+                        "lme_kind": str(parent_meta.get("lme_kind", "state")),
+                    }
+                    if parent_meta.get("trajectory_id")
+                    else {}
+                ),
+                "constraints": [
+                    {
+                        "constraint_type": p_axis,
+                        "provenance": [str(parent_ep.id)],
+                    }
+                ],
+            },
+            provenance=Provenance(
+                source=MemorySource.AGENT_INFERRED,
+                evidence_refs=[str(parent_ep.id)],
+            ),
+        )
+        return cue_text, rec_create
 
     @staticmethod
     def _is_verbatim_unconsolidated(rec: MemoryRecord) -> bool:
@@ -373,15 +448,14 @@ class WindowedMicroSleepConsolidator:
 
         window_blob = "\n".join(lines)
         model_id = str(getattr(self.llm_client, "model", "llm"))
-        cache_key = hashlib.sha256(
-            f"{_PROMPT_VERSION}:{model_id}:{window_blob}".encode()
-        ).hexdigest()
+        prompt_ver, prompt_tpl = _active_prompt()
+        cache_key = hashlib.sha256(f"{prompt_ver}:{model_id}:{window_blob}".encode()).hexdigest()
 
         cached = _CACHE_SINGLETON.get(cache_key)
         if cached is not None:
             return cached
 
-        prompt = _WINDOW_CONSOLIDATION_PROMPT.format(window_text=window_blob)
+        prompt = prompt_tpl.format(window_text=window_blob)
         for attempt in range(2):
             try:
                 raw = await self.llm_client.complete(
@@ -434,7 +508,18 @@ class WindowedMicroSleepConsolidator:
             and str(r.id) not in already_covered
             and int((r.metadata or {}).get("window_index", 0) or 0) == 0
         ]
+        unconsolidated_all = [
+            r
+            for r in scanned
+            if not (r.metadata or {}).get("window_consolidated")
+            and not (r.metadata or {}).get("consolidated")
+        ]
         if not verbatim:
+            skills_count = 0
+            if self.procedural_engine is not None and unconsolidated_all:
+                skills_count = await self.procedural_engine.compile_from_records(
+                    tenant_id, unconsolidated_all
+                )
             return {
                 "windows_processed": 0,
                 "episodes_consolidated": 0,
@@ -443,6 +528,7 @@ class WindowedMicroSleepConsolidator:
                 "proustian_pointers_stored": 0,
                 "chapters_stored": 0,
                 "dmn_profiles_updated": 0,
+                "procedural_skills": skills_count,
             }
 
         ordered = self._sort_episodes_chronologically(verbatim)
@@ -479,7 +565,7 @@ class WindowedMicroSleepConsolidator:
         extracted_pairs = await asyncio.gather(*[_run_extract(w) for w in windows])
 
         facts_count = 0
-        pending_facts: list[tuple[str, str, list[str]]] = []
+        pending_facts: list[tuple[str, str, list[str], datetime | None]] = []
         engrams_to_store: list[HyperedgeEngram] = []
         all_dmn_deltas: list[dict[str, Any]] = []
         new_records_pending_embed: list[tuple[str, MemoryRecordCreate]] = []
@@ -526,6 +612,7 @@ class WindowedMicroSleepConsolidator:
                     for i in (fitem.get("turn_indices") or [])
                     if isinstance(i, int) and 0 <= i < len(win)
                 ]
+                anchor_rec = win[t_indices[0]] if t_indices else win[0]
                 ev_ids = [str(win[i].id) for i in t_indices] or [str(win[0].id)]
                 ev_disp = str(fitem.get("event_date_display") or "").strip()
                 val_core = str(val).strip()
@@ -536,9 +623,23 @@ class WindowedMicroSleepConsolidator:
                 if pred_slug in _SINGLETON_PREDICATES:
                     key = f"{subj.lower()}:{cat_raw}:{pred_slug}"
                 else:
-                    val_hash = hashlib.md5(val_core.lower().encode()).hexdigest()[:6]
+                    # Dentate Gyrus (DG) episode orthogonalization: salt by session/date so
+                    # recurring events across distinct sessions do not overwrite one another.
+                    session_tag = str(
+                        anchor_rec.source_session_id
+                        or (anchor_rec.metadata or {}).get("session_idx", "")
+                    ).strip()
+                    ev_date_tag = ev_disp or (
+                        anchor_rec.timestamp.strftime("%Y-%m-%d")
+                        if hasattr(anchor_rec.timestamp, "strftime")
+                        else ""
+                    )
+                    val_hash = hashlib.md5(
+                        f"{val_core.lower()}|{session_tag}|{ev_date_tag}".encode()
+                    ).hexdigest()[:6]
                     key = f"{subj.lower()}:{cat_raw}:{pred_slug}_{val_hash}"
-                pending_facts.append((key[:190], val_str, ev_ids))
+                source_ts = anchor_rec.timestamp if hasattr(anchor_rec, "timestamp") else None
+                pending_facts.append((key[:190], val_str, ev_ids, source_ts))
 
             # 3. Hyperedges -> CorticalHypergraphEngine
             for hitem in payload.get("hyperedges") or []:
@@ -580,6 +681,7 @@ class WindowedMicroSleepConsolidator:
                 )
 
             # 4. Grounded Proustian Cue Pointers -> point directly to parent verbatim episode ID
+            covered_pointer_turns: set[int] = set()
             for pitem in payload.get("proustian_pointers") or []:
                 if not isinstance(pitem, dict):
                     continue
@@ -598,66 +700,42 @@ class WindowedMicroSleepConsolidator:
                 ).strip()
                 if not lesson and not scenarios:
                     continue
+                covered_pointer_turns.add(t_idx)
                 raw_axis = str(pitem.get("constraint_type") or "").strip().lower()
                 p_axis = (
                     raw_axis
                     if raw_axis in ("causal", "state", "goal", "value")
                     else self._classify_proustian_axis(lesson, parent_ep.text or "")
                 )
-                cue_text = (
-                    f"[Proustian Cue -> {spk or 'Speaker'}] {lesson}. "
-                    f"Triggered by: {'; '.join(scenarios[:5])}"
-                ).strip()
-                ptr_key = (
-                    f"proustian:{parent_ep.id}:{hashlib.md5(cue_text.encode()).hexdigest()[:10]}"
-                )
-                rec_create = MemoryRecordCreate(
+                cue_text, rec_create = self._build_proustian_pointer_record(
                     tenant_id=tenant_id,
-                    context_tags=list(parent_ep.context_tags or ["conversation"]),
-                    source_session_id=parent_ep.source_session_id,
-                    namespace=parent_ep.namespace,
-                    type=MemoryType.CONSTRAINT,
-                    text=cue_text,
-                    key=ptr_key[:190],
-                    timestamp=parent_ep.timestamp,
-                    confidence=0.85,
-                    importance=0.82,
-                    decay_rate=0.0,
-                    entities=[EntityMention(text=spk, normalized=spk, entity_type="PERSON")]
-                    if spk
-                    else [],
-                    metadata={
-                        "proustian_cue_pointer": True,
-                        "is_prospective_index": True,
-                        "parent_episode_id": str(parent_ep.id),
-                        "prospective_scenarios": scenarios[:5],
-                        "speaker": spk,
-                        **(
-                            {
-                                "trajectory_id": str((parent_ep.metadata or {})["trajectory_id"]),
-                                "state_index": int(
-                                    (parent_ep.metadata or {}).get("state_index", -1)
-                                ),
-                                "lme_kind": str(
-                                    (parent_ep.metadata or {}).get("lme_kind", "state")
-                                ),
-                            }
-                            if (parent_ep.metadata or {}).get("trajectory_id")
-                            else {}
-                        ),
-                        "constraints": [
-                            {
-                                "constraint_type": p_axis,
-                                "provenance": [str(parent_ep.id)],
-                            }
-                        ],
-                    },
-                    provenance=Provenance(
-                        source=MemorySource.AGENT_INFERRED,
-                        evidence_refs=[str(parent_ep.id)],
-                    ),
+                    parent_ep=parent_ep,
+                    speaker=spk,
+                    lesson=lesson,
+                    scenarios=scenarios,
+                    p_axis=p_axis,
                 )
                 new_records_pending_embed.append((cue_text, rec_create))
+
+            # Supplementary BA10 Prospective goals & values on turns not covered by an LLM pointer
+            for idx, rec in enumerate(win):
+                if idx in covered_pointer_turns:
+                    continue
+                triggers = ProspectiveMemoryEngine.induce_triggers(rec.text or "")
+                for trig in triggers:
+                    if trig.trigger_type not in ("goal_commitment", "value_self_guide"):
+                        continue
+                    p_axis = "goal" if trig.trigger_type == "goal_commitment" else "value"
+                    spk = str((rec.metadata or {}).get("speaker") or "").strip()
+                    cue_text, rec_create = self._build_proustian_pointer_record(
+                        tenant_id=tenant_id,
+                        parent_ep=rec,
+                        speaker=spk,
+                        lesson=trig.implication,
+                        scenarios=[trig.condition_cue],
+                        p_axis=p_axis,
+                    )
+                    new_records_pending_embed.append((cue_text, rec_create))
 
             # 5. Conway Tier-2 Autobiographical Chapter Gist
             gist = payload.get("chapter_gist")
@@ -725,28 +803,71 @@ class WindowedMicroSleepConsolidator:
                 if isinstance(pdelta, dict):
                     all_dmn_deltas.append(pdelta)
 
-        # Batch-store Neocortical facts in micro-batches of 16
+        # Bi-temporal chronological Neocortical fact storage:
+        # Group by key, deduplicate consecutive identical values, sort chronologically by source_ts,
+        # and store multi-version chains sequentially while batching independent keys concurrently.
         if pending_facts:
-            dedup_facts = {k: (k, v, ev) for k, v, ev in pending_facts}
-            fact_items = list(dedup_facts.values())
+
+            def _ts_sort_key(dt: datetime | None) -> float:
+                if dt is None or not hasattr(dt, "timestamp"):
+                    return 0.0
+                if dt.tzinfo is None:
+                    return dt.replace(tzinfo=UTC).timestamp()
+                return dt.timestamp()
+
+            by_key: dict[str, list[tuple[str, str, list[str], datetime | None]]] = {}
+            for fk, fv, fev, fts in pending_facts:
+                by_key.setdefault(fk, []).append((fk, fv, fev, fts))
+
+            key_chains: list[list[tuple[str, str, list[str], datetime | None]]] = []
+            for entries in by_key.values():
+                entries_sorted = sorted(entries, key=lambda item: _ts_sort_key(item[3]))
+                dedup_chain: list[tuple[str, str, list[str], datetime | None]] = []
+                for fk, fv, fev, fts in entries_sorted:
+                    if dedup_chain and dedup_chain[-1][1] == fv:
+                        prev_fk, prev_fv, prev_ev, prev_ts = dedup_chain[-1]
+                        merged_ev = list(dict.fromkeys([*prev_ev, *fev]))
+                        dedup_chain[-1] = (prev_fk, prev_fv, merged_ev, prev_ts)
+                    else:
+                        dedup_chain.append((fk, fv, fev, fts))
+                key_chains.append(dedup_chain)
+
             ns_tags = [f"ns:{namespace}"] if namespace else None
-            for f_start in range(0, len(fact_items), 16):
-                chunk_f = fact_items[f_start : f_start + 16]
+            accepts_valid_from = True
+            try:
+                sf_params = inspect.signature(self.neocortical_store.store_fact).parameters
+                accepts_valid_from = "valid_from" in sf_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sf_params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_valid_from = True
+
+            async def _store_chain(
+                chain: list[tuple[str, str, list[str], datetime | None]],
+            ) -> int:
+                stored = 0
+                for fk, fv, fev, fts in chain:
+                    sf_kwargs: dict[str, Any] = {
+                        "tenant_id": tenant_id,
+                        "key": fk,
+                        "value": fv,
+                        "confidence": 0.86,
+                        "evidence_ids": fev,
+                        "context_tags": ns_tags,
+                    }
+                    if accepts_valid_from:
+                        sf_kwargs["valid_from"] = fts
+                    await self.neocortical_store.store_fact(**sf_kwargs)
+                    stored += 1
+                return stored
+
+            for c_start in range(0, len(key_chains), 16):
+                chunk_chains = key_chains[c_start : c_start + 16]
                 f_res = await asyncio.gather(
-                    *[
-                        self.neocortical_store.store_fact(
-                            tenant_id=tenant_id,
-                            key=fk,
-                            value=fv,
-                            confidence=0.86,
-                            evidence_ids=fev,
-                            context_tags=ns_tags,
-                        )
-                        for fk, fv, fev in chunk_f
-                    ],
+                    *[_store_chain(ch) for ch in chunk_chains],
                     return_exceptions=True,
                 )
-                facts_count += sum(1 for r in f_res if not isinstance(r, BaseException))
+                facts_count += sum(r for r in f_res if isinstance(r, int))
 
         # Batch-embed all Proustian Cue Pointers + Conway Chapter Gists in chunks of 64
         proustian_stored = 0
@@ -784,6 +905,12 @@ class WindowedMicroSleepConsolidator:
 
         dmn_updated = await self.dmn_store.apply_deltas(tenant_id, all_dmn_deltas)
 
+        skills_count = 0
+        if self.procedural_engine is not None:
+            skills_count = await self.procedural_engine.compile_from_records(
+                tenant_id, unconsolidated_all
+            )
+
         for ep_id, patch in episode_patches:
             try:
                 await self.episodic_store.update(ep_id, patch, increment_version=False)
@@ -798,4 +925,5 @@ class WindowedMicroSleepConsolidator:
             "proustian_pointers_stored": proustian_stored,
             "chapters_stored": chapters_stored,
             "dmn_profiles_updated": dmn_updated,
+            "procedural_skills": skills_count,
         }

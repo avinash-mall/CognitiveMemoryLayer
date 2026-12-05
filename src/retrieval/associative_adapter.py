@@ -59,7 +59,8 @@ class AssociativeResidualAdapter:
         self.proj_b: np.ndarray | None = None  # (rank, D)
         # (tenant_id, namespace_or_empty) -> (timestamp, cue_matrix (N,D), parent_matrix (N,D), parent_ids)
         self._bridge_cache: dict[
-            tuple[str, str], tuple[float, np.ndarray, np.ndarray, list[str]]
+            tuple[str, str],
+            tuple[float, np.ndarray | None, np.ndarray | None, list[str]],
         ] = {}
 
     @property
@@ -159,7 +160,7 @@ class AssociativeResidualAdapter:
         if not callable(scan_fn) or not callable(get_batch_fn):
             return None, None, []
 
-        filters: dict[str, Any] = {"status": "active"}
+        filters: dict[str, Any] = {"status": "active", "pointer_only": True}
         if namespace:
             filters["namespace"] = namespace
 
@@ -191,6 +192,7 @@ class AssociativeResidualAdapter:
                     continue
 
         if not cue_pairs or not parent_uuids:
+            self._bridge_cache[cache_key] = (now, None, None, [])
             return None, None, []
 
         try:
@@ -224,6 +226,7 @@ class AssociativeResidualAdapter:
             pid_list.append(pid_str)
 
         if not c_list:
+            self._bridge_cache[cache_key] = (now, None, None, [])
             return None, None, []
 
         c_mat = _l2_normalize_rows(np.asarray(c_list, dtype=np.float32))

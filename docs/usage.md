@@ -1,8 +1,10 @@
 # CML Usage Documentation
 
-Last verified: 2026-12-04
+Last verified: 2026-12-05
 
-This document is the canonical server-side usage guide for Cognitive Memory Layer (CML v3.1). It is aligned to the current implementation in `src/` and `py-cml` `3.1.0`.
+> **Related Docs:** [README](../README.md) · [Architecture & Neuroscience](./architecture.md) · [Evaluations & Benchmarks](./evaluations.md) · [Architecture State](./STATE.md)
+
+This document is the canonical server-side usage, installation, and API guide for Cognitive Memory Layer (CML v3.2). It is aligned to the current implementation in `src/` and `py-cml` `3.2.0`.
 
 ## Overview
 
@@ -140,18 +142,20 @@ Important tenancy rule:
 
 ### Memory endpoints
 
-- `POST /memory/write`
-- `POST /memory/write_batch`
-- `POST /memory/turn`
-- `POST /memory/read`
-- `POST /memory/read/stream` (SSE)
-- `POST /memory/update`
-- `POST /memory/forget`
-- `POST /memory/consolidate_windowed`
-- `POST /memory/feedback`
-- `POST /memory/simulate`
-- `GET /memory/stats`
-- `DELETE /memory/all` (admin only)
+| Endpoint | Brain Subsystem | Purpose |
+| :--- | :--- | :--- |
+| `POST /memory/write` | Hippocampus + Dentate Gyrus + Perirhinal + Time Cells | Store text & optional `media` descriptors with dense + `tsvector` indexing |
+| `POST /memory/write_batch` | System-1 Batch Encoder + CREB WriteGate | High-throughput (`>300 turns/s`) batch ingestion with optional `X-Eval-Mode: true` auditing |
+| `POST /memory/turn` | Working Memory + Read + Write + Reconsolidation | Seamless conversational turn handler (`user_message` + `assistant_response`) |
+| `POST /memory/read` | 4-Pathway Ecphory + Cross-Encoder + ACC + CA1 | Reconstruct `MemoryPacket` with timeline deltas, reality-monitor alerts & ActiveCML payload |
+| `POST /memory/read/stream` | Streaming Ecphory | Server-Sent Events (SSE) stream of read items and final metadata |
+| `POST /memory/update` | Reconsolidation & Lineage | Update existing memory fields or validity bounds |
+| `POST /memory/forget` | Rac1/Cofilin Active Pruning | Trigger targeted or policy-based forgetting / archiving |
+| `POST /memory/consolidate_windowed` | Micro-Sleep + Cortical Hypergraph + Conway SMS | Distill dialogue windows into facts, N-ary hyperedges, Proustian cues, gists & DMN profiles |
+| `POST /memory/feedback` | Basal Ganglia + VTA Dopaminergic RPE | Apply reward `[-1.0, +1.0]` to update synaptic weights, labile state & procedural skills |
+| `POST /memory/simulate` | Hippocampal Forward Preplay | Counterfactual verification against constraints, DMN profiles & procedural pitfalls |
+| `GET /memory/stats` | Storage Telemetry | Per-tenant memory, semantic fact, and status summary |
+| `DELETE /memory/all` | Admin Purge | Delete all memories for the target tenant (admin only) |
 
 ### Session convenience endpoints
 
@@ -203,9 +207,9 @@ Security behavior:
   `sweeps_run`, `tasks_enqueued`, `consolidations_run` and `pending_tasks`. Counts rather
   than config, because the scheduler previously had no caller and reading the
   configuration would have said it was enabled.
-- `ReadMemoryRequest.max_results` max is `50`; optional `namespace` strictly isolates retrieval across episodic vectors, BM25, graph, and semantic facts (`read()`, `read_stream()`, `get_context()`, `search()`, and `NamespacedClient` forward `namespace`).
+- `ReadMemoryRequest.max_results` max is `50`; optional `namespace` strictly isolates retrieval across episodic vectors, BM25, graph, and semantic facts (`read()`, `read_stream()`, `get_context()`, `search()`, and `NamespacedClient` forward `namespace`). Optional `fast_mode=True` bypasses heavy LLM expansion/reranking for sub-`250ms` median reads (`211ms` median).
 - `ReadMemoryRequest.format` supports `packet`, `list`, and `llm_context`.
-- `ReadMemoryResponse` includes optional `retrieval_meta` (including `working_memory`, `associative_adapter`, `neuromodulation`, and `llm_grounding`). In `py-cml` `3.1.0`, `ReadResponse` exposes `result.working_memory`, `result.state_transitions` (`MemoryType.STATE_TRANSITION`), `result.gotchas` (`MemoryType.GOTCHA`), and `result.format_invariant_constraints(header=...)` (rendering `[Causal]`, `[State]`, `[Goal]`, `[Value]`, `[Policy]`, `[Gotcha]`).
+- `ReadMemoryResponse` includes optional `retrieval_meta` (including `working_memory`, `associative_adapter`, `neuromodulation`, and `llm_grounding`). In `py-cml` `3.2.0`, `ReadResponse` exposes `result.working_memory`, `result.state_transitions` (`MemoryType.STATE_TRANSITION`), `result.gotchas` (`MemoryType.GOTCHA`), and `result.format_invariant_constraints(header=...)` (rendering `[Causal]`, `[State]`, `[Goal]`, `[Value]`, `[Policy]`, `[Gotcha]`).
 - `WriteBatchTurn` (`POST /memory/write_batch` / `memory.write_batch()`) accepts optional `namespace`, `memory_type` (including `state_transition` and `gotcha`), and `context_tags`; when `X-Eval-Mode: true` (`eval_mode=True`) is sent on `POST /memory/write_batch`, `WriteBatchResponse` includes `eval_outcomes` and per-turn `eval_details`. Client `write_batch()` automatically chunks requests at `500` turns and aggregates counts/details.
 - `WindowConsolidateRequest` (`POST /memory/consolidate_windowed` / `memory.consolidate_windowed()`) accepts optional `namespace`, `session_id`, `max_episodes`, and `use_llm`.
 - Streaming read (`/memory/read/stream`) emits item events and a final `done` event with summary metadata.
@@ -325,12 +329,105 @@ Lineage metadata is captured during consolidation and reconsolidation operations
 
 Used by the conflict evaluation framework and during model rollout validation.
 
+## Installation & Environment Setup
+
+### Prerequisites
+
+| Requirement | Minimum version | Notes |
+| :--- | :--- | :--- |
+| Python | 3.11+ | 3.12 / 3.13 recommended |
+| Docker + Compose | 24+ | For Server mode (Postgres, Neo4j, Redis); not needed for `[embedded]` mode |
+| `uv` or `pip` | any | `uv` strongly recommended for speed |
+| Disk space | ~6 GB free | Repo + venv + on-demand HF embeddings/reranker/tokenizer (~2.5–3.5 GB) |
+| RAM | 8 GB+ | 16 GB recommended (local embeddings + cross-encoder) |
+
+### Clone & Python Environment
+
+```bash
+git clone https://github.com/avinash-mall/CognitiveMemoryLayer.git
+cd CognitiveMemoryLayer
+
+# With uv (recommended)
+pip install uv
+uv venv .venv --python 3.12
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+uv pip install -e ".[server,dev]"
+
+# Or with standard pip
+# python -m venv .venv && source .venv/bin/activate && pip install -e ".[server,dev]"
+```
+
+For SDK-only or zero-server single-file SQLite usage:
+
+```bash
+pip install cognitive-memory-layer              # HTTP sync + async clients
+pip install "cognitive-memory-layer[embedded]"  # Full Whole-Brain engine over SQLite + FTS5
+```
+
+### Model Weights & Offline Mode
+
+Runtime model artifacts are downloaded automatically on demand and cached across restarts (`hf-cache` and `tiktoken-cache` volumes in Docker):
+
+| Artifact | Source | Configured by |
+| :--- | :--- | :--- |
+| Embedding model (`nomic-ai/nomic-embed-text-v2-moe`, 768-d, revision-pinned) | HuggingFace | `EMBEDDING_INTERNAL__LOCAL_MODEL` |
+| Cross-Encoder reranker (`BAAI/bge-reranker-base`, CUDA FP16 / INT8 CPU fallback) | HuggingFace | `FEATURES__CROSS_ENCODER_ENABLED`, `RETRIEVAL__CROSS_ENCODER_MODEL` |
+| Chunker tokenizer (`google/flan-t5-base`) | HuggingFace | `CHUNKER__TOKENIZER` |
+| System 1 decision model (`convaiinnovations/laya`, optional) | HuggingFace | `FEATURES__LAYA_SYSTEM1_ENABLED`, `FEATURES__LAYA_MODEL_ID` |
+| tiktoken BPE ranks (`cl100k_base`) | openaipublic.blob.core.windows.net | — |
+
+> **Note:** `nomic-embed-text-v2-moe` is loaded with `trust_remote_code=True` (pinned to a verified revision). Set `EMBEDDING_INTERNAL__PROVIDER` to `mock`, `openai`, `ollama`, or `vllm` if you prefer not to execute model-repo code. For **air-gapped / offline runs**, warm the Docker volumes once and set `HF_HUB_OFFLINE=1` in `.env`.
+
+### `.env` Configuration
+
+```bash
+cp .env.minimal .env   # Works out of the box with local GPU/CPU embeddings & Docker DBs
+# Or copy full reference template:
+cp .env.example .env
+```
+
+Key settings in `.env`:
+
+```dotenv
+# ── Required (Server Mode) ────────────────────────────────────
+DATABASE__POSTGRES_URL=postgresql+asyncpg://cml:cml@localhost:5432/cml
+AUTH__API_KEY=your-api-key-here          # used by clients (X-API-Key header)
+AUTH__ADMIN_API_KEY=your-admin-key-here  # dashboard + admin routes
+
+# ── Internal LLM (enabled by default; accepts any OpenAI-compatible external or local API) ──
+LLM_INTERNAL__PROVIDER=openai_compatible
+LLM_INTERNAL__BASE_URL=https://api.openai.com/v1     # or https://openrouter.ai/api/v1, http://127.0.0.1:8000/v1 (vLLM/Ollama)
+LLM_INTERNAL__MODEL=gpt-4o-mini                      # or google/gemini-2.5-flash, qwen4-35b-a3b, etc.
+LLM_INTERNAL__API_KEY=your-llm-api-key               # optional ("dummy" auto-used) for local endpoints
+
+# ── Whole-Brain & Hybrid CLS Feature Flags (all enabled by default) ───
+FEATURES__USE_LLM_ENABLED=true
+FEATURES__BATCH_WRITE_SYSTEM1_FASTPATH=true
+FEATURES__HYDE_RETRIEVAL_ENABLED=true
+FEATURES__LLM_MULTI_ANGLE_EXPANSION_ENABLED=true
+FEATURES__LLM_JUDGED_DELIVERY_ENABLED=true
+FEATURES__SPARSE_BM25_ENABLED=true
+FEATURES__HYPERGRAPH_PPR_ENABLED=true
+FEATURES__CONWAY_HIERARCHY_ENABLED=true
+FEATURES__CROSS_ENCODER_ENABLED=true
+FEATURES__ACC_ITERATIVE_LOOP_ENABLED=true
+FEATURES__NEUROMODULATION_ENABLED=true
+FEATURES__PREPLAY_SIMULATION_ENABLED=true
+FEATURES__PROCEDURAL_RPE_ENABLED=true
+FEATURES__PERIRHINAL_MULTIMODAL_ENABLED=true
+FEATURES__WINDOWED_CONSOLIDATION_ENABLED=true
+```
+
 ## Operations
 
 ### Start local dependencies
 
+`./docker/up.sh` wraps `docker compose` and automatically applies the GPU override when `nvidia-smi` is available:
+
 ```bash
-docker compose -f docker/docker-compose.yml up -d postgres neo4j redis
+./docker/up.sh up -d postgres neo4j redis
+# Or directly without the wrapper:
+# docker compose -f docker/docker-compose.yml up -d postgres neo4j redis
 ```
 
 ### Apply migrations
@@ -348,13 +445,16 @@ uvicorn src.api.app:app --host 0.0.0.0 --port 8000
 ### Run API in Docker
 
 ```bash
-docker compose -f docker/docker-compose.yml up -d api
+./docker/up.sh up -d api
+./docker/up.sh ps
+# Or directly:
+# docker compose -f docker/docker-compose.yml up -d api
 ```
 
 The Docker API startup command runs:
 
 1. `python scripts/validate_llm_endpoints.py`
-2. `alembic upgrade head`
+2. `alembic upgrade head` (including `004_multivariate_tenant_stats`)
 3. `uvicorn src.api.app:app ...`
 
 Startup LLM validation controls:
@@ -362,6 +462,8 @@ Startup LLM validation controls:
 - `LLM_STARTUP_VALIDATION_ENABLED` (default true)
 - `LLM_STARTUP_VALIDATE_IN_CI` (default false)
 - `LLM_STARTUP_VALIDATION_TIMEOUT_SEC` (default 3)
+
+Once running, open the Admin Dashboard at [http://localhost:8000/dashboard/](http://localhost:8000/dashboard/) (authenticate with `AUTH__ADMIN_API_KEY`, default `test-key` in `.env.minimal`).
 
 ### Run tests
 
@@ -376,6 +478,64 @@ Operational note from current test setup:
 - `tests/unit/test_api_ingestion.py` and `tests/unit/test_workflow.py` require a running API despite location under `unit/`.
 
 ## Examples
+
+### Python SDK (Server or Zero-Server Embedded)
+
+```python
+import asyncio
+from cml import EmbeddedCognitiveMemoryLayer, MemoryType, WriteBatchTurn
+
+async def main():
+    # Single-file SQLite + FTS5 + SQLiteFactStore + SQLiteGraphStore + Cortical Hypergraph
+    # Or connect to a server: CognitiveMemoryLayer(base_url="http://localhost:8000", api_key="test-key")
+    async with EmbeddedCognitiveMemoryLayer(db_path="brain.db") as memory:
+        await memory.write(
+            "I went into anaphylaxis from shrimp last April — strict shellfish ban.",
+            session_id="s1",
+            metadata={"speaker": "Alice"},
+            media=[{"caption": "Medical allergy bracelet: NO SHELLFISH"}],
+        )
+        await memory.write_batch(
+            [
+                WriteBatchTurn(content="Alice switched to vegetarian meals.", memory_type=MemoryType.STATE_TRANSITION),
+                WriteBatchTurn(content="GOTCHA: Always verify allergy tags before booking.", memory_type=MemoryType.GOTCHA),
+            ],
+            eval_mode=True,
+        )
+        await memory.consolidate_windowed(session_id="s1")
+
+        read_res = await memory.read(
+            "Where should we book dinner for Alice tonight?",
+            response_format="llm_context",
+            fast_mode=False,
+        )
+        print(read_res.context)
+        print(read_res.working_memory, read_res.state_transitions, read_res.gotchas)
+        print(read_res.format_invariant_constraints())
+
+        sim = await memory.simulate(
+            scenario="Book a table at Harbor Crabhouse (famous for shrimp boils) for Alice",
+            domain="dining",
+        )
+        print(sim.alignment_score, sim.constraint_violations, sim.safer_alternative)
+
+        fb = await memory.feedback(
+            query="Where should we book dinner for Alice tonight?",
+            outcome="Booked vegetarian-friendly Mediterranean bistro; Alice loved it.",
+            reward=1.0,
+            domain="dining",
+            memory_ids=[m.id for m in read_res.memories],
+        )
+        print(fb.rpe_delta, fb.compiled_skill)
+
+asyncio.run(main())
+```
+
+### Health Check
+
+```bash
+curl http://localhost:8000/api/v1/health
+```
 
 ### Write
 
@@ -406,6 +566,15 @@ curl -X POST "http://localhost:8000/api/v1/memory/write_batch" \
   }'
 ```
 
+### Consolidate Windowed
+
+```bash
+curl -X POST "http://localhost:8000/api/v1/memory/consolidate_windowed" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ${AUTH__API_KEY}" \
+  -d '{"session_id": "s-001"}'
+```
+
 ### Read
 
 ```bash
@@ -420,6 +589,29 @@ curl -X POST "http://localhost:8000/api/v1/memory/read" \
   }'
 ```
 
+### Simulate (Forward Preplay)
+
+```bash
+curl -X POST "http://localhost:8000/api/v1/memory/simulate" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ${AUTH__API_KEY}" \
+  -d '{"scenario": "Order the shrimp platter for the table", "domain": "dining"}'
+```
+
+### Feedback (Dopaminergic RPE & Procedural Skills)
+
+```bash
+curl -X POST "http://localhost:8000/api/v1/memory/feedback" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ${AUTH__API_KEY}" \
+  -d '{
+    "query": "suggest dinner options",
+    "outcome": "Booked Mediterranean vegetarian bistro; user loved it.",
+    "reward": 1.0,
+    "domain": "dining"
+  }'
+```
+
 ## Current Caveats
 
 - `POST /memory/forget` accepts `delete|archive|silence`, but non-`delete` actions currently execute the same soft-delete path in storage.
@@ -427,6 +619,9 @@ curl -X POST "http://localhost:8000/api/v1/memory/read" \
 ## Related Docs
 
 - Root overview: [README.md](../README.md)
+- Architecture & neuroscience: [docs/architecture.md](./architecture.md)
+- Historical evaluations & reproduction: [docs/evaluations.md](./evaluations.md)
+- Architecture state: [docs/STATE.md](./STATE.md)
 - SDK docs: [packages/py-cml/README.md](../packages/py-cml/README.md)
 - SDK eval module: [packages/py-cml/docs/evaluation.md](../packages/py-cml/docs/evaluation.md) (`cml-eval` CLI and Python API)
 - Changelog: [CHANGELOG.md](../CHANGELOG.md)

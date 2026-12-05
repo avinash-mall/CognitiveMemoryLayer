@@ -1,6 +1,7 @@
 """Memory packet builder for LLM consumption."""
 
 import json
+import re
 from datetime import datetime
 
 from ..core.enums import MemoryType
@@ -13,6 +14,180 @@ EPISODE_RELEVANCE_THRESHOLD = 0.4
 MAX_EPISODES_WHEN_CONSTRAINTS = 18
 MAX_EPISODES_DEFAULT = 22
 MAX_CONSTRAINT_TOKENS = 400
+
+
+_GENERIC_SUBJECT_PREFIXES = frozenset(
+    {
+        "user",
+        "speaker",
+        "assistant",
+        "default",
+        "fact",
+        "constraint",
+        "preference",
+        "ns",
+        "skill",
+        "state",
+        "goal",
+        "value",
+        "causal",
+        "identity",
+        "policy",
+        "gotcha",
+        "relationship",
+        "location",
+        "attribute",
+        "entity",
+        "system",
+        "agent",
+    }
+)
+_VLPFC_STOPWORDS = frozenset(
+    {
+        "about",
+        "after",
+        "again",
+        "also",
+        "always",
+        "another",
+        "avoid",
+        "because",
+        "been",
+        "before",
+        "being",
+        "between",
+        "both",
+        "could",
+        "does",
+        "doing",
+        "done",
+        "during",
+        "each",
+        "earlier",
+        "ever",
+        "every",
+        "feel",
+        "feeling",
+        "felt",
+        "from",
+        "going",
+        "have",
+        "having",
+        "here",
+        "into",
+        "just",
+        "keep",
+        "know",
+        "like",
+        "make",
+        "many",
+        "maybe",
+        "might",
+        "more",
+        "most",
+        "much",
+        "must",
+        "never",
+        "only",
+        "other",
+        "over",
+        "really",
+        "right",
+        "said",
+        "same",
+        "should",
+        "since",
+        "some",
+        "something",
+        "still",
+        "such",
+        "sure",
+        "take",
+        "than",
+        "that",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "thing",
+        "things",
+        "think",
+        "thinking",
+        "this",
+        "those",
+        "though",
+        "through",
+        "time",
+        "today",
+        "very",
+        "want",
+        "wanted",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "while",
+        "will",
+        "with",
+        "would",
+        "your",
+    }
+)
+_SURFACE_DEDUP_BOILERPLATE = _VLPFC_STOPWORDS | frozenset(
+    {
+        "alert",
+        "boundary",
+        "causal",
+        "check",
+        "constraint",
+        "experience",
+        "goal",
+        "gotcha",
+        "memory",
+        "note",
+        "policy",
+        "preplay",
+        "sensitivity",
+        "speaker",
+        "state",
+        "user",
+        "value",
+    }
+)
+
+
+def _vlpfc_content_words(text: str) -> set[str]:
+    return {
+        w for w in re.findall(r"[a-z0-9]{4,}", (text or "").lower()) if w not in _VLPFC_STOPWORDS
+    }
+
+
+def _surface_stem_sig(text: str) -> set[str]:
+    words = [
+        w
+        for w in re.findall(r"[a-z0-9]{4,}", (text or "").lower())
+        if w not in _SURFACE_DEDUP_BOILERPLATE
+    ]
+    return {w[:5] if len(w) > 5 else w for w in words}
+
+
+def _is_duplicate_surface(sig: set[str], seen: list[set[str]]) -> bool:
+    if not sig:
+        return False
+    for prev in seen:
+        overlap = len(sig & prev)
+        if overlap >= 2:
+            return True
+        if (
+            overlap >= 1
+            and min(len(sig), len(prev)) <= 2
+            and overlap / min(len(sig), len(prev)) >= 0.5
+        ):
+            return True
+    return False
 
 
 class MemoryPacketBuilder:
@@ -212,21 +387,41 @@ class MemoryPacketBuilder:
 
     @staticmethod
     def _clean_fact_or_constraint_text(raw_text: str) -> str:
-        """Strip internal hashed semantic-fact prefixes (e.g. 'alice:value:wants_x_809c8c: ...')."""
-        import re
-
+        """Strip internal hashed semantic-fact prefixes while preserving entity/speaker subjects."""
         txt = (raw_text or "").strip()
         if not txt:
             return ""
+        lead_subj = ""
+        m_pref = re.match(
+            r"^([a-z0-9_]+):(?:[a-z0-9_]+:){0,2}[a-z0-9_]+(?:_[0-9a-f]{6,16})?:\s*",
+            txt,
+            flags=re.I,
+        )
+        if m_pref:
+            lead_subj = m_pref.group(1).strip()
+
         # Clean 'subject:category:predicate_hash: value' or 'predicate_809c8c: value'
-        txt = re.sub(
+        cleaned = re.sub(
             r"^(?:[a-z0-9_]+:){1,3}[a-z0-9_]+(?:_[0-9a-f]{6,16})?:\s*",
             "",
             txt,
             flags=re.I,
         )
-        txt = re.sub(r"^[a-z0-9_]+_[0-9a-f]{6,16}:\s*", "", txt, flags=re.I)
-        return txt.strip()
+        cleaned = re.sub(r"^[a-z0-9_]+_[0-9a-f]{6,16}:\s*", "", cleaned, flags=re.I).strip()
+        if (
+            lead_subj
+            and lead_subj.lower() not in _GENERIC_SUBJECT_PREFIXES
+            and len(lead_subj) >= 2
+            and cleaned
+        ):
+            subj_clean = " ".join(
+                w[:1].upper() + w[1:] for w in lead_subj.replace("_", " ").split()
+            )
+            if subj_clean and not re.search(
+                r"\b" + re.escape(subj_clean.lower()) + r"\b", cleaned.lower()
+            ):
+                return f"{subj_clean}: {cleaned}"
+        return cleaned
 
     @staticmethod
     def _constraint_provenance(mem: RetrievedMemory) -> str:
@@ -270,6 +465,9 @@ class MemoryPacketBuilder:
         # `packet.sufficiency` is still reported to callers; it just does not steer the
         # prompt (see gist-demotion tests in tests/unit/test_gist_demotion.py).
         sections_budget = max_chars - len(main_header)
+        has_real_constraints = any(
+            not (c.record.metadata or {}).get("proustian_cue_pointer") for c in packet.constraints
+        )
         try:
             from ..core.config import get_settings
 
@@ -278,40 +476,123 @@ class MemoryPacketBuilder:
             threshold = settings.retrieval.episode_relevance_threshold
             episode_limit = (
                 settings.retrieval.max_episodes_when_constraints
-                if packet.constraints
+                if has_real_constraints
                 else settings.retrieval.max_episodes_default
             )
         except Exception:
             constraint_budget = min(MAX_CONSTRAINT_TOKENS * 4, sections_budget)
             threshold = EPISODE_RELEVANCE_THRESHOLD
             episode_limit = (
-                MAX_EPISODES_WHEN_CONSTRAINTS if packet.constraints else MAX_EPISODES_DEFAULT
+                MAX_EPISODES_WHEN_CONSTRAINTS if has_real_constraints else MAX_EPISODES_DEFAULT
             )
 
         sections: list[str] = []
         used = 0
+        seen_surface_stems: list[set[str]] = []
+
+        # Adaptive episode budget & Cognitive cue protection via System 1 routing
+        effective_episode_limit = episode_limit
+        effective_threshold = threshold
+        is_cognitive_cue = False
+        routing_intent = "single_hop"
+        try:
+            from ..core.config import get_settings as _get_route_settings
+
+            _route_features = _get_route_settings().features
+            if getattr(_route_features, "adaptive_episode_budget_enabled", True) and packet.query:
+                from ..core.laya_system1 import LayaSystem1Engine
+
+                routing = LayaSystem1Engine.classify_query_routing(
+                    packet.query,
+                    default_wide=episode_limit,
+                    default_focused=min(16, episode_limit),
+                )
+                effective_episode_limit = min(episode_limit, routing.recommended_max_episodes)
+                is_cognitive_cue = routing.is_cognitive_cue
+                routing_intent = routing.intent
+                if is_cognitive_cue:
+                    # Semantically disconnected Cognitive cues often score 0.22-0.39 raw cosine
+                    effective_threshold = min(threshold, 0.20)
+        except Exception:
+            pass
+
+        # Include verbatim conversational turns typed CONSTRAINT at write time into relevant_episodes
+        seen_ep_ids = {str(e.record.id) for e in packet.recent_episodes}
+        verbatim_constraint_eps = [
+            c
+            for c in packet.constraints
+            if str(c.record.id) not in seen_ep_ids
+            and c.retrieval_source != "constraints"
+            and not (c.record.metadata or {}).get("proustian_cue_pointer")
+            and (
+                "turn_idx" in (c.record.metadata or {})
+                or str((c.record.metadata or {}).get("source_turn_id") or "").startswith("turn_")
+            )
+        ]
+        candidate_episodes = list(packet.recent_episodes) + verbatim_constraint_eps
+        relevant_episodes = [
+            e
+            for e in candidate_episodes
+            if getattr(e, "relevance_score", 1.0) > effective_threshold
+        ]
+
+        # On Cognitive empathy cues, protect verbatim episodes from synthetic prospective
+        # crowding and preserve LLM-selected / Proustian / HyDE-promoted cues first.
+        if is_cognitive_cue and relevant_episodes:
+            verbatim = [
+                e
+                for e in relevant_episodes
+                if not (e.record.metadata or {}).get("prospective_implication")
+                and not (e.record.metadata or {}).get("proustian_cue_pointer")
+                and not str(e.record.text or "").startswith(("[Prospective", "[Proustian Cue"))
+            ]
+            if verbatim:
+                verbatim.sort(
+                    key=lambda e: (
+                        3 if (e.record.metadata or {}).get("_llm_selected") else 0,
+                        2 if (e.record.metadata or {}).get("_proustian_promoted") else 0,
+                        1 if (e.record.metadata or {}).get("_hyde_promoted") else 0,
+                        getattr(e, "relevance_score", 0.0),
+                    ),
+                    reverse=True,
+                )
+                relevant_episodes = verbatim
+
+        # vlPFC (BA45) Post-Retrieval Congruency Gate on Cognitive cues with promoted episodes
+        promoted_eps = [
+            e
+            for e in relevant_episodes
+            if (e.record.metadata or {}).get("_llm_selected")
+            or (e.record.metadata or {}).get("_proustian_promoted")
+        ]
+        vlpfc_gate_active = bool(is_cognitive_cue and promoted_eps)
+        vlpfc_anchor_words: set[str] = set()
+        if vlpfc_gate_active:
+            vlpfc_anchor_words = _vlpfc_content_words(packet.query)
+            for pe in promoted_eps[:2]:
+                vlpfc_anchor_words |= _vlpfc_content_words(pe.record.text)
+
+        def _vlpfc_congruent(text: str) -> bool:
+            if not vlpfc_gate_active or not vlpfc_anchor_words:
+                return True
+            return bool(_vlpfc_content_words(text) & vlpfc_anchor_words)
 
         # 1. Hard Invariant Constraints Block (reserved budget; all 4 axes + policy/gotcha enforced)
         if packet.constraints:
-            c_slice_cap = 8
-            try:
-                from ..core.laya_system1 import LayaSystem1Engine
-
-                if (
-                    packet.query
-                    and not LayaSystem1Engine.classify_query_routing(packet.query).is_cognitive_cue
-                ):
-                    c_slice_cap = 5
-            except Exception:
-                pass
+            c_slice_cap = 8 if is_cognitive_cue else 5
 
             visible_constraints = [
                 c
                 for c in packet.constraints
                 if not (c.record.metadata or {}).get("proustian_cue_pointer")
             ][:c_slice_cap]
-            if not visible_constraints:
-                visible_constraints = list(packet.constraints[:c_slice_cap])
+            if vlpfc_gate_active:
+                visible_constraints = [
+                    c
+                    for c in visible_constraints
+                    if _vlpfc_congruent(self._clean_fact_or_constraint_text(c.record.text))
+                    or _vlpfc_congruent(c.record.text)
+                ]
 
             constraint_lines: list[str] = [
                 "## Active User Constraints (Must Follow)\n",
@@ -321,10 +602,15 @@ class MemoryPacketBuilder:
             for c in visible_constraints:
                 prov = self._constraint_provenance(c)
                 clean_c_txt = self._clean_fact_or_constraint_text(c.record.text)
+                sig = _surface_stem_sig(clean_c_txt)
+                if _is_duplicate_surface(sig, seen_surface_stems):
+                    continue
                 line = f'- Earlier you said: "{clean_c_txt}" {prov}\n'
                 if used + sum(len(x) for x in constraint_lines) + len(line) <= constraint_budget:
                     constraint_lines.append(line)
                     added_any_c = True
+                    if sig:
+                        seen_surface_stems.append(sig)
                 elif not added_any_c:
                     # Under ultra-tight token budgets, drop the subtitle so the first constraint still fits
                     constraint_lines = ["## Active User Constraints (Must Follow)\n"]
@@ -333,6 +619,8 @@ class MemoryPacketBuilder:
                     ):
                         constraint_lines.append(line)
                         added_any_c = True
+                        if sig:
+                            seen_surface_stems.append(sig)
 
             if added_any_c:
                 block = "".join(constraint_lines) + "\n"
@@ -369,10 +657,29 @@ class MemoryPacketBuilder:
                 used += len(wm_block)
                 remaining -= len(wm_block)
 
-        # 2. Facts (prioritize crisp atomic facts; cap long Chapter Summaries so episodes keep budget)
-        if packet.facts and remaining > 100:
+        rmeta = getattr(packet, "retrieval_meta", None) or {}
+        proc_lines = rmeta.get("procedural_skills") or []
+
+        def _fmt_speaker_prefix(spk_val: str, raw_txt: str) -> str:
+            s_clean = (spk_val or "").strip()
+            if not s_clean:
+                return ""
+            t_low = (raw_txt or "").lstrip().lower()
+            s_low = s_clean.lower()
+            if t_low.startswith((f"{s_low}:", f"{s_low} said")):
+                return ""
+            return f"({s_clean}) "
+
+        def _render_facts_section() -> None:
+            nonlocal used, remaining
+            if not (packet.facts and remaining > 100):
+                return
             header = "## Known Facts\n"
             fact_lines: list[str] = []
+            if relevant_episodes:
+                note = "(Consolidated gists — defer to verbatim dated events for exact phrasing, speakers, and relative dates)\n"
+                if len(header) + len(note) + 80 <= remaining:
+                    fact_lines.append(note)
             atomic_f = [
                 f
                 for f in packet.facts
@@ -385,6 +692,7 @@ class MemoryPacketBuilder:
                 and "] Session dialogue (" not in str(f.record.text or "")
             ]
             ordered_facts = atomic_f[:8] + chapter_f[:2]
+            added_fact = False
             for f in ordered_facts[:10]:
                 conf = f"[{f.record.confidence:.0%}]" if f.record.confidence < 1.0 else ""
                 ftxt = self._clean_fact_or_constraint_text(str(f.record.text or ""))
@@ -393,16 +701,19 @@ class MemoryPacketBuilder:
                 line = f"- {ftxt}{self._source_label(f)} {conf}\n"
                 if len(header) + sum(len(x) for x in fact_lines) + len(line) <= remaining:
                     fact_lines.append(line)
+                    added_fact = True
                 else:
                     break
-            if fact_lines:
+            if added_fact:
                 s = header + "".join(fact_lines) + "\n"
                 sections.append(s)
                 used += len(s)
                 remaining -= len(s)
 
-        # 3. Preferences
-        if packet.preferences and remaining > 100:
+        def _render_preferences_section() -> None:
+            nonlocal used, remaining
+            if not (packet.preferences and remaining > 100):
+                return
             header = "## User Preferences\n"
             pref_lines: list[str] = []
             for p in packet.preferences[:8]:
@@ -417,181 +728,86 @@ class MemoryPacketBuilder:
                 used += len(s)
                 remaining -= len(s)
 
-        # 4. Recent episodes (with chronological timestamps for temporal reasoning)
-        # Adaptive episode budget & Cognitive cue protection via System 1 routing
-        effective_episode_limit = episode_limit
-        effective_threshold = threshold
-        is_cognitive_cue = False
-        routing_intent = "single_hop"
-        try:
-            from ..core.config import get_settings as _get_route_settings
+        def _render_episodes_section() -> None:
+            nonlocal used, remaining
+            promoted_count = 0
+            if is_cognitive_cue and relevant_episodes and remaining > 120:
+                cog_header = "## Relevant Past Experiences & Implicit Constraints\n"
+                cog_lines: list[str] = []
+                for e in relevant_episodes[:3]:
+                    meta = e.record.metadata or {}
+                    speaker_prefix = _fmt_speaker_prefix(meta.get("speaker", ""), e.record.text)
+                    line = f"- {speaker_prefix}{e.record.text}\n"
+                    if len(cog_header) + sum(len(x) for x in cog_lines) + len(line) <= remaining:
+                        cog_lines.append(line)
+                if cog_lines:
+                    s = cog_header + "".join(cog_lines) + "\n"
+                    sections.append(s)
+                    used += len(s)
+                    remaining -= len(s)
+                    promoted_count = len(cog_lines)
 
-            _route_features = _get_route_settings().features
-            if getattr(_route_features, "adaptive_episode_budget_enabled", True) and packet.query:
-                from ..core.laya_system1 import LayaSystem1Engine
-
-                routing = LayaSystem1Engine.classify_query_routing(
-                    packet.query,
-                    default_wide=episode_limit,
-                    default_focused=min(16, episode_limit),
-                )
-                effective_episode_limit = min(episode_limit, routing.recommended_max_episodes)
-                is_cognitive_cue = routing.is_cognitive_cue
-                routing_intent = routing.intent
-                if is_cognitive_cue:
-                    # Semantically disconnected Cognitive cues often score 0.22-0.39 raw cosine
-                    effective_threshold = min(threshold, 0.20)
-        except Exception:
-            pass
-
-        # Include any verbatim conversational turns that were typed CONSTRAINT at write time
-        # into relevant_episodes as well so they retain [YYYY-MM-DD] timestamps and Cognitive cue slots.
-        seen_ep_ids = {str(e.record.id) for e in packet.recent_episodes}
-        verbatim_constraint_eps = [
-            c
-            for c in packet.constraints
-            if str(c.record.id) not in seen_ep_ids
-            and c.retrieval_source != "constraints"
-            and not (c.record.metadata or {}).get("proustian_cue_pointer")
-            and (
-                "turn_idx" in (c.record.metadata or {})
-                or str((c.record.metadata or {}).get("source_turn_id") or "").startswith("turn_")
-            )
-        ]
-        candidate_episodes = list(packet.recent_episodes) + verbatim_constraint_eps
-        relevant_episodes = [
-            e
-            for e in candidate_episodes
-            if getattr(e, "relevance_score", 1.0) > effective_threshold
-        ]
-
-        def _fmt_speaker_prefix(spk_val: str, raw_txt: str) -> str:
-            s_clean = (spk_val or "").strip()
-            if not s_clean:
-                return ""
-            t_low = (raw_txt or "").lstrip().lower()
-            s_low = s_clean.lower()
-            if t_low.startswith((f"{s_low}:", f"{s_low} said")):
-                return ""
-            return f"({s_clean}) "
-
-        # On Cognitive empathy cues, protect verbatim episodes from synthetic prospective
-        # crowding and preserve LLM-selected / Proustian / HyDE-promoted cues first.
-        if is_cognitive_cue and relevant_episodes:
-            verbatim = [
-                e
-                for e in relevant_episodes
-                if not (e.record.metadata or {}).get("prospective_implication")
-                and not (e.record.metadata or {}).get("proustian_cue_pointer")
-                and not str(e.record.text or "").startswith(("[Prospective", "[Proustian Cue"))
-            ]
-            if verbatim:
-                verbatim.sort(
-                    key=lambda e: (
-                        3 if (e.record.metadata or {}).get("_llm_selected") else 0,
-                        2 if (e.record.metadata or {}).get("_proustian_promoted") else 0,
-                        1 if (e.record.metadata or {}).get("_hyde_promoted") else 0,
-                        getattr(e, "relevance_score", 0.0),
-                    ),
-                    reverse=True,
-                )
-                relevant_episodes = verbatim
-
-        # Promote top 3 verbatim cues into a high-visibility section on Cognitive triggers
-        # so the answering model explicitly sees and applies latent personal lessons/boundaries.
-        promoted_count = 0
-        if is_cognitive_cue and relevant_episodes and remaining > 120:
-            cog_header = "## Relevant Past Experiences & Implicit Constraints\n"
-            cog_lines: list[str] = []
-            for e in relevant_episodes[:3]:
-                meta = e.record.metadata or {}
-                speaker_prefix = _fmt_speaker_prefix(meta.get("speaker", ""), e.record.text)
-                line = f"- {speaker_prefix}{e.record.text}\n"
-                if len(cog_header) + sum(len(x) for x in cog_lines) + len(line) <= remaining:
-                    cog_lines.append(line)
-            if cog_lines:
-                s = cog_header + "".join(cog_lines) + "\n"
-                sections.append(s)
-                used += len(s)
-                remaining -= len(s)
-                promoted_count = len(cog_lines)
-
-        if relevant_episodes and remaining > 100:
-            selected_episodes = list(relevant_episodes[promoted_count:effective_episode_limit])
-            if routing_intent == "temporal":
-                header = "## Recent Events (Chronological Order)\n"
-                selected_episodes.sort(
-                    key=lambda e: (
-                        e.record.timestamp.timestamp()
-                        if hasattr(e.record.timestamp, "timestamp")
-                        else float("inf")
+            if relevant_episodes and remaining > 100:
+                selected_episodes = list(relevant_episodes[promoted_count:effective_episode_limit])
+                if routing_intent == "temporal":
+                    header = "## Recent Events (Chronological Order)\n"
+                    selected_episodes.sort(
+                        key=lambda e: (
+                            e.record.timestamp.timestamp()
+                            if hasattr(e.record.timestamp, "timestamp")
+                            else float("inf")
+                        )
                     )
-                )
-            else:
-                header = "## Recent Events\n"
-            ep_lines: list[str] = []
-            for e in selected_episodes:
-                # Include temporal metadata when available for temporal reasoning
-                meta = e.record.metadata or {}
-                said = (
-                    e.record.timestamp.strftime("%Y-%m-%d")
-                    if hasattr(e.record.timestamp, "strftime")
-                    else ""
-                )
-                event_disp = str(meta.get("event_date_display") or "").strip()
-                event_date = event_disp or str(meta.get("event_date") or "")[:10]
-                if said and event_date and event_date != said:
-                    date_str = f" [said {said}, refers to {event_date}]"
-                elif said:
-                    date_str = f" [{said}]"
                 else:
-                    date_str = f" [{event_date}]" if event_date else ""
-                speaker_prefix = _fmt_speaker_prefix(meta.get("speaker", ""), e.record.text)
-                line = (
-                    f"- {speaker_prefix}{e.record.text}{self._source_label(e)}{date_str} "
-                    f"(confidence: {e.record.confidence:.2f})\n"
-                )
-                if len(header) + sum(len(x) for x in ep_lines) + len(line) <= remaining:
-                    ep_lines.append(line)
-                else:
-                    break
-            if ep_lines:
-                s = header + "".join(ep_lines) + "\n"
-                sections.append(s)
-                used += len(s)
-                remaining -= len(s)
+                    header = "## Recent Events\n"
+                ep_lines: list[str] = []
+                for e in selected_episodes:
+                    meta = e.record.metadata or {}
+                    said = (
+                        e.record.timestamp.strftime("%Y-%m-%d")
+                        if hasattr(e.record.timestamp, "strftime")
+                        else ""
+                    )
+                    event_disp = str(meta.get("event_date_display") or "").strip()
+                    event_date = event_disp or str(meta.get("event_date") or "")[:10]
+                    if said and event_date and event_date != said:
+                        date_str = f" [said {said}, refers to {event_date}]"
+                    elif said:
+                        date_str = f" [{said}]"
+                    else:
+                        date_str = f" [{event_date}]" if event_date else ""
+                    speaker_prefix = _fmt_speaker_prefix(meta.get("speaker", ""), e.record.text)
+                    line = (
+                        f"- {speaker_prefix}{e.record.text}{self._source_label(e)}{date_str} "
+                        f"(confidence: {e.record.confidence:.2f})\n"
+                    )
+                    if len(header) + sum(len(x) for x in ep_lines) + len(line) <= remaining:
+                        ep_lines.append(line)
+                    else:
+                        break
+                if ep_lines:
+                    s = header + "".join(ep_lines) + "\n"
+                    sections.append(s)
+                    used += len(s)
+                    remaining -= len(s)
 
-            # 4.2. Hippocampal Time Cell deterministic event timeline on temporal queries
-            if routing_intent == "temporal" and remaining > 160:
-                try:
-                    from .temporal_engine import HippocampalTimeCellEngine
+                # Hippocampal Time Cell deterministic event timeline on temporal queries
+                if routing_intent == "temporal" and remaining > 160:
+                    try:
+                        from .temporal_engine import HippocampalTimeCellEngine
 
-                    tl_block = HippocampalTimeCellEngine.build_timeline_block(selected_episodes)
-                    if tl_block and len(tl_block) <= remaining:
-                        sections.append(tl_block)
-                        used += len(tl_block)
-                        remaining -= len(tl_block)
-                except Exception:
-                    pass
+                        tl_block = HippocampalTimeCellEngine.build_timeline_block(selected_episodes)
+                        if tl_block and len(tl_block) <= remaining:
+                            sections.append(tl_block)
+                            used += len(tl_block)
+                            remaining -= len(tl_block)
+                    except Exception:
+                        pass
 
-        # 4.3. Conway Tier-3 Persistent DMN Self-Profiles & Procedural Playbooks
-        rmeta = getattr(packet, "retrieval_meta", None) or {}
-        dmn_self_lines = rmeta.get("dmn_self_profiles") or []
-        if (
-            dmn_self_lines
-            and remaining > 120
-            and (is_cognitive_cue or routing_intent in ("common_sense", "cognitive"))
-        ):
-            s_hdr = "## Autobiographical Self-Model (Conway DMN)\n"
-            s_body = "".join(f"- {ln}\n" for ln in dmn_self_lines[:3])
-            s_block = s_hdr + s_body + "\n"
-            if len(s_block) <= remaining:
-                sections.append(s_block)
-                used += len(s_block)
-                remaining -= len(s_block)
-
-        proc_lines = rmeta.get("procedural_skills") or []
-        if (packet.procedures or proc_lines) and remaining > 120:
+        def _render_procedures_section() -> bool:
+            nonlocal used, remaining
+            if not ((packet.procedures or proc_lines) and remaining > 120):
+                return False
             p_hdr = "## Procedural Skill Playbooks\n"
             p_items = list(proc_lines[:3]) + [p.record.text for p in packet.procedures[:3]]
             p_body = "".join(f"- {ln}\n" for ln in p_items[:4])
@@ -600,16 +816,83 @@ class MemoryPacketBuilder:
                 sections.append(p_block)
                 used += len(p_block)
                 remaining -= len(p_block)
+                return True
+            return False
 
-        preplay_notes = rmeta.get("preplay_alerts") or []
+        # Multiple Trace Theory (MTT) Epistemic Framing:
+        # On temporal and single-hop factual queries, surface verbatim dated hippocampal
+        # episodes BEFORE consolidated gists so exact dates/speakers/phrasings dominate.
+        episodes_first = (
+            routing_intent in ("temporal", "single_hop", "multi_hop")
+            and not is_cognitive_cue
+            and bool(relevant_episodes)
+        )
+        promote_procedures = routing_intent == "procedural" or bool(packet.procedures)
+        procedures_rendered = False
+
+        if episodes_first:
+            _render_episodes_section()
+            _render_facts_section()
+            _render_preferences_section()
+            if promote_procedures:
+                procedures_rendered = _render_procedures_section()
+        else:
+            _render_facts_section()
+            _render_preferences_section()
+            if promote_procedures:
+                procedures_rendered = _render_procedures_section()
+            _render_episodes_section()
+
+        # 4.3. Conway Tier-3 Persistent DMN Self-Profiles & Procedural Playbooks
+        dmn_self_lines = list(rmeta.get("dmn_self_profiles") or [])
+        if vlpfc_gate_active:
+            dmn_self_lines = [ln for ln in dmn_self_lines if _vlpfc_congruent(str(ln))]
+        if (
+            dmn_self_lines
+            and remaining > 120
+            and (
+                is_cognitive_cue
+                or routing_intent in ("common_sense", "cognitive", "cognitive_empathy")
+            )
+        ):
+            s_hdr = "## Autobiographical Self-Model (Conway DMN)\n"
+            dmn_kept: list[str] = []
+            for ln in dmn_self_lines[:3]:
+                sig = _surface_stem_sig(str(ln))
+                if _is_duplicate_surface(sig, seen_surface_stems):
+                    continue
+                dmn_kept.append(f"- {ln}\n")
+                if sig:
+                    seen_surface_stems.append(sig)
+            if dmn_kept:
+                s_block = s_hdr + "".join(dmn_kept) + "\n"
+                if len(s_block) <= remaining:
+                    sections.append(s_block)
+                    used += len(s_block)
+                    remaining -= len(s_block)
+
+        if not procedures_rendered:
+            _render_procedures_section()
+
+        preplay_notes = list(rmeta.get("preplay_alerts") or [])
+        if vlpfc_gate_active:
+            preplay_notes = [ln for ln in preplay_notes if _vlpfc_congruent(str(ln))]
         if preplay_notes and remaining > 100:
             pp_hdr = "## Hippocampal Preplay & Constraint Check\n"
-            pp_body = "".join(f"- {ln}\n" for ln in preplay_notes[:3])
-            pp_block = pp_hdr + pp_body + "\n"
-            if len(pp_block) <= remaining:
-                sections.append(pp_block)
-                used += len(pp_block)
-                remaining -= len(pp_block)
+            pp_kept: list[str] = []
+            for ln in preplay_notes[:3]:
+                sig = _surface_stem_sig(str(ln))
+                if _is_duplicate_surface(sig, seen_surface_stems):
+                    continue
+                pp_kept.append(f"- {ln}\n")
+                if sig:
+                    seen_surface_stems.append(sig)
+            if pp_kept:
+                pp_block = pp_hdr + "".join(pp_kept) + "\n"
+                if len(pp_block) <= remaining:
+                    sections.append(pp_block)
+                    used += len(pp_block)
+                    remaining -= len(pp_block)
 
         # 4.5. Default Mode Network (DMN / mPFC) Theory-of-Mind & Mentalizing Context
         try:

@@ -208,7 +208,7 @@ class RetrievalPlanner:
                 RetrievalStep(
                     source=RetrievalSource.VECTOR,
                     query=analysis.original_query,
-                    top_k=analysis.suggested_top_k,
+                    top_k=max(analysis.suggested_top_k, 18),
                     priority=1,
                 )
             )

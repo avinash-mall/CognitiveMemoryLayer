@@ -1,6 +1,9 @@
 """Main memory retriever facade."""
 
-from datetime import datetime
+import asyncio
+import inspect
+import re
+from datetime import UTC, datetime
 from typing import Any
 
 from ..core.config import get_settings
@@ -19,6 +22,134 @@ from .retriever import HybridRetriever
 from .rrf import rrf_merge
 
 _logger = get_logger(__name__)
+
+_BG_ACCESS_TASKS: set[Any] = set()
+
+_ANCHOR_STOPWORDS = frozenset(
+    {
+        "what",
+        "when",
+        "where",
+        "who",
+        "whom",
+        "whose",
+        "which",
+        "why",
+        "how",
+        "did",
+        "does",
+        "do",
+        "is",
+        "are",
+        "was",
+        "were",
+        "will",
+        "would",
+        "could",
+        "should",
+        "can",
+        "has",
+        "have",
+        "had",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "from",
+        "with",
+        "about",
+        "if",
+        "tell",
+        "describe",
+        "explain",
+        "list",
+        "name",
+        "give",
+        "the",
+        "this",
+        "that",
+    }
+)
+_SINGLE_HOP_LIST_CUES = (
+    "all ",
+    "how many",
+    "both",
+    "list ",
+    "types",
+    "kinds",
+    "books",
+    "activities",
+    "paintings",
+    "countries",
+)
+_STAGE2_LIST_CUES = (*_SINGLE_HOP_LIST_CUES, "compare")
+
+
+def _all_anchors_in_text(query: str, text_lower: str) -> bool:
+    """Return True if all proper-noun anchors (len>=3, non-stopword) and 4-digit years appear in text_lower."""
+    for noun in re.findall(r"\b[A-Z][a-zA-Z0-9]{2,}\b", query or ""):
+        low = noun.lower()
+        if low in _ANCHOR_STOPWORDS:
+            continue
+        if low not in text_lower:
+            return False
+    return all(yr in text_lower for yr in re.findall(r"\b(?:19|20)\d{2}\b", query or ""))
+
+
+def _content_word_coverage(query: str, text_lower: str) -> float:
+    """Return fraction of query content stems (len>=4, non-stopword) matched in text_lower."""
+    tokens = [
+        tok
+        for tok in re.findall(r"[a-z0-9]{4,}", (query or "").lower())
+        if tok not in _ANCHOR_STOPWORDS
+    ]
+    if not tokens:
+        return 1.0
+    stems = [t[:5] if len(t) > 5 else t for t in dict.fromkeys(tokens)]
+    hits = sum(1 for st in stems if st in text_lower)
+    return hits / len(stems)
+
+
+def _schedule_access_count_update(hippocampal: Any, records: list[Any]) -> None:
+    """Fire-and-forget batch access count increment for returned hippocampal records."""
+    store = getattr(hippocampal, "store", None)
+    inc_fn = getattr(store, "increment_access_counts", None) if store is not None else None
+    if not callable(inc_fn) or not records:
+        return
+    ids: list[Any] = []
+    seen: set[str] = set()
+    for m in records:
+        if getattr(m, "retrieval_source", None) in ("facts", "working_memory", "graph"):
+            continue
+        rec = getattr(m, "record", None)
+        rid = getattr(rec, "id", None)
+        if rid is None:
+            continue
+        s_rid = str(rid)
+        if s_rid in seen:
+            continue
+        seen.add(s_rid)
+        ids.append(rid)
+    if not ids:
+        return
+    try:
+        maybe_coro = inc_fn(ids, datetime.now(UTC))
+        if not hasattr(maybe_coro, "__await__"):
+            return
+        task = asyncio.create_task(maybe_coro)
+        _BG_ACCESS_TASKS.add(task)
+
+        def _done(t: Any) -> None:
+            _BG_ACCESS_TASKS.discard(t)
+            try:
+                t.exception()
+            except Exception:
+                pass
+
+        task.add_done_callback(_done)
+    except Exception:
+        pass
 
 
 GRAPH_RETRIEVAL_SOURCE = "graph"
@@ -184,9 +315,20 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         user_timezone: str | None = None,
         source_session_id: str | None = None,
         namespace: str | None = None,
+        fast_classify: bool = False,
     ) -> tuple[Any, list[float] | None]:
-        """Classify, plan, filter, and embed the query once."""
-        analysis = await self.classifier.classify(query, recent_context=recent_context)
+        """Classify, plan, filter, and embed the query concurrently."""
+        try:
+            classify_coro = self.classifier.classify(
+                query, recent_context=recent_context, fast_only=fast_classify
+            )
+        except TypeError:
+            classify_coro = self.classifier.classify(query, recent_context=recent_context)
+
+        analysis, emb_result = await asyncio.gather(
+            classify_coro,
+            self.retriever.hippocampal.embeddings.embed(query),
+        )
         if user_timezone is not None:
             analysis.user_timezone = user_timezone
         plan = self.planner.plan(analysis)
@@ -200,12 +342,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             namespace=namespace,
         )
 
-        query_embedding = None
-        if plan.steps:
-            emb_result = await self.retriever.hippocampal.embeddings.embed(
-                plan.analysis.original_query
-            )
-            query_embedding = emb_result.embedding
+        query_embedding = emb_result.embedding if plan.steps else None
         return plan, query_embedding
 
     async def retrieve(
@@ -223,10 +360,9 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         source_session_id: str | None = None,
         working_memory_scope_id: str | None = None,
         namespace: str | None = None,
+        skip_llm_probing: bool = False,
     ) -> MemoryPacket:
         """Retrieve relevant memories across all Whole-Brain pathways. Holistic: tenant-only."""
-        import asyncio
-
         settings = get_settings()
         wm_exec_slice: dict[str, Any] = {}
         conditioned_query = query
@@ -248,17 +384,6 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             except Exception as exc_wm:
                 _logger.debug("working_memory_condition_failed", error=str(exc_wm))
 
-        plan, query_embedding = await self._prepare_plan_and_embedding(
-            tenant_id,
-            conditioned_query,
-            recent_context=effective_recent_context,
-            memory_types=memory_types,
-            since=since,
-            until=until,
-            user_timezone=user_timezone,
-            source_session_id=source_session_id,
-            namespace=namespace,
-        )
         routing_intent = "single_hop"
         is_cognitive_cue = False
         try:
@@ -270,703 +395,1187 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         except Exception:
             pass
 
-        # Neuromodulatory Gain (ACh retrieval mode + LC-NE exploration breadth)
-        ce_temperature = 1.0
-        ppr_damping = 0.82
-        neuro_dict: dict[str, Any] = {}
-        if getattr(settings.features, "neuromodulation_enabled", True):
-            try:
-                from ..memory.neuromodulation import NeuromodulatoryController
-
-                nstate = NeuromodulatoryController.for_read(
-                    query,
-                    routing_intent=routing_intent,
-                    is_cognitive_cue=is_cognitive_cue,
-                    recent_context=effective_recent_context,
-                )
-                ce_temperature = nstate.cross_encoder_temperature
-                ppr_damping = nstate.ppr_damping
-                neuro_dict = {
-                    "ach_mode": nstate.ach_mode,
-                    "ne_arousal_gain": nstate.ne_arousal_gain,
-                    "candidate_pool": nstate.recommended_candidate_pool,
-                }
-            except Exception:
-                pass
-
-        # Execute Dense/Plan + Dentate Gyrus Sparse BM25 + CA3 Hypergraph PPR concurrently
-        coros: list[Any] = [
-            self.retriever.retrieve(
-                tenant_id,
-                plan,
-                context_filter=context_filter,
-                query_embedding=query_embedding,
+        # LayaSystem1 + fast NER + regex time_reference + Planner VECTOR.top_k>=18
+        # avoids a serial ~650ms LLM classify call and preserves KV-prefix cache slots.
+        fast_classify = True
+        hyde_enabled = bool(
+            self._hyde_generator
+            and (
+                settings.features.hyde_retrieval_enabled
+                or getattr(settings.features, "llm_multi_angle_expansion_enabled", True)
             )
-        ]
-        run_bm25 = bool(getattr(settings.features, "sparse_bm25_enabled", True))
-        run_ppr = bool(
-            getattr(settings.features, "hypergraph_ppr_enabled", True) and not source_session_id
         )
-        use_aug_timeouts = bool(getattr(settings.features, "retrieval_timeouts_enabled", True))
-        aug_timeout_s = max(
-            1.0, float(getattr(settings.retrieval, "default_step_timeout_ms", 3000)) / 1000.0
+        use_multi_angle = bool(
+            getattr(settings.features, "llm_multi_angle_expansion_enabled", True)
         )
 
-        async def _guard_aug(coro: Any, label: str) -> list[RetrievedMemory]:
-            if not use_aug_timeouts:
-                return await coro
-            try:
-                return await asyncio.wait_for(coro, timeout=aug_timeout_s)
-            except TimeoutError:
-                _logger.info(
-                    "retrieval_augmenter_timeout",
-                    extra={"source": label, "timeout_s": aug_timeout_s},
-                )
-                return []
+        hyde_expand_task: asyncio.Task[Any] | None = None
+        dmn_task: asyncio.Task[Any] | None = None
+        proc_task: asyncio.Task[Any] | None = None
 
-        if run_bm25:
-            coros.append(
-                _guard_aug(
-                    self._sparse_bm25_augment(
-                        tenant_id,
+        try:
+            if (
+                hyde_enabled
+                and use_multi_angle
+                and not skip_llm_probing
+                and (is_cognitive_cue or routing_intent != "single_hop")
+                and hasattr(self._hyde_generator, "expand_multi_angle_queries")
+            ):
+                assert self._hyde_generator is not None
+                hyde_expand_task = asyncio.create_task(
+                    self._hyde_generator.expand_multi_angle_queries(
                         query,
-                        top_k=20,
-                        context_filter=context_filter,
-                        memory_types=memory_types,
-                        since=since,
-                        until=until,
-                        source_session_id=source_session_id,
-                        namespace=namespace,
-                        keep_proustian=is_cognitive_cue,
-                    ),
-                    "sparse_bm25",
+                        is_cognitive=is_cognitive_cue,
+                        routing_intent=routing_intent,
+                    )
                 )
-            )
-        if run_ppr:
-            coros.append(
-                _guard_aug(
-                    self._hypergraph_ppr_augment(
-                        tenant_id,
-                        query,
-                        getattr(plan.analysis, "entities", None),
-                        damping=ppr_damping,
-                        memory_types=memory_types,
-                        source_session_id=source_session_id,
-                        namespace=namespace,
-                    ),
-                    "hypergraph_ppr",
-                )
-            )
 
-        parallel_out = await asyncio.gather(*coros)
-        raw_results: list[RetrievedMemory] = parallel_out[0]
-        extra_result_lists: list[list[RetrievedMemory]] = []
-        idx_cursor = 1
-        if run_bm25:
-            bm25_hits = parallel_out[idx_cursor]
-            idx_cursor += 1
-            if bm25_hits:
-                extra_result_lists.append(bm25_hits)
-        if run_ppr:
-            ppr_hits = parallel_out[idx_cursor]
-            if ppr_hits:
-                extra_result_lists.append(ppr_hits)
+            if self.dmn_store is not None and getattr(
+                settings.features, "conway_hierarchy_enabled", True
+            ):
+                dmn_store_ref = self.dmn_store
 
-        hyde_hit_ids: set[str] = set()
-        angle_lists: list[list[RetrievedMemory]] = [raw_results]
-        if self._hyde_generator and (
-            settings.features.hyde_retrieval_enabled
-            or getattr(settings.features, "llm_multi_angle_expansion_enabled", True)
-        ):
-            hyde_result_lists = await self._hyde_augment(
+                async def _safe_dmn() -> list[str]:
+                    try:
+                        return await dmn_store_ref.get_formatted_profiles(tenant_id, query) or []
+                    except Exception:
+                        return []
+
+                dmn_task = asyncio.create_task(_safe_dmn())
+
+            plan, query_embedding = await self._prepare_plan_and_embedding(
                 tenant_id,
-                query,
-                plan,
-                context_filter,
-                run_bm25=run_bm25,
-                run_ppr=run_ppr,
-                ppr_damping=ppr_damping,
+                conditioned_query,
+                recent_context=effective_recent_context,
                 memory_types=memory_types,
+                since=since,
+                until=until,
+                user_timezone=user_timezone,
                 source_session_id=source_session_id,
                 namespace=namespace,
+                fast_classify=fast_classify,
             )
-            for rl in hyde_result_lists:
-                if rl:
-                    extra_result_lists.append(rl)
-                    angle_lists.append(rl)
-                    for r in rl:
-                        hyde_hit_ids.add(str(r.record.id))
 
-        # Speaker Persona-Profile Augmentation for common-sense / hypothetical queries
-        if routing_intent == "common_sense":
-            persona_hits = await self._persona_profile_augment(
-                tenant_id, query, plan, context_filter
-            )
-            if persona_hits:
-                extra_result_lists.append(persona_hits)
-                angle_lists.append(persona_hits)
-
-        # ACC Feeling-of-Knowing Iterative Recollection (fallback when Stage-2 judged delivery is off)
-        judged_delivery_on = bool(
-            getattr(settings.features, "llm_judged_delivery_enabled", True)
-            and self._hyde_generator is not None
-        )
-        if (
-            not judged_delivery_on
-            and not is_cognitive_cue
-            and getattr(settings.features, "multi_hop_recollection_enabled", True)
-            and self._hyde_generator is not None
-            and (raw_results or extra_result_lists)
-        ):
-            acc_enabled = bool(getattr(settings.features, "acc_iterative_loop_enabled", True))
-            max_hops = 2 if (acc_enabled and routing_intent == "multi_hop") else 1
-            seed_pool = list(raw_results)
-            for rl in extra_result_lists[:2]:
-                seed_pool.extend(rl[:6])
-            seen_subq: set[str] = set()
-            for _hop in range(max_hops):
-                snippets = [
-                    str(getattr(r.record, "text", "") or "").strip()
-                    for r in seed_pool[:14]
-                    if getattr(r.record, "text", None)
-                ]
-                if not snippets:
-                    break
-                bridge_q = await self._hyde_generator.generate_bridge_query(query, snippets)
-                if not bridge_q or bridge_q.lower() in seen_subq:
-                    break
-                seen_subq.add(bridge_q.lower())
+            # Neuromodulatory Gain (ACh retrieval mode + LC-NE exploration breadth)
+            ce_temperature = 1.0
+            ppr_damping = 0.82
+            neuro_dict: dict[str, Any] = {}
+            if getattr(settings.features, "neuromodulation_enabled", True):
                 try:
-                    emb = await self.retriever.hippocampal.embeddings.embed(bridge_q)
-                    hop_dense = await self.retriever.retrieve(
-                        tenant_id,
-                        plan,
-                        context_filter=context_filter,
-                        query_embedding=emb.embedding,
+                    from ..memory.neuromodulation import NeuromodulatoryController
+
+                    nstate = NeuromodulatoryController.for_read(
+                        query,
+                        routing_intent=routing_intent,
+                        is_cognitive_cue=is_cognitive_cue,
+                        recent_context=effective_recent_context,
                     )
-                    if hop_dense:
-                        extra_result_lists.append(hop_dense)
-                        seed_pool = hop_dense[:6] + seed_pool
-                    if run_bm25:
-                        hop_lex = await self._sparse_bm25_augment(
-                            tenant_id,
-                            bridge_q,
-                            top_k=10,
-                            context_filter=context_filter,
-                            source_session_id=source_session_id,
+                    ce_temperature = nstate.cross_encoder_temperature
+                    ppr_damping = nstate.ppr_damping
+                    neuro_dict = {
+                        "ach_mode": nstate.ach_mode,
+                        "ne_arousal_gain": nstate.ne_arousal_gain,
+                        "candidate_pool": nstate.recommended_candidate_pool,
+                    }
+                except Exception:
+                    pass
+
+            if self.procedural_engine is not None and getattr(
+                settings.features, "procedural_rpe_enabled", True
+            ):
+                proc_engine_ref = self.procedural_engine
+
+                async def _safe_proc() -> list[str]:
+                    try:
+                        skills = await proc_engine_ref.retrieve_skills(
+                            tenant_id, query, query_embedding=query_embedding, top_k=3
                         )
-                        if hop_lex:
-                            extra_result_lists.append(hop_lex)
-                except Exception as exc:
-                    _logger.debug("acc_hop_failed", error=str(exc))
-                    break
+                        return [s.format_playbook_line() for s in skills] if skills else []
+                    except Exception:
+                        return []
 
-        if extra_result_lists:
-            # Track multi-pathway Synaptic Co-Activation across all parallel prongs
-            source_tracker: dict[str, set[str]] = {}
-            for r in raw_results:
-                source_tracker.setdefault(str(r.record.id), set()).add(r.retrieval_source)
-            for rl in extra_result_lists:
-                for r in rl:
-                    source_tracker.setdefault(str(r.record.id), set()).add(r.retrieval_source)
+                proc_task = asyncio.create_task(_safe_proc())
 
-            main_dicts = [{"id": str(r.record.id), "mem": r} for r in raw_results]
-            all_lists = [main_dicts] + [
-                [{"id": str(r.record.id), "mem": r} for r in rl] for rl in extra_result_lists
-            ]
-            merged = rrf_merge(all_lists, k=60)
-            seen_ids: set[str] = set()
-            deduped_results: list[RetrievedMemory] = []
-            for item in merged:
-                rid = item["id"]
-                if rid not in seen_ids:
-                    seen_ids.add(rid)
-                    mem: RetrievedMemory = item["mem"]
-                    rank = len(deduped_results)
-                    srcs = source_tracker.get(rid, {mem.retrieval_source})
-                    meta = dict(mem.record.metadata or {})
-                    if len(srcs) > 1:
-                        meta["_converging_sources"] = sorted(srcs)
-                        meta["_coactivation_count"] = len(srcs)
-                        # Synaptic co-activation resonance bonus
-                        mem.relevance_score = min(
-                            0.97, mem.relevance_score + 0.06 * (len(srcs) - 1)
-                        )
-                    if rank < 12 and (is_cognitive_cue or rid in hyde_hit_ids or rank < 8):
-                        rrf_floor = max(0.55, 0.84 - 0.018 * rank)
-                        if mem.relevance_score < rrf_floor:
-                            mem.relevance_score = rrf_floor
-                    if is_cognitive_cue and rid in hyde_hit_ids:
-                        meta["_hyde_promoted"] = True
-                    mem.record.metadata = meta
-                    deduped_results.append(mem)
-            raw_results = deduped_results
-            if len(angle_lists) >= 2:
-                self._apply_entity_bridge_boost(raw_results, angle_lists, query)
-
-        # Resolve Grounded Proustian Cue Pointers -> verbatim parent episodes
-        if getattr(settings.features, "conway_hierarchy_enabled", True) and raw_results:
-            raw_results = await self._resolve_proustian_and_conway_parents(
-                raw_results, is_cognitive_cue=is_cognitive_cue
-            )
-
-        # Post-merge ±2 conversational pair contiguity across all prongs (HyDE/BM25/PPR/Proustian)
-        if (
-            getattr(settings.features, "temporal_contiguity_enabled", True)
-            and raw_results
-            and not memory_types
-        ):
-            raw_results = await self._expand_post_merge_contiguity(
-                tenant_id,
-                raw_results,
-                k=2,
-                max_seeds=8 if is_cognitive_cue else 6,
-            )
-
-        raw_results = drop_graph_results(
-            raw_results, enabled=not settings.features.graph_results_in_packet
-        )
-
-        if self.working_memory is not None and getattr(
-            settings.features, "working_memory_context_binding_enabled", True
-        ):
-            raw_results = await self._overlay_working_memory(
-                tenant_id, conditioned_query, raw_results, source_session_id=wm_scope
-            )
-
-        # System-1 Query-Side Associative Residual Adapter (zero-LLM cue-trigger bridging)
-        assoc_meta: dict[str, Any] = {}
-        assoc_adapter = getattr(self, "associative_adapter", None)
-        if assoc_adapter is not None and query_embedding is not None:
-            try:
-                assoc_hits, assoc_meta = await assoc_adapter.augment_and_rescore(
-                    store=getattr(self.retriever.hippocampal, "store", None),
-                    tenant_id=tenant_id,
+            # Execute Dense/Plan + Dentate Gyrus Sparse BM25 + CA3 Hypergraph PPR concurrently
+            coros: list[Any] = [
+                self.retriever.retrieve(
+                    tenant_id,
+                    plan,
+                    context_filter=context_filter,
                     query_embedding=query_embedding,
-                    candidates=raw_results,
+                    track_access=False,
+                    skip_contiguity=True,
+                )
+            ]
+            run_bm25 = bool(getattr(settings.features, "sparse_bm25_enabled", True))
+            run_ppr = bool(
+                getattr(settings.features, "hypergraph_ppr_enabled", True) and not source_session_id
+            )
+            use_aug_timeouts = bool(getattr(settings.features, "retrieval_timeouts_enabled", True))
+            aug_timeout_s = max(
+                1.0, float(getattr(settings.retrieval, "default_step_timeout_ms", 3000)) / 1000.0
+            )
+
+            async def _guard_aug(coro: Any, label: str) -> list[RetrievedMemory]:
+                if not use_aug_timeouts:
+                    return await coro
+                try:
+                    return await asyncio.wait_for(coro, timeout=aug_timeout_s)
+                except TimeoutError:
+                    _logger.info(
+                        "retrieval_augmenter_timeout",
+                        extra={"source": label, "timeout_s": aug_timeout_s},
+                    )
+                    return []
+
+            if run_bm25:
+                coros.append(
+                    _guard_aug(
+                        self._sparse_bm25_augment(
+                            tenant_id,
+                            query,
+                            top_k=20,
+                            context_filter=context_filter,
+                            memory_types=memory_types,
+                            since=since,
+                            until=until,
+                            source_session_id=source_session_id,
+                            namespace=namespace,
+                            keep_proustian=is_cognitive_cue,
+                        ),
+                        "sparse_bm25",
+                    )
+                )
+            if run_ppr:
+                coros.append(
+                    _guard_aug(
+                        self._hypergraph_ppr_augment(
+                            tenant_id,
+                            query,
+                            getattr(plan.analysis, "entities", None),
+                            damping=ppr_damping,
+                            memory_types=memory_types,
+                            source_session_id=source_session_id,
+                            namespace=namespace,
+                        ),
+                        "hypergraph_ppr",
+                    )
+                )
+
+            parallel_out = await asyncio.gather(*coros)
+            raw_results: list[RetrievedMemory] = parallel_out[0]
+            extra_result_lists: list[list[RetrievedMemory]] = []
+            bm25_hits: list[RetrievedMemory] = []
+            idx_cursor = 1
+            if run_bm25:
+                bm25_hits = parallel_out[idx_cursor]
+                idx_cursor += 1
+                if bm25_hits:
+                    extra_result_lists.append(bm25_hits)
+            if run_ppr:
+                ppr_hits = parallel_out[idx_cursor]
+                if ppr_hits:
+                    extra_result_lists.append(ppr_hits)
+
+            q_low = (query or "").lower()
+            hyde_hit_ids: set[str] = set()
+            angle_lists: list[list[RetrievedMemory]] = [raw_results]
+            if hyde_enabled and not skip_llm_probing:
+                skip_hyde_gate = False
+                if routing_intent == "single_hop" and not is_cognitive_cue:
+                    has_list_cue = any(cue in q_low for cue in _SINGLE_HOP_LIST_CUES)
+                    if not has_list_cue:
+                        stage1_all = raw_results + [m for rl in extra_result_lists for m in rl]
+                        top_rel = max((m.relevance_score for m in stage1_all), default=0.0)
+                        top_vec_rel = max(
+                            (
+                                m.relevance_score
+                                for m in raw_results
+                                if m.retrieval_source == "vector"
+                            ),
+                            default=0.0,
+                        )
+                        raw_ids = {str(m.record.id) for m in raw_results}
+                        bm25_ids = {str(m.record.id) for m in bm25_hits}
+                        overlap_ok = bool(raw_ids & bm25_ids) or top_vec_rel >= 0.75
+                        if top_rel >= 0.74 and top_vec_rel >= 0.69 and overlap_ok:
+                            top4 = sorted(
+                                stage1_all, key=lambda m: m.relevance_score, reverse=True
+                            )[:4]
+                            top4_text = " ".join(
+                                str(getattr(m.record, "text", "") or "") for m in top4
+                            ).lower()
+                            if (
+                                _all_anchors_in_text(query, top4_text)
+                                and _content_word_coverage(query, top4_text) >= 0.80
+                            ):
+                                skip_hyde_gate = True
+
+                if not skip_hyde_gate:
+                    pre_hypos: list[str] | None = None
+                    if hyde_expand_task is not None:
+                        try:
+                            pre_hypos = await hyde_expand_task
+                        except Exception:
+                            pre_hypos = None
+                    try:
+                        hyde_result_lists = await self._hyde_augment(
+                            tenant_id,
+                            query,
+                            plan,
+                            context_filter,
+                            run_bm25=run_bm25,
+                            run_ppr=run_ppr,
+                            ppr_damping=ppr_damping,
+                            memory_types=memory_types,
+                            source_session_id=source_session_id,
+                            namespace=namespace,
+                            precomputed_hypos=pre_hypos if pre_hypos else None,
+                        )
+                    except TypeError:
+                        hyde_result_lists = await self._hyde_augment(
+                            tenant_id,
+                            query,
+                            plan,
+                            context_filter,
+                            run_bm25=run_bm25,
+                            run_ppr=run_ppr,
+                            ppr_damping=ppr_damping,
+                            memory_types=memory_types,
+                            source_session_id=source_session_id,
+                            namespace=namespace,
+                        )
+                    for rl in hyde_result_lists:
+                        if rl:
+                            extra_result_lists.append(rl)
+                            angle_lists.append(rl)
+                            for r in rl:
+                                hyde_hit_ids.add(str(r.record.id))
+
+            # Speaker Persona-Profile Augmentation for common-sense / hypothetical queries
+            if routing_intent == "common_sense":
+                persona_hits = await self._persona_profile_augment(
+                    tenant_id, query, plan, context_filter
+                )
+                if persona_hits:
+                    extra_result_lists.append(persona_hits)
+                    angle_lists.append(persona_hits)
+
+            # ACC Feeling-of-Knowing Iterative Recollection (fallback when Stage-2 judged delivery is off)
+            judged_delivery_on = bool(
+                getattr(settings.features, "llm_judged_delivery_enabled", True)
+                and self._hyde_generator is not None
+            )
+            if (
+                not skip_llm_probing
+                and not judged_delivery_on
+                and not is_cognitive_cue
+                and getattr(settings.features, "multi_hop_recollection_enabled", True)
+                and self._hyde_generator is not None
+                and (raw_results or extra_result_lists)
+            ):
+                acc_enabled = bool(getattr(settings.features, "acc_iterative_loop_enabled", True))
+                max_hops = 2 if (acc_enabled and routing_intent == "multi_hop") else 1
+                seed_pool = list(raw_results)
+                for rl in extra_result_lists[:2]:
+                    seed_pool.extend(rl[:6])
+                seen_subq: set[str] = set()
+                for _hop in range(max_hops):
+                    snippets = [
+                        str(getattr(r.record, "text", "") or "").strip()
+                        for r in seed_pool[:14]
+                        if getattr(r.record, "text", None)
+                    ]
+                    if not snippets:
+                        break
+                    bridge_q = await self._hyde_generator.generate_bridge_query(query, snippets)
+                    if not bridge_q or bridge_q.lower() in seen_subq:
+                        break
+                    seen_subq.add(bridge_q.lower())
+                    try:
+                        emb = await self.retriever.hippocampal.embeddings.embed(bridge_q)
+                        hop_dense = await self.retriever.retrieve(
+                            tenant_id,
+                            plan,
+                            context_filter=context_filter,
+                            query_embedding=emb.embedding,
+                            skip_expansion=True,
+                            track_access=False,
+                            skip_contiguity=True,
+                        )
+                        if hop_dense:
+                            extra_result_lists.append(hop_dense)
+                            seed_pool = hop_dense[:6] + seed_pool
+                        if run_bm25:
+                            hop_lex = await self._sparse_bm25_augment(
+                                tenant_id,
+                                bridge_q,
+                                top_k=10,
+                                context_filter=context_filter,
+                                source_session_id=source_session_id,
+                            )
+                            if hop_lex:
+                                extra_result_lists.append(hop_lex)
+                    except Exception as exc:
+                        _logger.debug("acc_hop_failed", error=str(exc))
+                        break
+
+            if extra_result_lists:
+                # Track multi-pathway Synaptic Co-Activation across all parallel prongs
+                source_tracker: dict[str, set[str]] = {}
+                for r in raw_results:
+                    source_tracker.setdefault(str(r.record.id), set()).add(r.retrieval_source)
+                for rl in extra_result_lists:
+                    for r in rl:
+                        source_tracker.setdefault(str(r.record.id), set()).add(r.retrieval_source)
+
+                main_dicts = [{"id": str(r.record.id), "mem": r} for r in raw_results]
+                all_lists = [main_dicts] + [
+                    [{"id": str(r.record.id), "mem": r} for r in rl] for rl in extra_result_lists
+                ]
+                merged = rrf_merge(all_lists, k=60)
+                seen_ids: set[str] = set()
+                deduped_results: list[RetrievedMemory] = []
+                for item in merged:
+                    rid = item["id"]
+                    if rid not in seen_ids:
+                        seen_ids.add(rid)
+                        mem: RetrievedMemory = item["mem"]
+                        rank = len(deduped_results)
+                        srcs = source_tracker.get(rid, {mem.retrieval_source})
+                        meta = dict(mem.record.metadata or {})
+                        if len(srcs) > 1:
+                            meta["_converging_sources"] = sorted(srcs)
+                            meta["_coactivation_count"] = len(srcs)
+                            # Synaptic co-activation resonance bonus
+                            mem.relevance_score = min(
+                                0.97, mem.relevance_score + 0.06 * (len(srcs) - 1)
+                            )
+                        if rank < 12 and (is_cognitive_cue or rid in hyde_hit_ids or rank < 8):
+                            rrf_floor = max(0.55, 0.84 - 0.018 * rank)
+                            if mem.relevance_score < rrf_floor:
+                                mem.relevance_score = rrf_floor
+                        if is_cognitive_cue and rid in hyde_hit_ids:
+                            meta["_hyde_promoted"] = True
+                        mem.record.metadata = meta
+                        deduped_results.append(mem)
+                raw_results = deduped_results
+                if len(angle_lists) >= 2:
+                    self._apply_entity_bridge_boost(raw_results, angle_lists, query)
+
+            # Resolve Grounded Proustian Cue Pointers -> verbatim parent episodes
+            if getattr(settings.features, "conway_hierarchy_enabled", True) and raw_results:
+                raw_results = await self._resolve_proustian_and_conway_parents(
+                    raw_results, is_cognitive_cue=is_cognitive_cue
+                )
+
+            # Post-merge ±2 conversational pair contiguity across all prongs (HyDE/BM25/PPR/Proustian)
+            if (
+                getattr(settings.features, "temporal_contiguity_enabled", True)
+                and raw_results
+                and not memory_types
+            ):
+                raw_results = await self._expand_post_merge_contiguity(
+                    tenant_id,
+                    raw_results,
+                    k=2,
+                    max_seeds=8 if is_cognitive_cue else 6,
+                )
+
+            raw_results = drop_graph_results(
+                raw_results, enabled=not settings.features.graph_results_in_packet
+            )
+
+            if self.working_memory is not None and getattr(
+                settings.features, "working_memory_context_binding_enabled", True
+            ):
+                raw_results = await self._overlay_working_memory(
+                    tenant_id, conditioned_query, raw_results, source_session_id=wm_scope
+                )
+
+            # System-1 Query-Side Associative Residual Adapter (zero-LLM cue-trigger bridging)
+            assoc_meta: dict[str, Any] = {}
+            assoc_adapter = getattr(self, "associative_adapter", None)
+            if assoc_adapter is not None and query_embedding is not None:
+                try:
+                    assoc_hits, assoc_meta = await assoc_adapter.augment_and_rescore(
+                        store=getattr(self.retriever.hippocampal, "store", None),
+                        tenant_id=tenant_id,
+                        query_embedding=query_embedding,
+                        candidates=raw_results,
+                        context_filter=context_filter,
+                        namespace=namespace,
+                        source_session_id=source_session_id,
+                        memory_types=memory_types,
+                        top_k=12 if is_cognitive_cue else 8,
+                    )
+                    if assoc_hits:
+                        existing_r_ids = {str(r.record.id) for r in raw_results}
+                        for ah in assoc_hits:
+                            if str(ah.record.id) not in existing_r_ids:
+                                existing_r_ids.add(str(ah.record.id))
+                                raw_results.append(ah)
+                except Exception as exc_assoc:
+                    _logger.debug("associative_adapter_failed", error=str(exc_assoc))
+
+            # Recurrent CA3-PFC Session Inhibition-of-Return (IOR) Enumerative Multi-Hop Loop
+            if not skip_llm_probing and routing_intent == "multi_hop" and not source_session_id:
+                raw_results = await self._session_ior_multihop_probe(
+                    tenant_id,
+                    query,
+                    raw_results,
                     context_filter=context_filter,
                     namespace=namespace,
-                    source_session_id=source_session_id,
                     memory_types=memory_types,
-                    top_k=12 if is_cognitive_cue else 8,
                 )
-                if assoc_hits:
-                    existing_r_ids = {str(r.record.id) for r in raw_results}
-                    for ah in assoc_hits:
-                        if str(ah.record.id) not in existing_r_ids:
-                            existing_r_ids.add(str(ah.record.id))
-                            raw_results.append(ah)
-            except Exception as exc_assoc:
-                _logger.debug("associative_adapter_failed", error=str(exc_assoc))
 
-        # Enforce explicit caller filters across all merged pathways
-        # (including facts, working-memory overlay, Conway parents, and PPR/BM25).
-        if namespace:
-            ns_tag = f"ns:{namespace}"
-            raw_results = [
-                r
-                for r in raw_results
-                if getattr(r.record, "namespace", None) == namespace
-                or ns_tag in (getattr(r.record, "context_tags", None) or [])
-            ]
-        if memory_types:
-            allowed_types = {
-                str(mt.value if hasattr(mt, "value") else mt).lower() for mt in memory_types
-            }
-            raw_results = [
-                r
-                for r in raw_results
-                if str(
-                    r.record.type.value if hasattr(r.record.type, "value") else r.record.type
-                ).lower()
-                in allowed_types
-            ]
-        if since is not None or until is not None:
-            from ..storage.utils import naive_utc
+            # Enforce explicit caller filters across all merged pathways
+            # (including facts, working-memory overlay, Conway parents, and PPR/BM25).
+            if namespace:
+                ns_tag = f"ns:{namespace}"
+                raw_results = [
+                    r
+                    for r in raw_results
+                    if getattr(r.record, "namespace", None) == namespace
+                    or ns_tag in (getattr(r.record, "context_tags", None) or [])
+                ]
+            if memory_types:
+                allowed_types = {
+                    str(mt.value if hasattr(mt, "value") else mt).lower() for mt in memory_types
+                }
+                raw_results = [
+                    r
+                    for r in raw_results
+                    if str(
+                        r.record.type.value if hasattr(r.record.type, "value") else r.record.type
+                    ).lower()
+                    in allowed_types
+                ]
+            if since is not None or until is not None:
+                from ..storage.utils import naive_utc
 
-            since_utc = naive_utc(since)
-            until_utc = naive_utc(until)
-            filtered_time: list[RetrievedMemory] = []
-            for r in raw_results:
-                rec_ts = naive_utc(getattr(r.record, "timestamp", None))
-                if rec_ts is None:
-                    continue
-                if since_utc is not None and rec_ts < since_utc:
-                    continue
-                if until_utc is not None and rec_ts > until_utc:
-                    continue
-                filtered_time.append(r)
-            raw_results = filtered_time
+                since_utc = naive_utc(since)
+                until_utc = naive_utc(until)
+                filtered_time: list[RetrievedMemory] = []
+                for r in raw_results:
+                    rec_ts = naive_utc(getattr(r.record, "timestamp", None))
+                    if rec_ts is None:
+                        continue
+                    if since_utc is not None and rec_ts < since_utc:
+                        continue
+                    if until_utc is not None and rec_ts > until_utc:
+                        continue
+                    filtered_time.append(r)
+                raw_results = filtered_time
 
-        # Rerank a wider pool so Neocortical facts/constraints never starve Hippocampal episodes,
-        # modulated by LC-NE recommended_candidate_pool, then run Stage-2 Judged Delivery.
-        neuro_pool = int(neuro_dict.get("candidate_pool") or 45)
-        wide_cap = max(max_results + 25, neuro_pool, 45)
-        wide_reranked = await self.reranker.rerank(
-            raw_results, query, max_results=wide_cap, ce_temperature=ce_temperature
-        )
+            # Rerank a wider pool so Neocortical facts/constraints never starve Hippocampal episodes,
+            # modulated by LC-NE recommended_candidate_pool, then run Stage-2 Judged Delivery.
+            neuro_pool = int(neuro_dict.get("candidate_pool") or 45)
+            wide_cap = max(max_results + 25, neuro_pool, 45)
+            skip_ce_fast = False
+            if skip_llm_probing:
+                try:
+                    from .cross_encoder import get_cross_encoder
 
-        def _is_chapter_gist_mem(m: RetrievedMemory) -> bool:
-            rmeta = m.record.metadata or {}
-            txt = str(m.record.text or "")
-            return bool(
-                rmeta.get("conway_tier") == "chapter_gist" or txt.startswith("[Chapter Summary")
-            )
-
-        def _is_raw_dialogue_dump_gist(m: RetrievedMemory) -> bool:
-            txt = str(m.record.text or "")
-            return txt.startswith("[Chapter Summary") and "] Session dialogue (" in txt
-
-        llm_grounding_info: dict[str, Any] = {}
-        if (
-            judged_delivery_on
-            and self._hyde_generator is not None
-            and hasattr(self._hyde_generator, "evaluate_candidates_and_grounding")
-            and len(wide_reranked) >= 2
-        ):
+                    ce_inst = get_cross_encoder()
+                    ce_inst._ensure_loaded()
+                    skip_ce_fast = ce_inst.device == "cpu"
+                except Exception:
+                    skip_ce_fast = False
             try:
-                eval_pool: list[tuple[int, RetrievedMemory]] = []
-                eval_gist_count = 0
-                for idx_w, m in enumerate(wide_reranked):
-                    if (m.record.metadata or {}).get("proustian_cue_pointer"):
-                        continue
-                    if _is_raw_dialogue_dump_gist(m):
-                        continue
-                    if _is_chapter_gist_mem(m):
-                        if eval_gist_count >= 2:
-                            continue
-                        eval_gist_count += 1
-                    eval_pool.append((idx_w, m))
-                    if len(eval_pool) >= 36:
-                        break
-                cand_lines: list[str] = []
-                for _, m in eval_pool:
-                    rmeta = m.record.metadata or {}
-                    said = (
-                        m.record.timestamp.strftime("%Y-%m-%d")
-                        if hasattr(m.record.timestamp, "strftime")
-                        else ""
-                    )
-                    ev_d = str(rmeta.get("event_date_display") or rmeta.get("event_date") or "")[
-                        :16
-                    ]
-                    d_hdr = (
-                        f"[{said}, refers to {ev_d}] "
-                        if (said and ev_d and ev_d != said)
-                        else (f"[{said}] " if said else "")
-                    )
-                    spk = str(rmeta.get("speaker") or "").strip()
-                    txt = str(m.record.text or "").strip()
-                    s_hdr = f"{spk}: " if spk and not txt.startswith(f"{spk}:") else ""
-                    cand_lines.append(f"{d_hdr}{s_hdr}{txt}")
-
-                jd_res = await self._hyde_generator.evaluate_candidates_and_grounding(
+                wide_reranked = await self.reranker.rerank(
+                    raw_results,
                     query,
-                    cand_lines,
-                    is_cognitive=is_cognitive_cue,
-                    routing_intent=routing_intent,
+                    max_results=wide_cap,
+                    ce_temperature=ce_temperature,
+                    skip_cross_encoder=skip_ce_fast,
                 )
-                if jd_res:
-                    llm_grounding_info = {
-                        "grounding": jd_res.get("grounding", ""),
-                        "swap_note": jd_res.get("swap_note", ""),
-                        "selected_count": len(jd_res.get("selected_indices") or []),
-                    }
-                    sel_local = jd_res.get("selected_indices") or []
-                    chosen_orig_indices = [
-                        eval_pool[c][0] for c in sel_local if 0 <= c < len(eval_pool)
-                    ]
-                    chosen_orig_set = set(chosen_orig_indices)
-                    promoted_sel: list[RetrievedMemory] = []
-                    for rank_i, orig_i in enumerate(chosen_orig_indices):
-                        m = wide_reranked[orig_i]
-                        m.relevance_score = max(m.relevance_score, 0.99 - 0.008 * rank_i)
-                        m_meta = dict(m.record.metadata or {})
-                        m_meta["_llm_selected"] = True
-                        if is_cognitive_cue:
-                            m_meta["_hyde_promoted"] = True
-                        m.record.metadata = m_meta
-                        promoted_sel.append(m)
+            except TypeError:
+                wide_reranked = await self.reranker.rerank(
+                    raw_results, query, max_results=wide_cap, ce_temperature=ce_temperature
+                )
 
-                    # Optional targeted 2nd-hop bridge fetch when Stage-2 spots an unresolved reference
-                    bridge_q = str(jd_res.get("bridge_query") or "").strip()
-                    bridge_added: list[RetrievedMemory] = []
-                    if bridge_q and not source_session_id:
-                        try:
-                            from .planner import RetrievalPlan, RetrievalSource, RetrievalStep
+            def _is_chapter_gist_mem(m: RetrievedMemory) -> bool:
+                rmeta = m.record.metadata or {}
+                txt = str(m.record.text or "")
+                return bool(
+                    rmeta.get("conway_tier") == "chapter_gist" or txt.startswith("[Chapter Summary")
+                )
 
-                            b_emb = await self.retriever.hippocampal.embeddings.embed(bridge_q)
-                            b_plan = RetrievalPlan(
-                                query=bridge_q,
-                                analysis=plan.analysis,
-                                steps=[
-                                    RetrievalStep(
-                                        source=RetrievalSource.VECTOR,
-                                        query=bridge_q,
-                                        top_k=12,
-                                        priority=1,
-                                        timeout_ms=5000,
-                                    )
-                                ],
-                                parallel_steps=[[0]],
-                                total_timeout_ms=8000,
-                                max_results=12,
-                            )
-                            b_dense = await self.retriever.retrieve(
-                                tenant_id,
-                                b_plan,
-                                context_filter=context_filter,
-                                query_embedding=b_emb.embedding,
-                            )
-                            b_lex = (
-                                await self._sparse_bm25_augment(
-                                    tenant_id,
-                                    bridge_q,
-                                    top_k=8,
-                                    context_filter=context_filter,
-                                    memory_types=memory_types,
-                                )
-                                if run_bm25
-                                else []
-                            )
-                            existing_w_ids = {str(x.record.id) for x in wide_reranked}
-                            for bm in b_dense[:4] + b_lex[:3]:
-                                bid = str(bm.record.id)
-                                if bid not in existing_w_ids and not _is_chapter_gist_mem(bm):
-                                    existing_w_ids.add(bid)
-                                    bm.relevance_score = max(bm.relevance_score, 0.91)
-                                    bmeta = dict(bm.record.metadata or {})
-                                    bmeta["_llm_selected"] = True
-                                    bm.record.metadata = bmeta
-                                    bridge_added.append(bm)
-                                    if len(bridge_added) >= 3:
-                                        break
-                        except Exception as exc_b:
-                            _logger.debug("judged_bridge_hop_failed", error=str(exc_b))
+            def _is_raw_dialogue_dump_gist(m: RetrievedMemory) -> bool:
+                txt = str(m.record.text or "")
+                return txt.startswith("[Chapter Summary") and "] Session dialogue (" in txt
 
-                    rest_wide = [
-                        m for idx_w, m in enumerate(wide_reranked) if idx_w not in chosen_orig_set
-                    ]
-                    wide_reranked = promoted_sel + bridge_added + rest_wide
-                    if (
-                        promoted_sel
-                        and getattr(settings.features, "temporal_contiguity_enabled", True)
-                        and not memory_types
-                    ):
-                        wide_reranked = await self._expand_post_merge_contiguity(
-                            tenant_id,
-                            wide_reranked,
-                            k=2,
-                            max_seeds=min(4, len(promoted_sel)),
-                        )
-            except Exception as exc_jd:
-                _logger.debug("judged_delivery_stage_failed", error=str(exc_jd))
-
-        if len(wide_reranked) <= max_results:
-            reranked = [m for m in wide_reranked if not _is_raw_dialogue_dump_gist(m)]
-        else:
-            from ..core.enums import MemoryType
-
-            def _is_pure_episode(m: RetrievedMemory) -> bool:
-                meta = m.record.metadata or {}
-                if meta.get("proustian_cue_pointer") or _is_chapter_gist_mem(m):
-                    return False
-                if m.retrieval_source in ("facts", "constraints"):
-                    return False
-                if m.record.type in (
-                    MemoryType.SEMANTIC_FACT,
-                    MemoryType.PREFERENCE,
-                    MemoryType.PROCEDURE,
-                ):
-                    return False
-                if m.record.type in (MemoryType.CONSTRAINT, MemoryType.GOTCHA):
-                    # On Cognitive cues (or when promoted / high relevance), verbatim CONSTRAINT
-                    # turns are genuine hippocampal dialogue episodes and must never be capped out.
-                    return bool(
-                        is_cognitive_cue
-                        or meta.get("_llm_selected")
-                        or meta.get("_proustian_promoted")
-                        or meta.get("_hyde_promoted")
-                        or meta.get("_associative_boosted")
-                        or m.relevance_score >= 0.72
+            llm_grounding_info: dict[str, Any] = {}
+            if (
+                not skip_llm_probing
+                and judged_delivery_on
+                and self._hyde_generator is not None
+                and hasattr(self._hyde_generator, "evaluate_candidates_and_grounding")
+                and len(wide_reranked) >= 2
+            ):
+                try:
+                    stage2_bypassed = False
+                    ce_top0 = float((wide_reranked[0].record.metadata or {}).get("_ce_score", 0.0))
+                    ce_top4 = (
+                        float((wide_reranked[4].record.metadata or {}).get("_ce_score", 0.0))
+                        if len(wide_reranked) >= 5
+                        else 0.0
                     )
-                return True
+                    if (
+                        not is_cognitive_cue
+                        and routing_intent in ("single_hop", "preference_lookup", "identity_lookup")
+                        and not any(cue in q_low for cue in _STAGE2_LIST_CUES)
+                        and len(wide_reranked) >= 1
+                        and ce_top0 >= 0.70
+                        and (len(wide_reranked) < 5 or (ce_top0 - ce_top4) >= 0.16)
+                    ):
+                        from .reality_monitor import CA1RealityMonitor
 
-            pure_eps = [m for m in wide_reranked if _is_pure_episode(m)]
-            constraints_pool = [
-                m
-                for m in wide_reranked
-                if m.record.type in (MemoryType.CONSTRAINT, MemoryType.GOTCHA)
-                and not _is_pure_episode(m)
-                and m.relevance_score >= 0.58
-            ]
-            atomic_facts_pool = [
-                m
-                for m in wide_reranked
-                if not _is_pure_episode(m)
-                and m.record.type not in (MemoryType.CONSTRAINT, MemoryType.GOTCHA)
-                and not _is_chapter_gist_mem(m)
-                and m.relevance_score >= 0.58
-            ]
-            chapter_gists_pool = [
-                m
-                for m in wide_reranked
-                if _is_chapter_gist_mem(m)
-                and not _is_raw_dialogue_dump_gist(m)
-                and m.relevance_score >= 0.62
-            ]
-            c_cap = 6 if is_cognitive_cue else 4
-            f_cap = 3 if is_cognitive_cue else 4
-            g_cap = 0 if is_cognitive_cue else 1
-            chosen_aux = (
-                constraints_pool[:c_cap] + atomic_facts_pool[:f_cap] + chapter_gists_pool[:g_cap]
-            )
-            ep_cap = max(1, max_results - len(chosen_aux))
-            chosen_eps = pure_eps[:ep_cap]
-            keep_ids = {id(m) for m in (chosen_eps + chosen_aux)}
-            reranked = [m for m in wide_reranked if id(m) in keep_ids][:max_results]
+                        rm_report = CA1RealityMonitor.inspect(query, wide_reranked[:8])
+                        top0_text = str(getattr(wide_reranked[0].record, "text", "") or "").lower()
+                        if (
+                            not rm_report.has_mismatch
+                            and _all_anchors_in_text(query, top0_text)
+                            and _content_word_coverage(query, top0_text) >= 0.75
+                        ):
+                            llm_grounding_info = {
+                                "grounding": "supported",
+                                "swap_note": "",
+                                "selected_count": 1,
+                            }
+                            stage2_bypassed = True
 
-        # Round 2 Cognitive Cue Selection fallback (only when Stage-2 judged delivery did not run)
-        if (
-            not llm_grounding_info
-            and is_cognitive_cue
-            and self._hyde_generator is not None
-            and hasattr(self._hyde_generator, "select_cognitive_cues")
-            and len(reranked) > 3
-        ):
-            try:
-                verbatim_pool = [
-                    (idx_r, m)
-                    for idx_r, m in enumerate(reranked[:24])
-                    if not (m.record.metadata or {}).get("proustian_cue_pointer")
+                    if not stage2_bypassed:
+                        # Keep full 36-candidate pool on Cognitive so distant cue turns at rank 25..36
+                        # are never truncated before Stage-2 LLM selection.
+                        max_eval = (
+                            36
+                            if is_cognitive_cue
+                            else (24 if routing_intent == "single_hop" else 32)
+                        )
+                        eval_pool: list[tuple[int, RetrievedMemory]] = []
+                        eval_gist_count = 0
+                        for idx_w, m in enumerate(wide_reranked):
+                            if (m.record.metadata or {}).get("proustian_cue_pointer"):
+                                continue
+                            if _is_raw_dialogue_dump_gist(m):
+                                continue
+                            if _is_chapter_gist_mem(m):
+                                if eval_gist_count >= 2:
+                                    continue
+                                eval_gist_count += 1
+                            eval_pool.append((idx_w, m))
+                            if len(eval_pool) >= max_eval:
+                                break
+                        cand_lines: list[str] = []
+                        for _, m in eval_pool:
+                            rmeta = m.record.metadata or {}
+                            said = (
+                                m.record.timestamp.strftime("%Y-%m-%d")
+                                if hasattr(m.record.timestamp, "strftime")
+                                else ""
+                            )
+                            ev_d = str(
+                                rmeta.get("event_date_display") or rmeta.get("event_date") or ""
+                            )[:72]
+                            d_hdr = (
+                                f"[{said}, refers to {ev_d}] "
+                                if (said and ev_d and ev_d != said)
+                                else (f"[{said}] " if said else "")
+                            )
+                            spk = str(rmeta.get("speaker") or "").strip()
+                            txt = str(m.record.text or "").strip()
+                            s_hdr = f"{spk}: " if spk and not txt.startswith(f"{spk}:") else ""
+                            cand_lines.append(f"{d_hdr}{s_hdr}{txt}")
+
+                        try:
+                            jd_res = await self._hyde_generator.evaluate_candidates_and_grounding(
+                                query,
+                                cand_lines,
+                                is_cognitive=is_cognitive_cue,
+                                routing_intent=routing_intent,
+                                max_candidates=max_eval,
+                            )
+                        except TypeError:
+                            jd_res = await self._hyde_generator.evaluate_candidates_and_grounding(
+                                query,
+                                cand_lines,
+                                is_cognitive=is_cognitive_cue,
+                                routing_intent=routing_intent,
+                            )
+                        if jd_res:
+                            llm_grounding_info = {
+                                "grounding": jd_res.get("grounding", ""),
+                                "swap_note": jd_res.get("swap_note", ""),
+                                "selected_count": len(jd_res.get("selected_indices") or []),
+                            }
+                            sel_local = jd_res.get("selected_indices") or []
+                            chosen_orig_indices = [
+                                eval_pool[c][0] for c in sel_local if 0 <= c < len(eval_pool)
+                            ]
+                            chosen_orig_set = set(chosen_orig_indices)
+                            promoted_sel: list[RetrievedMemory] = []
+                            for rank_i, orig_i in enumerate(chosen_orig_indices):
+                                m = wide_reranked[orig_i]
+                                m.relevance_score = max(m.relevance_score, 0.99 - 0.008 * rank_i)
+                                m_meta = dict(m.record.metadata or {})
+                                m_meta["_llm_selected"] = True
+                                if is_cognitive_cue:
+                                    m_meta["_hyde_promoted"] = True
+                                m.record.metadata = m_meta
+                                promoted_sel.append(m)
+
+                            # Optional targeted 2nd-hop bridge fetch when Stage-2 spots an unresolved reference
+                            bridge_q = str(jd_res.get("bridge_query") or "").strip()
+                            bridge_added: list[RetrievedMemory] = []
+                            if bridge_q and not source_session_id:
+                                try:
+                                    from .planner import (
+                                        RetrievalPlan,
+                                        RetrievalSource,
+                                        RetrievalStep,
+                                    )
+
+                                    b_plan = RetrievalPlan(
+                                        query=bridge_q,
+                                        analysis=plan.analysis,
+                                        steps=[
+                                            RetrievalStep(
+                                                source=RetrievalSource.VECTOR,
+                                                query=bridge_q,
+                                                top_k=12,
+                                                priority=1,
+                                                timeout_ms=5000,
+                                            )
+                                        ],
+                                        parallel_steps=[[0]],
+                                        total_timeout_ms=8000,
+                                        max_results=12,
+                                    )
+
+                                    async def _run_b_dense() -> list[RetrievedMemory]:
+                                        b_emb = await self.retriever.hippocampal.embeddings.embed(
+                                            bridge_q
+                                        )
+                                        return await self.retriever.retrieve(
+                                            tenant_id,
+                                            b_plan,
+                                            context_filter=context_filter,
+                                            query_embedding=b_emb.embedding,
+                                            skip_expansion=True,
+                                            track_access=False,
+                                            skip_contiguity=True,
+                                        )
+
+                                    async def _run_b_lex() -> list[RetrievedMemory]:
+                                        if not run_bm25:
+                                            return []
+                                        return await self._sparse_bm25_augment(
+                                            tenant_id,
+                                            bridge_q,
+                                            top_k=8,
+                                            context_filter=context_filter,
+                                            memory_types=memory_types,
+                                        )
+
+                                    b_dense, b_lex = await asyncio.gather(
+                                        _run_b_dense(), _run_b_lex()
+                                    )
+                                    existing_w_ids = {str(x.record.id) for x in wide_reranked}
+                                    for bm in b_dense[:4] + b_lex[:3]:
+                                        bid = str(bm.record.id)
+                                        if bid not in existing_w_ids and not _is_chapter_gist_mem(
+                                            bm
+                                        ):
+                                            existing_w_ids.add(bid)
+                                            bm.relevance_score = max(bm.relevance_score, 0.91)
+                                            bmeta = dict(bm.record.metadata or {})
+                                            bmeta["_llm_selected"] = True
+                                            bm.record.metadata = bmeta
+                                            bridge_added.append(bm)
+                                            if len(bridge_added) >= 3:
+                                                break
+                                except Exception as exc_b:
+                                    _logger.debug("judged_bridge_hop_failed", error=str(exc_b))
+
+                            rest_wide = [
+                                m
+                                for idx_w, m in enumerate(wide_reranked)
+                                if idx_w not in chosen_orig_set
+                            ]
+                            wide_reranked = promoted_sel + bridge_added + rest_wide
+                            if (
+                                promoted_sel
+                                and getattr(settings.features, "temporal_contiguity_enabled", True)
+                                and not memory_types
+                            ):
+                                wide_reranked = await self._expand_post_merge_contiguity(
+                                    tenant_id,
+                                    wide_reranked,
+                                    k=2,
+                                    max_seeds=min(4, len(promoted_sel)),
+                                )
+                except Exception as exc_jd:
+                    _logger.debug("judged_delivery_stage_failed", error=str(exc_jd))
+
+            if len(wide_reranked) <= max_results:
+                reranked = [m for m in wide_reranked if not _is_raw_dialogue_dump_gist(m)]
+            else:
+                from ..core.enums import MemoryType
+
+                def _is_pure_episode(m: RetrievedMemory) -> bool:
+                    meta = m.record.metadata or {}
+                    if meta.get("proustian_cue_pointer") or _is_chapter_gist_mem(m):
+                        return False
+                    if m.retrieval_source in ("facts", "constraints"):
+                        return False
+                    if m.record.type in (
+                        MemoryType.SEMANTIC_FACT,
+                        MemoryType.PREFERENCE,
+                        MemoryType.PROCEDURE,
+                    ):
+                        return False
+                    if m.record.type in (MemoryType.CONSTRAINT, MemoryType.GOTCHA):
+                        # On Cognitive cues (or when promoted / high relevance), verbatim CONSTRAINT
+                        # turns are genuine hippocampal dialogue episodes and must never be capped out.
+                        return bool(
+                            is_cognitive_cue
+                            or meta.get("_llm_selected")
+                            or meta.get("_proustian_promoted")
+                            or meta.get("_hyde_promoted")
+                            or meta.get("_associative_boosted")
+                            or m.relevance_score >= 0.72
+                        )
+                    return True
+
+                pure_eps = [m for m in wide_reranked if _is_pure_episode(m)]
+                constraints_pool = [
+                    m
+                    for m in wide_reranked
+                    if m.record.type in (MemoryType.CONSTRAINT, MemoryType.GOTCHA)
+                    and not _is_pure_episode(m)
+                    and not (m.record.metadata or {}).get("proustian_cue_pointer")
+                    and m.relevance_score >= 0.58
                 ]
-                cand_texts = [
-                    f"({(m.record.metadata or {}).get('speaker', '')}) {m.record.text}".strip()
-                    for _, m in verbatim_pool
+                atomic_facts_pool = [
+                    m
+                    for m in wide_reranked
+                    if not _is_pure_episode(m)
+                    and m.record.type not in (MemoryType.CONSTRAINT, MemoryType.GOTCHA)
+                    and not _is_chapter_gist_mem(m)
+                    and m.relevance_score >= 0.58
                 ]
-                chosen_local = await self._hyde_generator.select_cognitive_cues(query, cand_texts)
-                if chosen_local:
-                    chosen_orig = [
-                        verbatim_pool[c][0] for c in chosen_local if c < len(verbatim_pool)
+                chapter_gists_pool = [
+                    m
+                    for m in wide_reranked
+                    if _is_chapter_gist_mem(m)
+                    and not _is_raw_dialogue_dump_gist(m)
+                    and m.relevance_score >= 0.62
+                ]
+                c_cap = 6 if is_cognitive_cue else (2 if routing_intent == "multi_hop" else 4)
+                f_cap = 3 if (is_cognitive_cue or routing_intent == "multi_hop") else 4
+                g_cap = 0 if (is_cognitive_cue or routing_intent == "multi_hop") else 1
+                chosen_aux = (
+                    constraints_pool[:c_cap]
+                    + atomic_facts_pool[:f_cap]
+                    + chapter_gists_pool[:g_cap]
+                )
+                ep_cap = max(1, max_results - len(chosen_aux))
+                chosen_eps = pure_eps[:ep_cap]
+                keep_ids = {id(m) for m in (chosen_eps + chosen_aux)}
+                reranked = [m for m in wide_reranked if id(m) in keep_ids][:max_results]
+
+            # Round 2 Cognitive Cue Selection fallback (only when Stage-2 judged delivery did not run)
+            if (
+                not skip_llm_probing
+                and not llm_grounding_info
+                and is_cognitive_cue
+                and self._hyde_generator is not None
+                and hasattr(self._hyde_generator, "select_cognitive_cues")
+                and len(reranked) > 3
+            ):
+                try:
+                    verbatim_pool = [
+                        (idx_r, m)
+                        for idx_r, m in enumerate(reranked[:24])
+                        if not (m.record.metadata or {}).get("proustian_cue_pointer")
                     ]
-                    promoted = []
-                    chosen_set = set(chosen_orig)
-                    for rank_i, idx in enumerate(chosen_orig):
-                        m = reranked[idx]
-                        m.relevance_score = max(m.relevance_score, 0.99 - 0.01 * rank_i)
-                        meta = dict(m.record.metadata or {})
-                        meta["_hyde_promoted"] = True
-                        m.record.metadata = meta
-                        promoted.append(m)
-                    rest = [m for i, m in enumerate(reranked) if i not in chosen_set]
-                    reranked = promoted + rest
-            except Exception as exc:
-                _logger.debug("cognitive_cue_selection_failed", error=str(exc))
+                    cand_texts = [
+                        f"({(m.record.metadata or {}).get('speaker', '')}) {m.record.text}".strip()
+                        for _, m in verbatim_pool
+                    ]
+                    chosen_local = await self._hyde_generator.select_cognitive_cues(
+                        query, cand_texts
+                    )
+                    if chosen_local:
+                        chosen_orig = [
+                            verbatim_pool[c][0] for c in chosen_local if c < len(verbatim_pool)
+                        ]
+                        promoted = []
+                        chosen_set = set(chosen_orig)
+                        for rank_i, idx in enumerate(chosen_orig):
+                            m = reranked[idx]
+                            m.relevance_score = max(m.relevance_score, 0.99 - 0.01 * rank_i)
+                            meta = dict(m.record.metadata or {})
+                            meta["_hyde_promoted"] = True
+                            m.record.metadata = meta
+                            promoted.append(m)
+                        rest = [m for i, m in enumerate(reranked) if i not in chosen_set]
+                        reranked = promoted + rest
+                except Exception as exc:
+                    _logger.debug("cognitive_cue_selection_failed", error=str(exc))
 
-        raw_meta = plan.analysis.metadata.get("retrieval_meta")
-        retrieval_meta: dict[str, Any] | None = (
-            dict(raw_meta) if isinstance(raw_meta, dict) else None
-        )
-        if neuro_dict and reranked:
-            if retrieval_meta is None:
-                retrieval_meta = {}
-            retrieval_meta["neuromodulation"] = neuro_dict
-        if llm_grounding_info:
-            if retrieval_meta is None:
-                retrieval_meta = {}
-            retrieval_meta["llm_grounding"] = llm_grounding_info
-        if assoc_meta and (
-            assoc_meta.get("candidates_boosted") or assoc_meta.get("associative_hits")
-        ):
-            if retrieval_meta is None:
-                retrieval_meta = {}
-            retrieval_meta["associative_adapter"] = assoc_meta
-        if wm_exec_slice and (
-            wm_exec_slice.get("active_goals")
-            or wm_exec_slice.get("active_subtasks")
-            or wm_exec_slice.get("recent_errors")
-            or wm_exec_slice.get("recent_turns")
-        ):
-            if retrieval_meta is None:
-                retrieval_meta = {}
-            retrieval_meta["working_memory"] = {
-                "active_goals": wm_exec_slice.get("active_goals", []),
-                "active_subtasks": wm_exec_slice.get("active_subtasks", []),
-                "recent_errors": wm_exec_slice.get("recent_errors", []),
-                "active_entities": wm_exec_slice.get("active_entities", []),
-                "markdown_lines": wm_exec_slice.get("markdown_lines", []),
-            }
+            raw_meta = plan.analysis.metadata.get("retrieval_meta")
+            retrieval_meta: dict[str, Any] | None = (
+                dict(raw_meta) if isinstance(raw_meta, dict) else None
+            )
+            if neuro_dict and reranked:
+                if retrieval_meta is None:
+                    retrieval_meta = {}
+                retrieval_meta["neuromodulation"] = neuro_dict
+            if llm_grounding_info:
+                if retrieval_meta is None:
+                    retrieval_meta = {}
+                retrieval_meta["llm_grounding"] = llm_grounding_info
+            if assoc_meta and (
+                assoc_meta.get("candidates_boosted") or assoc_meta.get("associative_hits")
+            ):
+                if retrieval_meta is None:
+                    retrieval_meta = {}
+                retrieval_meta["associative_adapter"] = assoc_meta
+            if wm_exec_slice and (
+                wm_exec_slice.get("active_goals")
+                or wm_exec_slice.get("active_subtasks")
+                or wm_exec_slice.get("recent_errors")
+                or wm_exec_slice.get("recent_turns")
+            ):
+                if retrieval_meta is None:
+                    retrieval_meta = {}
+                retrieval_meta["working_memory"] = {
+                    "active_goals": wm_exec_slice.get("active_goals", []),
+                    "active_subtasks": wm_exec_slice.get("active_subtasks", []),
+                    "recent_errors": wm_exec_slice.get("recent_errors", []),
+                    "active_entities": wm_exec_slice.get("active_entities", []),
+                    "markdown_lines": wm_exec_slice.get("markdown_lines", []),
+                }
 
-        # Attach Conway Tier-3 Persistent DMN Self-Profiles & Procedural Skill Playbooks
-        dmn_lines: list[str] = []
-        if self.dmn_store is not None and getattr(
-            settings.features, "conway_hierarchy_enabled", True
-        ):
-            try:
-                dmn_lines = await self.dmn_store.get_formatted_profiles(tenant_id, query)
+            # Attach Conway Tier-3 Persistent DMN Self-Profiles & Procedural Skill Playbooks
+            dmn_lines: list[str] = []
+            if dmn_task is not None:
+                dmn_lines = await dmn_task
                 if dmn_lines:
                     if retrieval_meta is None:
                         retrieval_meta = {}
                     retrieval_meta["dmn_self_profiles"] = dmn_lines
-            except Exception:
-                pass
 
-        proc_lines: list[str] = []
-        if self.procedural_engine is not None and getattr(
-            settings.features, "procedural_rpe_enabled", True
-        ):
-            try:
-                skills = await self.procedural_engine.retrieve_skills(
-                    tenant_id, query, query_embedding=query_embedding, top_k=3
-                )
-                if skills:
-                    proc_lines = [s.format_playbook_line() for s in skills]
+            proc_lines: list[str] = []
+            if proc_task is not None:
+                proc_lines = await proc_task
+                if proc_lines:
                     if retrieval_meta is None:
                         retrieval_meta = {}
                     retrieval_meta["procedural_skills"] = proc_lines
-            except Exception:
-                pass
 
-        sufficiency = assess_sufficiency(reranked)
-        if return_packet:
-            if llm_grounding_info:
-                packet = self.packet_builder.build(
-                    reranked, query, llm_grounding=llm_grounding_info
-                )
-            else:
-                packet = self.packet_builder.build(reranked, query)
-            if getattr(settings.features, "preplay_simulation_enabled", True) and (
-                is_cognitive_cue or proc_lines
-            ):
+            if reranked:
                 try:
-                    from .preplay import HippocampalPreplaySimulator
+                    from .reality_monitor import CA1RealityMonitor
 
-                    alerts = HippocampalPreplaySimulator.inline_packet_check(
-                        query, packet, dmn_lines=dmn_lines, procedural_lines=proc_lines
-                    )
-                    if alerts:
-                        if retrieval_meta is None:
-                            retrieval_meta = {}
-                        retrieval_meta["preplay_alerts"] = alerts
+                    rm_verdict = CA1RealityMonitor.inspect(query, reranked)
+                    rm_meta_payload = {
+                        "verification_status": rm_verdict.verification_status,
+                        "has_mismatch": rm_verdict.has_mismatch,
+                        "mismatch_evidence": list(rm_verdict.mismatch_evidence),
+                    }
+                    if retrieval_meta is None:
+                        retrieval_meta = {}
+                    retrieval_meta["reality_monitoring"] = rm_meta_payload
                 except Exception:
                     pass
 
-            packet.retrieval_meta = retrieval_meta
-            packet.sufficiency = sufficiency
-            if packet.all_memories and getattr(settings.features, "intrinsic_memory_enabled", True):
-                spec = self.compute_intrinsic_spec(
-                    packet, tenant_id=tenant_id, intent=plan.analysis.intent.value
+            sufficiency = assess_sufficiency(reranked)
+            _schedule_access_count_update(self.retriever.hippocampal, reranked)
+            if return_packet:
+                if llm_grounding_info:
+                    packet = self.packet_builder.build(
+                        reranked, query, llm_grounding=llm_grounding_info
+                    )
+                else:
+                    packet = self.packet_builder.build(reranked, query)
+                if getattr(settings.features, "preplay_simulation_enabled", True) and (
+                    is_cognitive_cue or proc_lines
+                ):
+                    try:
+                        from .preplay import HippocampalPreplaySimulator
+
+                        alerts = HippocampalPreplaySimulator.inline_packet_check(
+                            query, packet, dmn_lines=dmn_lines, procedural_lines=proc_lines
+                        )
+                        if alerts:
+                            if retrieval_meta is None:
+                                retrieval_meta = {}
+                            retrieval_meta["preplay_alerts"] = alerts
+                    except Exception:
+                        pass
+
+                packet.retrieval_meta = retrieval_meta
+                packet.sufficiency = sufficiency
+                if packet.all_memories and getattr(
+                    settings.features, "intrinsic_memory_enabled", True
+                ):
+                    spec = self.compute_intrinsic_spec(
+                        packet, tenant_id=tenant_id, intent=plan.analysis.intent.value
+                    )
+                    meta_copy = dict(packet.retrieval_meta or {})
+                    meta_copy["intrinsic_injection"] = spec.to_dict()
+                    packet.retrieval_meta = meta_copy
+                return packet
+            return MemoryPacket(
+                query=query,
+                recent_episodes=reranked,
+                retrieval_meta=retrieval_meta,
+                sufficiency=sufficiency,
+            )
+        finally:
+            for _bg_task in (hyde_expand_task, dmn_task, proc_task):
+                if _bg_task is not None and not _bg_task.done():
+                    _bg_task.cancel()
+
+    async def _session_ior_multihop_probe(
+        self,
+        tenant_id: str,
+        query: str,
+        raw_results: list[RetrievedMemory],
+        *,
+        context_filter: list[str] | None = None,
+        namespace: str | None = None,
+        memory_types: list[str] | None = None,
+    ) -> list[RetrievedMemory]:
+        """Zero-LLM Pass-2 Session Inhibition-of-Return (IOR) probe for multi-hop queries."""
+        try:
+            visited_sessions = {
+                str(
+                    (m.record.metadata or {}).get("source_session_id")
+                    or getattr(m.record, "source_session_id", None)
+                    or ""
                 )
-                meta_copy = dict(packet.retrieval_meta or {})
-                meta_copy["intrinsic_injection"] = spec.to_dict()
-                packet.retrieval_meta = meta_copy
-            return packet
-        return MemoryPacket(
-            query=query,
-            recent_episodes=reranked,
-            retrieval_meta=retrieval_meta,
-            sufficiency=sufficiency,
-        )
+                for m in raw_results[:8]
+            } - {""}
+
+            query_subjects = list(
+                dict.fromkeys(
+                    w
+                    for w in re.findall(r"\b[A-Z][a-zA-Z0-9]{2,}\b", query or "")
+                    if w.lower() not in _ANCHOR_STOPWORDS
+                )
+            )
+            subj_lows = {s.lower() for s in query_subjects}
+            pred_tokens = list(
+                dict.fromkeys(
+                    w
+                    for w in re.findall(r"[a-z0-9]{3,}", (query or "").lower())
+                    if w not in _ANCHOR_STOPWORDS and w not in subj_lows
+                )
+            )
+            probe_query = " ".join(query_subjects + pred_tokens[:8]) or query
+            subj_or_pred = " ".join(query_subjects[:2] + pred_tokens[:4]) or probe_query
+
+            hipp = getattr(self, "hippocampal", None) or getattr(
+                getattr(self, "retriever", None), "hippocampal", None
+            )
+            neo = getattr(self, "neocortical", None) or getattr(
+                getattr(self, "retriever", None), "neocortical", None
+            )
+
+            ior_filters: dict[str, Any] = {"exclude_expired": True}
+            if namespace:
+                ior_filters["namespace"] = namespace
+            if memory_types:
+                ior_filters["type"] = memory_types
+
+            hipp_hits: list[Any] = []
+            search_fn = getattr(hipp, "search", None)
+            if callable(search_fn):
+                try:
+                    maybe_coro = search_fn(
+                        tenant_id,
+                        query=probe_query,
+                        top_k=24,
+                        context_filter=context_filter,
+                        filters=ior_filters,
+                        track_access=False,
+                    )
+                except TypeError:
+                    try:
+                        maybe_coro = search_fn(
+                            query=probe_query,
+                            top_k=24,
+                            skip_expansion=True,
+                            track_access=False,
+                        )
+                    except TypeError:
+                        maybe_coro = search_fn(tenant_id, query=probe_query, top_k=24)
+                if inspect.isawaitable(maybe_coro):
+                    res = await maybe_coro
+                    if isinstance(res, list):
+                        hipp_hits = res
+
+            fact_hits: list[Any] = []
+            facts_store = getattr(neo, "facts", None)
+            search_facts_fn = getattr(facts_store, "search_facts", None)
+            if callable(search_facts_fn):
+                try:
+                    maybe_f = search_facts_fn(tenant_id, subj_or_pred, limit=12)
+                    if inspect.isawaitable(maybe_f):
+                        f_res = await maybe_f
+                        if isinstance(f_res, list):
+                            fact_hits = f_res
+                except Exception:
+                    fact_hits = []
+
+            if not hipp_hits and not fact_hits:
+                return raw_results
+
+            from ..core.enums import MemorySource, MemoryType
+            from ..core.schemas import MemoryRecord, Provenance
+
+            merged = list(raw_results)
+            existing_ids = {str(r.record.id) for r in merged}
+            existing_texts = {str(r.record.text or "") for r in merged}
+            per_session_counts: dict[str, int] = {}
+            injected_eps = 0
+
+            for item in hipp_hits:
+                rec = getattr(item, "record", item)
+                rec_text = getattr(rec, "text", None)
+                if not isinstance(rec_text, str) or not rec_text.strip():
+                    continue
+                rid = str(getattr(rec, "id", ""))
+                if not rid or rid in existing_ids:
+                    continue
+                rec_meta = getattr(rec, "metadata", None) or {}
+                if (
+                    rec_meta.get("proustian_cue_pointer")
+                    or rec_meta.get("conway_tier") == "chapter_gist"
+                    or getattr(rec, "type", None) == MemoryType.SEMANTIC_FACT
+                ):
+                    continue
+                sid = str(
+                    rec_meta.get("source_session_id")
+                    or getattr(rec, "source_session_id", None)
+                    or ""
+                )
+                if visited_sessions and (not sid or sid in visited_sessions):
+                    continue
+                rec_txt_low = rec_text.lower()
+                if subj_lows:
+                    rec_spk_low = str(rec_meta.get("speaker") or "").lower()
+                    if not any(s in rec_txt_low or s in rec_spk_low for s in subj_lows):
+                        continue
+                has_pred_hit = bool(pred_tokens) and any(pt in rec_txt_low for pt in pred_tokens)
+                sim = rec_meta.get("_similarity")
+                sim_val = (
+                    float(sim)
+                    if isinstance(sim, int | float)
+                    else float(getattr(item, "relevance_score", 0.0) or 0.0)
+                )
+                if not (has_pred_hit or sim_val >= 0.52):
+                    continue
+                sess_key = sid or "__nosess__"
+                if per_session_counts.get(sess_key, 0) >= 1:
+                    continue
+
+                rel = min(
+                    0.88,
+                    max(
+                        sim_val + (0.04 if has_pred_hit else 0.0),
+                        0.54 if has_pred_hit else sim_val,
+                    ),
+                )
+                new_meta = dict(rec_meta)
+                new_meta["_session_ior_promoted"] = True
+                if isinstance(rec, type(merged[0].record)) if merged else hasattr(rec, "metadata"):
+                    try:
+                        rec.metadata = new_meta
+                    except Exception:
+                        pass
+                existing_ids.add(rid)
+                existing_texts.add(rec_text)
+                per_session_counts[sess_key] = per_session_counts.get(sess_key, 0) + 1
+                merged.append(
+                    RetrievedMemory(
+                        record=rec,
+                        relevance_score=rel,
+                        retrieval_source="session_ior",
+                    )
+                )
+                injected_eps += 1
+                if injected_eps >= 4:
+                    break
+
+            if fact_hits:
+                from uuid import uuid4
+
+                injected_facts = 0
+                for fact in fact_hits:
+                    f_val = str(getattr(fact, "value", "") or "").strip()
+                    if len(f_val) < 3:
+                        continue
+                    f_subj = str(getattr(fact, "subject", "") or "").strip()
+                    f_pred = str(getattr(fact, "predicate", "") or "").strip()
+                    if pred_tokens and not any(
+                        pt in f_val.lower() or pt in f_pred.lower() for pt in pred_tokens
+                    ):
+                        continue
+                    f_key = getattr(fact, "key", None)
+                    f_text = (
+                        f"{f_subj}: {f_val}"
+                        if f_subj and f_subj.lower() not in f_val.lower()
+                        else (f"{f_pred}: {f_val}" if f_pred else f_val)
+                    )
+                    if f_text in existing_texts:
+                        continue
+                    if subj_lows:
+                        blob = f"{f_subj} {f_text} {f_key or ''}".lower()
+                        if not any(s in blob for s in subj_lows):
+                            continue
+                    fid = getattr(fact, "id", None)
+                    try:
+                        from uuid import UUID
+
+                        rec_uuid = UUID(str(fid)) if fid else uuid4()
+                    except Exception:
+                        rec_uuid = uuid4()
+                    fact_rec = MemoryRecord(
+                        id=rec_uuid,
+                        tenant_id=tenant_id,
+                        context_tags=list(getattr(fact, "context_tags", None) or []),
+                        type=MemoryType.SEMANTIC_FACT,
+                        text=f_text,
+                        key=f_key,
+                        confidence=float(getattr(fact, "confidence", 0.75) or 0.75),
+                        provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+                        timestamp=getattr(fact, "valid_from", None)
+                        or getattr(fact, "updated_at", None)
+                        or datetime.now(UTC),
+                        metadata={"_session_ior_fact": True},
+                    )
+                    existing_texts.add(f_text)
+                    merged.append(
+                        RetrievedMemory(
+                            record=fact_rec,
+                            relevance_score=0.64,
+                            retrieval_source="facts",
+                        )
+                    )
+                    injected_facts += 1
+                    if injected_facts >= 2:
+                        break
+
+            return merged
+        except Exception as exc:
+            _logger.debug("session_ior_multihop_failed", error=str(exc))
+            return raw_results
 
     async def _overlay_working_memory(
         self,

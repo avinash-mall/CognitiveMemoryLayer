@@ -15,6 +15,13 @@ from ...storage.utils import naive_utc
 from .schemas import DEFAULT_FACT_SCHEMAS, FactCategory, FactSchema, SemanticFact
 
 
+def _norm_utc(dt: datetime) -> datetime:
+    """Normalize a datetime to UTC-aware for safe chronological comparison."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
 def _already_ended(valid_to: datetime | None) -> bool:
     """Whether a stated validity end has already passed.
 
@@ -56,7 +63,15 @@ class SemanticFactStore:
 
             if existing:
                 return await self._update_fact(
-                    session, existing, value, confidence, evidence_ids, schema, valid_from, valid_to
+                    session,
+                    existing,
+                    value,
+                    confidence,
+                    evidence_ids,
+                    schema,
+                    valid_from,
+                    valid_to,
+                    context_tags=context_tags,
                 )
             return await self._create_fact(
                 session,
@@ -188,6 +203,8 @@ class SemanticFactStore:
         tenant_id: str,
         query: str,
         limit: int = 20,
+        namespace: str | None = None,
+        include_superseded: bool = False,
     ) -> list[SemanticFact]:
         """Search facts by tokenized keywords + phrase match across key, subject, predicate, value."""
         import re as _re
@@ -252,37 +269,63 @@ class SemanticFactStore:
             )
 
         fetch_limit = max(limit, min(limit * 3, 60)) if tokens else limit
+        if namespace:
+            fetch_limit = max(fetch_limit, limit * 4, 80)
         now = datetime.now(UTC).replace(tzinfo=None)
+        where_clauses = [
+            SemanticFactModel.tenant_id == tenant_id,
+            or_(*clauses),
+        ]
+        if not include_superseded:
+            where_clauses.extend(
+                [
+                    SemanticFactModel.is_current.is_(True),
+                    or_(
+                        SemanticFactModel.valid_to.is_(None),
+                        typing_cast("Any", SemanticFactModel.valid_to) >= now,
+                    ),
+                ]
+            )
+            order_cols = (
+                SemanticFactModel.confidence.desc(),
+                SemanticFactModel.updated_at.desc(),
+            )
+        else:
+            order_cols = (
+                SemanticFactModel.is_current.desc(),
+                SemanticFactModel.updated_at.desc(),
+            )
         async with self.session_factory() as session:
             q = (
                 select(SemanticFactModel)
-                .where(
-                    and_(
-                        SemanticFactModel.tenant_id == tenant_id,
-                        SemanticFactModel.is_current.is_(True),
-                        or_(
-                            SemanticFactModel.valid_to.is_(None),
-                            typing_cast("Any", SemanticFactModel.valid_to) >= now,
-                        ),
-                        or_(*clauses),
-                    )
-                )
-                .order_by(SemanticFactModel.confidence.desc(), SemanticFactModel.updated_at.desc())
+                .where(and_(*where_clauses))
+                .order_by(*order_cols)
                 .limit(fetch_limit)
             )
             result = await session.execute(q)
             rows = result.scalars().all()
             facts = [self._model_to_fact(r) for r in rows]
 
+        if namespace:
+            ns_tag = f"ns:{namespace}"
+            facts = [
+                f
+                for f in facts
+                if not f.context_tags
+                or ns_tag in f.context_tags
+                or not any(str(t).startswith("ns:") for t in f.context_tags)
+            ]
+
         if len(facts) > 1 and tokens:
             q_low = (query or "").lower().strip()
 
-            def _fact_match_score(f: SemanticFact) -> tuple[float, float]:
+            def _fact_match_score(f: SemanticFact) -> tuple[float, int, float]:
                 blob = f"{f.key} {f.subject} {f.predicate} {f.value}".lower()
                 exact = 1.0 if q_low and q_low in blob else 0.0
                 hits = sum(1 for t in tokens if t in blob)
                 coverage = hits / len(tokens)
-                return (exact + coverage, float(f.confidence or 0.5))
+                curr_rank = 1 if f.is_current else 0
+                return (exact + coverage, curr_rank, float(f.confidence or 0.5))
 
             facts.sort(key=_fact_match_score, reverse=True)
 
@@ -508,6 +551,7 @@ class SemanticFactStore:
         schema: FactSchema | None,
         valid_from: datetime | None,
         valid_to: datetime | None = None,
+        context_tags: list[str] | None = None,
     ) -> SemanticFact:
         """Update existing fact (reinforce or new version).
 
@@ -558,15 +602,47 @@ class SemanticFactStore:
             await session.refresh(model)
             return self._model_to_fact(model)
         else:
-            # Always supersede old fact when value changes (at most one current per key)
-            setattr(model, "is_current", False)
-            setattr(model, "valid_to", naive_utc(valid_from or datetime.now(UTC)))
-            await session.flush()
             value_type = "str" if new_value is None else type(new_value).__name__.lower()
+            effective_tags = (
+                list(context_tags) if context_tags is not None else list(existing.context_tags)
+            )
+            if (
+                valid_from is not None
+                and existing.valid_from is not None
+                and _norm_utc(valid_from) < _norm_utc(existing.valid_from)
+            ):
+                # Out-of-order historical backfill: preserve existing current fact untouched
+                older_fact = SemanticFact(
+                    id=str(uuid4()),
+                    tenant_id=existing.tenant_id,
+                    context_tags=effective_tags,
+                    category=existing.category,
+                    key=existing.key,
+                    subject=existing.subject,
+                    predicate=existing.predicate,
+                    value=new_value,
+                    value_type=value_type,
+                    confidence=confidence,
+                    evidence_count=1,
+                    evidence_ids=evidence_ids or [],
+                    valid_from=naive_utc(valid_from),
+                    valid_to=naive_utc(existing.valid_from),
+                    is_current=False,
+                    version=1,
+                    supersedes_id=None,
+                )
+                await self._insert_fact(session, older_fact)
+                return older_fact
+
+            # Normal chronological progression: supersede old fact (at most one current per key)
+            eff_valid_from = naive_utc(valid_from or datetime.now(UTC))
+            setattr(model, "is_current", False)
+            setattr(model, "valid_to", eff_valid_from)
+            await session.flush()
             new_fact = SemanticFact(
                 id=str(uuid4()),
                 tenant_id=existing.tenant_id,
-                context_tags=existing.context_tags,
+                context_tags=effective_tags,
                 category=existing.category,
                 key=existing.key,
                 subject=existing.subject,
@@ -576,7 +652,7 @@ class SemanticFactStore:
                 confidence=confidence,
                 evidence_count=1,
                 evidence_ids=evidence_ids or [],
-                valid_from=naive_utc(valid_from or datetime.now(UTC)),
+                valid_from=eff_valid_from,
                 valid_to=naive_utc(valid_to) if valid_to else None,
                 is_current=True,
                 version=existing.version + 1,

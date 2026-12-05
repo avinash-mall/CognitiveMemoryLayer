@@ -20,6 +20,19 @@ from src.memory.neocortical.schemas import FactCategory, SemanticFact
 from src.storage.base import GraphStoreBase
 
 
+def _parse_iso_dt(val: Any) -> datetime | None:
+    if not val or not isinstance(val, str):
+        return None
+    try:
+        return datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _norm_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
 def _infer_category_subject_predicate(key: str) -> tuple[FactCategory, str, str]:
     parts = [p.strip() for p in (key or "").split(":") if p.strip()]
     subject = parts[0] if parts else "user"
@@ -416,7 +429,7 @@ class SQLiteFactStore:
         now = now_dt.isoformat()
         val_json = json.dumps(value)
         vtype = "list" if isinstance(value, list) else "string"
-        already_expired = bool(valid_to is not None and valid_to < now_dt)
+        already_expired = bool(valid_to is not None and _norm_utc(valid_to) < now_dt)
 
         async with db.execute(
             "SELECT * FROM semantic_facts WHERE tenant_id = ? AND key = ? AND is_current = 1 LIMIT 1",
@@ -426,6 +439,10 @@ class SQLiteFactStore:
 
         supersedes_id: str | None = None
         new_ver = 1
+        out_is_current = 0 if already_expired else 1
+        out_valid_from = valid_from.isoformat() if valid_from else None
+        out_valid_to = valid_to.isoformat() if valid_to else None
+
         if existing is not None:
             ex = dict(existing)
             prev_ev = json.loads(ex.get("evidence_ids") or "[]")
@@ -454,17 +471,30 @@ class SQLiteFactStore:
                 got = await self.get_fact(tenant_id, key, include_historical=True)
                 assert got is not None
                 return got
-            # Value changed (or explicitly expired): archive prior row and create versioned lineage
-            supersedes_id = str(ex["id"])
-            end_iso = (valid_from or now_dt).isoformat()
-            await db.execute(
-                "UPDATE semantic_facts SET is_current = 0, valid_to = COALESCE(valid_to, ?), updated_at = ? WHERE id = ?",
-                (end_iso, now, ex["id"]),
-            )
+            ex_vf = _parse_iso_dt(ex.get("valid_from"))
+            if (
+                valid_from is not None
+                and ex_vf is not None
+                and _norm_utc(valid_from) < _norm_utc(ex_vf)
+                and ex.get("value_json") != val_json
+            ):
+                # Out-of-order historical backfill: preserve existing current fact untouched
+                out_is_current = 0
+                out_valid_from = valid_from.isoformat()
+                out_valid_to = ex["valid_from"]
+                new_ver = max(1, int(ex.get("version") or 1))
+                supersedes_id = None
+            else:
+                # Value changed (or explicitly expired): archive prior row and create versioned lineage
+                supersedes_id = str(ex["id"])
+                end_iso = (valid_from or now_dt).isoformat()
+                await db.execute(
+                    "UPDATE semantic_facts SET is_current = 0, valid_to = COALESCE(valid_to, ?), updated_at = ? WHERE id = ?",
+                    (end_iso, now, ex["id"]),
+                )
 
         fid = str(uuid4())
         ev_list = list(evidence_ids or [])
-        is_curr_int = 0 if already_expired else 1
         await db.execute(
             """
             INSERT INTO semantic_facts (
@@ -486,9 +516,9 @@ class SQLiteFactStore:
                 confidence,
                 max(1, len(ev_list)),
                 json.dumps(ev_list),
-                valid_from.isoformat() if valid_from else None,
-                valid_to.isoformat() if valid_to else None,
-                is_curr_int,
+                out_valid_from,
+                out_valid_to,
+                out_is_current,
                 now,
                 now,
                 new_ver,
@@ -496,9 +526,10 @@ class SQLiteFactStore:
             ),
         )
         await db.commit()
-        got = await self.get_fact(tenant_id, key, include_historical=True)
-        assert got is not None
-        return got
+        async with db.execute("SELECT * FROM semantic_facts WHERE id = ? LIMIT 1", (fid,)) as cur:
+            inserted_row = await cur.fetchone()
+        assert inserted_row is not None
+        return self._row_to_fact(dict(inserted_row))
 
     async def get_fact(
         self,
@@ -581,6 +612,9 @@ class SQLiteFactStore:
         tenant_id: str,
         query: str,
         limit: int = 20,
+        *,
+        namespace: str | None = None,
+        include_superseded: bool = False,
     ) -> list[SemanticFact]:
         db = await self._db()
         db.row_factory = aiosqlite.Row
@@ -592,21 +626,34 @@ class SQLiteFactStore:
         if not tokens:
             return []
         now_iso = datetime.now(UTC).isoformat()
-        async with db.execute(
-            "SELECT * FROM semantic_facts WHERE tenant_id = ? AND is_current = 1 AND (valid_to IS NULL OR valid_to >= ?) LIMIT 1000",
-            (tenant_id, now_iso),
-        ) as cur:
+        sql = "SELECT * FROM semantic_facts WHERE tenant_id = ?"
+        params: list[Any] = [tenant_id]
+        if not include_superseded:
+            sql += " AND is_current = 1 AND (valid_to IS NULL OR valid_to >= ?)"
+            params.append(now_iso)
+            sql += " ORDER BY confidence DESC, updated_at DESC LIMIT 1000"
+        else:
+            sql += " ORDER BY is_current DESC, updated_at DESC LIMIT 1000"
+        async with db.execute(sql, params) as cur:
             rows = await cur.fetchall()
-        scored: list[tuple[float, SemanticFact]] = []
+        unique_tokens = set(tokens)
+        ns_tag = f"ns:{namespace}" if namespace else None
+        q_low = (query or "").lower().strip()
+        scored: list[tuple[tuple[float, int, float], SemanticFact]] = []
         for r in rows:
             fact = self._row_to_fact(dict(r))
+            if ns_tag is not None:
+                tags = fact.context_tags or []
+                if tags and ns_tag not in tags and any(str(t).startswith("ns:") for t in tags):
+                    continue
             blob = f"{fact.subject} {fact.predicate} {fact.value} {fact.key}".lower()
-            hits = sum(1 for t in set(tokens) if t in blob)
+            hits = sum(1 for t in unique_tokens if t in blob)
             if hits > 0:
-                score = min(0.95, 0.45 + 0.50 * (hits / len(set(tokens)))) * max(
-                    0.5, fact.confidence
-                )
-                scored.append((score, fact))
+                exact = 1.0 if q_low and q_low in blob else 0.0
+                coverage = hits / len(unique_tokens)
+                curr_rank = 1 if fact.is_current else 0
+                score = min(0.95, 0.45 + 0.50 * coverage) * max(0.5, fact.confidence)
+                scored.append(((exact + coverage, curr_rank, score), fact))
         scored.sort(key=lambda x: x[0], reverse=True)
         return [f for _, f in scored[:limit]]
 

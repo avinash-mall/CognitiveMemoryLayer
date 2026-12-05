@@ -167,6 +167,56 @@ _HYPOTHETICAL_RE = re.compile(
     re.IGNORECASE,
 )
 _COGNITIVE_CUE_RE = re.compile(r"^\s*(?:[AB]|Speaker\s*[AB]|User|Assistant)\s*:", re.IGNORECASE)
+_SELF_REFLECTION_CUE_RE = re.compile(
+    r"^\s*(?:do\s+you\s+think\s+i(?:'m|\s+am|\s+was|\s+should|\s+might|\s+can|\s+could|\s+have)?\b|"
+    r"should\s+i\b|would\s+you\s+recommend\s+(?:i|me)\b|"
+    r"am\s+i\s+(?:being|overreacting|too|wrong|crazy)\b|"
+    r"why\s+do\s+i\s+(?:feel|keep|always|never|get|hate|avoid|worry)\b|"
+    r"how\s+(?:do|can|should)\s+i\s+(?:deal|cope|handle|stop|avoid|feel|decide|manage)\b|"
+    r"what\s+should\s+i\b|"
+    r"is\s+it\s+(?:normal|weird|okay|ok|bad|wrong)\s+(?:that|for\s+me|if\s+i)\b|"
+    r"have\s+you\s+ever\s+felt\b)",
+    re.IGNORECASE,
+)
+_FACTUAL_WH_RE = re.compile(
+    r"^\s*(?:when\s+(?:did|was|were|will|has|have|had)\b|"
+    r"what\s+(?:did|was|were|books?|activities|hobbies|places|things|projects|items|"
+    r"countries|events|instruments|sports|movies|songs|pets|time|date|year|month|kind|type)\b|"
+    r"where\s+(?:did|was|were|has|have|is|are)\b|"
+    r"who\s+(?:did|was|were|is|are|has|have)\b|"
+    r"which\s+|how\s+(?:many|long|much|often|old|far)\b)",
+    re.IGNORECASE,
+)
+_NEGATION_RE = re.compile(
+    r"\b(?:never|not|no\s+longer|didn't|did\s+not|don't|do\s+not|doesn't|does\s+not|"
+    r"haven't|have\s+not|hasn't|has\s+not|won't|will\s+not|can't|cannot|couldn't|"
+    r"could\s+not|stopped|quit|avoid|refuse|refused)\b",
+    re.IGNORECASE,
+)
+_ANTONYM_PAIRS: tuple[tuple[str, str], ...] = (
+    ("married", "divorced"),
+    ("married", "single"),
+    ("married", "unmarried"),
+    ("vegetarian", "meat"),
+    ("vegan", "dairy"),
+    ("love", "hate"),
+    ("loves", "hates"),
+    ("like", "dislike"),
+    ("likes", "dislikes"),
+    ("bought", "sold"),
+    ("buy", "sold"),
+    ("kept", "sold"),
+    ("alive", "died"),
+    ("alive", "deceased"),
+    ("employed", "unemployed"),
+    ("hired", "fired"),
+    ("won", "lost"),
+    ("started", "stopped"),
+    ("started", "quit"),
+    ("accepted", "rejected"),
+    ("accepted", "declined"),
+    ("always", "never"),
+)
 _SPEAKER_TEXT_RE = re.compile(r"^\s*([A-Z][a-zA-Z0-9]{1,20})\s*(?::|said\b)")
 _YEAR_RE = re.compile(r"\b(?:19\d{2}|20\d{2})\b")
 _QUOTED_RE = re.compile(r"['\"]([^'\"]{3,40})['\"]")
@@ -182,6 +232,8 @@ class RealityMonitorVerdict:
     unverified_presuppositions: list[str] = field(default_factory=list)
     contradictions: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    verification_status: str = "supported"
+    mismatch_evidence: list[str] = field(default_factory=list)
 
 
 class CA1RealityMonitor:
@@ -194,8 +246,17 @@ class CA1RealityMonitor:
         if not query or not memories or len(query.strip()) < 12:
             return verdict
 
-        # Never emit false-premise warnings on open-ended Cognitive dialogue cues
-        if _COGNITIVE_CUE_RE.match(query) and not query.strip().endswith("?"):
+        # Never emit false-premise warnings on open-ended Cognitive dialogue or self-reflection cues
+        q_stripped = query.strip()
+        if _COGNITIVE_CUE_RE.match(q_stripped):
+            body_q = _COGNITIVE_CUE_RE.sub("", q_stripped, count=1).strip()
+            if (
+                not body_q.endswith("?")
+                or _SELF_REFLECTION_CUE_RE.match(body_q)
+                or not _FACTUAL_WH_RE.match(body_q)
+            ):
+                return verdict
+        elif _SELF_REFLECTION_CUE_RE.match(q_stripped):
             return verdict
 
         corpus_parts: list[str] = []
@@ -239,8 +300,10 @@ class CA1RealityMonitor:
         quoted = [q.strip() for q in _QUOTED_RE.findall(query) if len(q.strip()) >= 3]
 
         specific_anchors = list(dict.fromkeys([*proper_candidates, *years, *quoted]))
-        if not specific_anchors:
-            return verdict
+        q_content_words = [
+            w for w in _WORD_RE.findall(query.lower()) if w not in _STOPWORDS and len(w) > 3
+        ]
+        grounded_content = [w for w in q_content_words if w in corpus_words]
 
         grounded: list[str] = []
         unverified: list[str] = []
@@ -260,19 +323,12 @@ class CA1RealityMonitor:
             else:
                 unverified.append(anchor)
 
-        # Also check general content-word grounding so a query like
-        # "When did I visit Paris?" (where "I" is implicit user and "Paris" is unverified,
-        # while "visit" or travel memories exist) is caught when the tenant has rich memories.
-        q_content_words = [
-            w for w in _WORD_RE.findall(query.lower()) if w not in _STOPWORDS and len(w) > 3
-        ]
-        grounded_content = [w for w in q_content_words if w in corpus_words]
-
         # Skip Stage 1 presupposition warnings on hypothetical / common-sense questions
         # ("Would Caroline likely have Dr. Seuss books?") where the entity is intentionally
         # introduced by the question to test world-knowledge inference rather than a trap.
         if (
-            not is_hypothetical
+            specific_anchors
+            and not is_hypothetical
             and unverified
             and (grounded or (grounded_content and len(memories) >= 2))
         ):
@@ -365,6 +421,10 @@ class CA1RealityMonitor:
                 topics_str = ", ".join(f"'{t}'" for t in sorted(matched_topics)[:3])
                 verdict.has_mismatch = True
                 verdict.contradictions.append(f"speaker_swap:{target_person}->{other_spk}")
+                verdict.mismatch_evidence.append(
+                    f"Speaker attribution mismatch: memories about {topics_str} belong to "
+                    f"{other_spk}, not {target_person}."
+                )
                 verdict.warnings.append(
                     f"Reality Monitoring (CA1 Speaker-Attribution Alert): Top retrieved memories "
                     f"about {topics_str} are by {other_spk}, NOT {target_person}. "
@@ -372,5 +432,89 @@ class CA1RealityMonitor:
                     f"{target_person}'s; if there is no record of {target_person} doing this, "
                     f'reply ONLY: "I don\'t have information about that from our previous conversations."'
                 )
+
+        # 3. Explicit negation / antonym contradiction against a matched entity anchor
+        matched_anchors = [g.lower() for g in grounded] if grounded else grounded_content[:3]
+        if not is_hypothetical and matched_anchors and not _NEGATION_RE.search(query):
+            q_word_tokens = set(_WORD_RE.findall(query.lower()))
+            mem_texts = [
+                str(getattr(getattr(m, "record", m), "text", "") or "").strip() for m in memories
+            ]
+            # Check antonym contradictions on matched anchors
+            for w_a, w_b in _ANTONYM_PAIRS:
+                for q_ant, m_ant in ((w_a, w_b), (w_b, w_a)):
+                    if q_ant not in q_word_tokens:
+                        continue
+                    has_affirming_mem = False
+                    contradicting_mems: list[tuple[str, str]] = []
+                    for m_txt in mem_texts:
+                        m_low = m_txt.lower()
+                        m_toks = set(_WORD_RE.findall(m_low))
+                        anchor_hit = next((a for a in matched_anchors if a in m_low), None)
+                        if not anchor_hit:
+                            continue
+                        if q_ant in m_toks and m_ant not in m_toks:
+                            has_affirming_mem = True
+                        elif m_ant in m_toks and q_ant not in m_toks:
+                            contradicting_mems.append((anchor_hit, m_txt))
+                    if contradicting_mems and not has_affirming_mem:
+                        anc, sample_txt = contradicting_mems[0]
+                        proof = (
+                            f"Antonym conflict ('{q_ant}' vs '{m_ant}') for '{anc}': "
+                            f"{sample_txt[:140]}"
+                        )
+                        verdict.has_mismatch = True
+                        verdict.contradictions.append(f"antonym_contradiction:{q_ant}->{m_ant}")
+                        verdict.mismatch_evidence.append(proof)
+                        verdict.warnings.append(
+                            f"Reality Monitoring (CA1 Contradiction Alert): {proof}"
+                        )
+                        break
+
+            # Check explicit negation polarity flip on matched entity + topic/anchor
+            if not verdict.contradictions and not re.match(
+                r"^\s*what\s+(?:did|does|has)\s+.*\bsay\b", query, re.IGNORECASE
+            ):
+                for anc in matched_anchors:
+                    neg_hits: list[str] = []
+                    pos_hits = 0
+                    shared_targets = [
+                        w
+                        for w in (q_content_words or [anc])
+                        if w != anc and w not in _STOPWORDS and len(w) >= 4
+                    ]
+                    check_targets = shared_targets or [anc]
+                    for m_txt in mem_texts:
+                        m_low = m_txt.lower()
+                        if anc not in m_low:
+                            continue
+                        m_words = _WORD_RE.findall(m_low)
+                        if not any(t in m_words for t in check_targets):
+                            continue
+                        m_neg = _NEGATION_RE.search(m_low)
+                        if m_neg:
+                            # Verify negation precedes a matched target or anchor within 6 words
+                            neg_pos = m_neg.start()
+                            tail_words = _WORD_RE.findall(m_low[neg_pos:])[:7]
+                            if anc in tail_words or any(t in tail_words for t in check_targets):
+                                neg_hits.append(m_txt)
+                        else:
+                            pos_hits += 1
+                    if neg_hits and pos_hits == 0:
+                        proof = f"Negation contradiction on '{anc}': {neg_hits[0][:140]}"
+                        verdict.has_mismatch = True
+                        verdict.contradictions.append(f"negation_contradiction:{anc}")
+                        verdict.mismatch_evidence.append(proof)
+                        verdict.warnings.append(
+                            f"Reality Monitoring (CA1 Contradiction Alert): {proof}"
+                        )
+                        break
+
+        if verdict.contradictions or verdict.mismatch_evidence:
+            verdict.verification_status = "diagnostic_contradiction"
+        elif verdict.unverified_presuppositions or verdict.has_mismatch:
+            verdict.verification_status = "unverified_incomplete"
+        else:
+            verdict.verification_status = "supported"
 
         return verdict

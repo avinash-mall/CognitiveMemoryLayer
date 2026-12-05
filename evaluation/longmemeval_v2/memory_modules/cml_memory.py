@@ -18,8 +18,7 @@ from pathlib import Path
 from typing import Any, Literal, TypedDict
 from urllib.parse import urlparse
 
-import requests
-from requests.adapters import HTTPAdapter
+import httpx
 
 try:
     from PIL import Image as _PILImage
@@ -283,6 +282,22 @@ TRANSITION_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 
+PROCEDURAL_QUERY_RE = re.compile(
+    r"\b(?:how\s+(?:to|do\s+i|can\s+i)|steps|procedure|create|configure|navigate)\b",
+    re.IGNORECASE,
+)
+
+HISTORICAL_STATE_QUERY_RE = re.compile(
+    r"\b(?:initially|first|originally|before|previous)\b",
+    re.IGNORECASE,
+)
+
+READONLY_EDIT_INTENT_RE = re.compile(
+    r"\b(?:how\s+(?:do\s+i|to|can\s+i)|can\s+(?:i|you)|steps\s+to)\b.*"
+    r"\b(?:edit|modify|change|update|set|delete|remove|enable|toggle|click)\b",
+    re.IGNORECASE,
+)
+
 ROLE_TARGET_PHRASE_RE = re.compile(
     r"\b(?:the\s+|a\s+|an\s+)?([A-Z][A-Za-z0-9_/+&-]*(?:\s+[A-Z0-9][A-Za-z0-9_/+&-]*){0,4})\s+"
     r"(button|tab|field|textbox|input|dropdown|combobox|checkbox|option|menu|menuitem|"
@@ -392,6 +407,61 @@ GENERIC_UI_PROPER_NOUNS = frozenset(
         "both",
         "mark",
         "final answer",
+    }
+)
+
+GENERIC_NON_DIAGNOSTIC_LABELS = frozenset(
+    {
+        "button",
+        "page",
+        "value",
+        "form",
+        "status",
+        "list",
+        "item",
+        "user",
+        "table",
+        "menu",
+        "section",
+        "option",
+        "field",
+        "tab",
+        "link",
+        "text",
+        "title",
+        "column",
+        "row",
+        "cell",
+        "dialog",
+        "modal",
+        "checkbox",
+        "dropdown",
+        "combobox",
+        "textbox",
+        "input",
+        "filter",
+        "badge",
+        "toggle",
+        "menuitem",
+        "screen",
+        "view",
+        "window",
+        "panel",
+        "header",
+        "footer",
+        "sidebar",
+        "content",
+        "details",
+        "info",
+        "information",
+        "record",
+        "records",
+        "data",
+        "unknown",
+        "none",
+        "yes",
+        "no",
+        "boxed",
     }
 )
 
@@ -1165,14 +1235,37 @@ def _strip_question_wrappers(query: str) -> str:
     return _normalize_ws(text) or _normalize_ws(query)
 
 
+_TRAILING_FORMAT_RE = re.compile(
+    r"(?:your\s+final\s+answer|mark\s+your|wrap\s+your|answer\s+only\s+from|"
+    r"return\s+only|format\s+your|provide\s+your|enclose\s+your|"
+    r"format\s+(?:it\s+)?as\s+[\"'`]).*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
 def _extract_query_ui_targets(query: str) -> list[dict[str, str]]:
     """Deterministically extract quoted UI labels, explicit '<Label> <role>' phrases,
     and CamelCase / TitleCase control names from a user question."""
-    cleaned_q = re.sub(r"\\boxed\{[^}]*\}", "", query or "")
+    raw_stripped = _TRAILING_FORMAT_RE.sub("", query or "")
+    cleaned_q = _strip_question_wrappers(raw_stripped if raw_stripped.strip() else (query or ""))
+    cleaned_q = _TRAILING_FORMAT_RE.sub("", cleaned_q)
+    cleaned_q = re.sub(r"\\boxed\{[^}]*\}", "", cleaned_q).strip()
     targets: list[dict[str, str]] = []
     seen: set[str] = set()
 
     def _add(label: str, source: str, expected_role: str = "") -> None:
+        if source == "quoted":
+            if (
+                "\n" in label
+                or ";" in label
+                or label != label.strip()
+                or label.startswith(("#", "*"))
+                or label.endswith(("#", "*"))
+            ):
+                return
+            low_raw = label.lower()
+            if "boxed" in low_raw or "final answer" in low_raw:
+                return
         norm = _normalize_ws(label).strip(".,:;!?()[]{}")
         low = norm.lower()
         if len(norm) < 2 or len(norm) > 70:
@@ -1215,6 +1308,199 @@ def _extract_query_ui_targets(query: str) -> list[dict[str, str]]:
     return targets
 
 
+def _search_states_for_target(
+    low: str,
+    states: list[tuple[str, int, dict[str, Any]]],
+    *,
+    exp_role: str = "",
+) -> tuple[
+    list[tuple[str, int, str, dict[str, Any]]],
+    list[tuple[str, int, str, dict[str, Any]]],
+    list[tuple[str, int, str, str]],
+    list[tuple[str, int, str]],
+]:
+    """Search a list of `(tid, s_idx, inv)` states for control, raw-line, and heading matches."""
+    exact_hits: list[tuple[str, int, str, dict[str, Any]]] = []
+    partial_hits: list[tuple[str, int, str, dict[str, Any]]] = []
+    raw_line_hits: list[tuple[str, int, str, str]] = []
+    heading_hits: list[tuple[str, int, str]] = []
+
+    for tid, s_idx, inv in states:
+        page_name = str(inv.get("root_title") or _short_url(str(inv.get("url") or "")) or tid)
+        if low in page_name.lower():
+            heading_hits.append((tid, s_idx, page_name))
+        ctrl_map: dict[str, list[dict[str, Any]]] = inv.get("controls_by_label") or {}
+        if low in ctrl_map:
+            for rec in ctrl_map[low]:
+                exact_hits.append((tid, s_idx, page_name, rec))
+        else:
+            for cand_lbl, recs in ctrl_map.items():
+                if low in cand_lbl or (len(cand_lbl) >= 4 and cand_lbl in low):
+                    for rec in recs:
+                        partial_hits.append((tid, s_idx, page_name, rec))
+        if not exact_hits and not partial_hits:
+            for ln in inv.get("raw_lines") or []:
+                if low in ln.lower():
+                    raw_line_hits.append((tid, s_idx, page_name, ln.strip()))
+                    break
+
+    if exp_role and exp_role in EXPECTED_ROLE_ALIASES:
+        allowed = EXPECTED_ROLE_ALIASES[exp_role]
+        exact_filtered = [
+            h for h in exact_hits if h[3]["role"].lower() in allowed or h[3]["role"] in allowed
+        ]
+        if exact_filtered:
+            exact_hits = exact_filtered
+        partial_filtered = [
+            h for h in partial_hits if h[3]["role"].lower() in allowed or h[3]["role"] in allowed
+        ]
+        if partial_filtered:
+            partial_hits = partial_filtered
+
+    return exact_hits, partial_hits, raw_line_hits, heading_hits
+
+
+def _format_premise_control_msg(
+    lbl: str,
+    match_kind: str,
+    chosen_tid: str,
+    chosen_sidx: int,
+    chosen_page: str,
+    chosen_rec: dict[str, Any],
+) -> str:
+    flags: list[str] = []
+    if chosen_rec.get("disabled"):
+        flags.append("DISABLED")
+    if chosen_rec.get("readonly"):
+        flags.append("READONLY (shown but NOT modifiable)")
+    if chosen_rec.get("selected"):
+        flags.append("selected")
+    if chosen_rec.get("checked"):
+        flags.append("checked")
+    val_part = f" value='{chosen_rec['value']}'" if chosen_rec.get("value") else ""
+    flag_str = f" [{', '.join(flags)}]" if flags else ""
+    return (
+        f'"{lbl}" -> {match_kind} match: {chosen_rec["role"]} '
+        f"'{chosen_rec['label']}'{val_part}{flag_str} on [{chosen_page}] "
+        f"(traj={chosen_tid}, state={chosen_sidx})"
+    )
+
+
+def _match_page_context_for_query(
+    query: str,
+    absent_label: str,
+    candidate_states: list[tuple[str, int, dict[str, Any]]],
+    verified_pages: set[str],
+) -> tuple[str, list[str]]:
+    """Return `(best_page_title, tids_on_page)` if a haystack page matches the query's broader
+    application/page context (excluding the absent target label itself), else `("", [])`."""
+    cleaned_q = _strip_question_wrappers(query).lower()
+    absent_tokens = set(re.findall(r"[a-z0-9_/-]{2,}", (absent_label or "").lower()))
+    q_tokens = [
+        tok
+        for tok in dict.fromkeys(re.findall(r"[a-z0-9_/-]{3,}", cleaned_q))
+        if tok not in STOPWORDS
+        and tok not in GENERIC_NON_DIAGNOSTIC_LABELS
+        and tok not in absent_tokens
+    ]
+    domain_hints: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+        (
+            ("servicenow", "incident", "catalog", "workarena"),
+            ("service-now", "servicenow", "incident", "catalog"),
+        ),
+        (
+            ("magento", "shopping", "store", "cart", "checkout", "admin"),
+            ("magento", "catalog", "cart", "admin", "products"),
+        ),
+        (
+            ("postmill", "forum", "reddit", "submission", "subreddit"),
+            ("postmill", "forum", "submission"),
+        ),
+        (
+            ("gitlab", "repository", "merge", "commit", "branch"),
+            ("gitlab", "merge", "issue", "repository"),
+        ),
+    ]
+
+    page_scores: dict[str, int] = {}
+    page_tids: dict[str, list[str]] = {}
+    for tid, _s_idx, inv in candidate_states:
+        rt = str(inv.get("root_title") or "")
+        url = str(inv.get("url") or "")
+        page_key = rt or _short_url(url) or tid
+        rt_low = rt.lower()
+        url_low = url.lower()
+        raw_blob = " ".join((inv.get("raw_lines") or [])[:120]).lower()
+
+        score = 0
+        for tok in q_tokens:
+            if tok in rt_low or tok in url_low:
+                score += 3
+            elif len(tok) >= 4 and tok in raw_blob:
+                score += 1
+        for q_hints, p_hints in domain_hints:
+            if any(qh in cleaned_q for qh in q_hints) and any(
+                ph in rt_low or ph in url_low for ph in p_hints
+            ):
+                score += 2
+        if page_key in verified_pages and score > 0:
+            score += 2
+
+        if score > 0:
+            page_scores[page_key] = max(page_scores.get(page_key, 0), score)
+            tids_for_k = page_tids.setdefault(page_key, [])
+            if tid not in tids_for_k:
+                tids_for_k.append(tid)
+
+    if not page_scores:
+        return "", []
+    best_page = max(page_scores.items(), key=lambda kv: kv[1])[0]
+    return best_page, page_tids.get(best_page, [])
+
+
+def _collect_actual_page_controls(
+    page_name: str,
+    states: list[tuple[str, int, dict[str, Any]]],
+) -> list[str]:
+    """Summarize actual verified controls/options observed on `page_name`."""
+    matching = [
+        (tid, s_idx, inv)
+        for tid, s_idx, inv in states
+        if str(inv.get("root_title") or _short_url(str(inv.get("url") or "")) or tid) == page_name
+    ]
+    if not matching:
+        matching = states[:2]
+    lines: list[str] = []
+    cat_specs = (
+        ("buttons", "Buttons"),
+        ("tabs", "Tabs"),
+        ("textboxes", "Textboxes/Fields"),
+        ("comboboxes", "Dropdowns/Comboboxes"),
+        ("checkboxes", "Checkboxes/Toggles"),
+        ("menuitems", "Menu Items"),
+        ("links", "Links"),
+        ("headings", "Headings"),
+        ("disabled_controls", "Disabled Controls"),
+        ("readonly_controls", "Readonly Controls"),
+    )
+    for key, title in cat_specs:
+        vals: list[str] = []
+        seen_v: set[str] = set()
+        for _, _, inv in matching:
+            for item in inv.get(key) or []:
+                s_item = str(item).strip()
+                if s_item and s_item.lower() not in seen_v:
+                    seen_v.add(s_item.lower())
+                    vals.append(s_item)
+                if len(vals) >= 10:
+                    break
+            if len(vals) >= 10:
+                break
+        if vals:
+            lines.append(f"{title} on [{page_name}]: {', '.join(vals[:10])}")
+    return lines
+
+
 def _verify_environment_premises(
     *,
     query: str,
@@ -1225,14 +1511,38 @@ def _verify_environment_premises(
     """Check query UI targets against untruncated Pool-5 control inventories."""
     targets = _extract_query_ui_targets(query)
     if not targets or not premises_by_state:
-        return {"targets": targets, "verified": [], "warnings": [], "restricted": []}
+        return {
+            "targets": targets,
+            "verified": [],
+            "warnings": [],
+            "restricted": [],
+            "rescued_states": [],
+            "diagnostic_contradictions": [],
+            "closest_page": "",
+            "closest_tids": [],
+            "actual_controls_on_page": [],
+        }
 
-    active_tids = set(retrieved_tids) if retrieved_tids else set(all_haystack_tids)
+    haystack_tid_set = (
+        set(all_haystack_tids) if all_haystack_tids else {tid for tid, _ in premises_by_state}
+    )
+    haystack_states = [
+        (tid, s_idx, inv)
+        for (tid, s_idx), inv in premises_by_state.items()
+        if tid in haystack_tid_set
+    ]
+    if not haystack_states:
+        haystack_states = [(tid, s_idx, inv) for (tid, s_idx), inv in premises_by_state.items()]
+
+    active_tids = set(retrieved_tids) if retrieved_tids else set(haystack_tid_set)
     retrieved_states = [
         (tid, s_idx, inv) for (tid, s_idx), inv in premises_by_state.items() if tid in active_tids
     ]
     if not retrieved_states:
-        retrieved_states = [(tid, s_idx, inv) for (tid, s_idx), inv in premises_by_state.items()]
+        retrieved_states = list(haystack_states)
+    elsewhere_states = [
+        (tid, s_idx, inv) for tid, s_idx, inv in haystack_states if tid not in active_tids
+    ]
 
     visited_pages: list[str] = []
     for _, _, inv in retrieved_states:
@@ -1243,129 +1553,227 @@ def _verify_environment_premises(
     verified_notes: list[str] = []
     restricted_notes: list[str] = []
     warning_notes: list[str] = []
+    rescued_states: list[tuple[str, int]] = []
+    seen_rescued: set[tuple[str, int]] = set()
+    diagnostic_contradictions: list[str] = []
+    verified_pages_set: set[str] = set()
+    closest_page = ""
+    closest_tids: list[str] = []
+    is_edit_intent = bool(READONLY_EDIT_INTENT_RE.search(query or ""))
 
+    def _add_rescued(tid: str, s_idx: int) -> None:
+        key = (tid, int(s_idx))
+        if key not in seen_rescued:
+            seen_rescued.add(key)
+            rescued_states.append(key)
+
+    def _add_closest_tid(tid: str) -> None:
+        if tid and tid not in closest_tids:
+            closest_tids.append(tid)
+
+    # First pass: resolve matches (retrieved first, then canonical all-sessions ecphory rescue)
+    absent_candidates: list[dict[str, str]] = []
     for tgt in targets:
         lbl = tgt["label"]
         low = lbl.lower()
         exp_role = tgt["expected_role"]
         source = tgt["source"]
 
-        exact_hits: list[tuple[str, int, str, dict[str, Any]]] = []
-        partial_hits: list[tuple[str, int, str, dict[str, Any]]] = []
-        raw_line_hits: list[tuple[str, int, str, str]] = []
-        page_heading_match = False
-
-        for tid, s_idx, inv in retrieved_states:
-            page_name = str(inv.get("root_title") or _short_url(str(inv.get("url") or "")) or tid)
-            if low in page_name.lower():
-                page_heading_match = True
-            ctrl_map: dict[str, list[dict[str, Any]]] = inv.get("controls_by_label") or {}
-            if low in ctrl_map:
-                for rec in ctrl_map[low]:
-                    exact_hits.append((tid, s_idx, page_name, rec))
-            else:
-                for cand_lbl, recs in ctrl_map.items():
-                    if low in cand_lbl or (len(cand_lbl) >= 4 and cand_lbl in low):
-                        for rec in recs:
-                            partial_hits.append((tid, s_idx, page_name, rec))
-            if not exact_hits and not partial_hits:
-                for ln in inv.get("raw_lines") or []:
-                    if low in ln.lower():
-                        raw_line_hits.append((tid, s_idx, page_name, ln.strip()))
-                        break
-
+        exact_hits, partial_hits, raw_line_hits, heading_hits = _search_states_for_target(
+            low, retrieved_states, exp_role=exp_role
+        )
         best_hits = exact_hits or partial_hits
-        if best_hits:
-            # Prefer hits matching expected_role if specified, and surface any disabled/readonly hit
-            if exp_role and exp_role in EXPECTED_ROLE_ALIASES:
-                allowed = EXPECTED_ROLE_ALIASES[exp_role]
-                role_filtered = [
-                    h
-                    for h in best_hits
-                    if h[3]["role"].lower() in allowed or h[3]["role"] in allowed
-                ]
-                if role_filtered:
-                    best_hits = role_filtered
+        page_heading_match = bool(heading_hits)
 
+        rescued_best_hits: list[tuple[str, int, str, dict[str, Any]]] = []
+        rescued_exact: list[tuple[str, int, str, dict[str, Any]]] = []
+        rescued_raw_hits: list[tuple[str, int, str, str]] = []
+        rescued_heading_hits: list[tuple[str, int, str]] = []
+
+        if not best_hits and not raw_line_hits and not page_heading_match and elsewhere_states:
+            r_exact, r_partial, r_raw, r_heading = _search_states_for_target(
+                low, elsewhere_states, exp_role=exp_role
+            )
+            rescued_exact = r_exact
+            rescued_best_hits = r_exact or r_partial
+            rescued_raw_hits = r_raw
+            rescued_heading_hits = r_heading
+
+        effective_hits = best_hits or rescued_best_hits
+        effective_exact = exact_hits if best_hits else rescued_exact
+        effective_raw = raw_line_hits or rescued_raw_hits
+        effective_heading = heading_hits or rescued_heading_hits
+
+        if effective_hits:
             restricted_hit = next(
-                (h for h in best_hits if h[3].get("disabled") or h[3].get("readonly")),
+                (h for h in effective_hits if h[3].get("disabled") or h[3].get("readonly")),
                 None,
             )
-            chosen_tid, chosen_sidx, chosen_page, chosen_rec = restricted_hit or best_hits[0]
-            flags: list[str] = []
-            if chosen_rec.get("disabled"):
-                flags.append("DISABLED")
-            if chosen_rec.get("readonly"):
-                flags.append("READONLY (shown but NOT modifiable)")
-            if chosen_rec.get("selected"):
-                flags.append("selected")
-            if chosen_rec.get("checked"):
-                flags.append("checked")
-            val_part = f" value='{chosen_rec['value']}'" if chosen_rec.get("value") else ""
-            flag_str = f" [{', '.join(flags)}]" if flags else ""
-            match_kind = "Exact" if exact_hits else "Partial"
-
-            msg = (
-                f'"{lbl}" -> {match_kind} match: {chosen_rec["role"]} '
-                f"'{chosen_rec['label']}'{val_part}{flag_str} on [{chosen_page}] "
-                f"(traj={chosen_tid}, state={chosen_sidx})"
+            chosen_tid, chosen_sidx, chosen_page, chosen_rec = restricted_hit or effective_hits[0]
+            match_kind = "Exact" if effective_exact else "Partial"
+            msg = _format_premise_control_msg(
+                lbl, match_kind, chosen_tid, chosen_sidx, chosen_page, chosen_rec
             )
+            verified_pages_set.add(chosen_page)
+            if not best_hits:
+                _add_rescued(chosen_tid, chosen_sidx)
+
             if chosen_rec.get("disabled") or chosen_rec.get("readonly"):
                 restricted_notes.append(msg)
             else:
                 verified_notes.append(msg)
-        elif raw_line_hits:
-            r_tid, r_sidx, r_page, r_ln = raw_line_hits[0]
+
+            # Bug 2 Case B: Readonly / Disabled Affordance Contradiction across EVERY observed state
+            if is_edit_intent:
+                g_exact, g_partial, _, _ = _search_states_for_target(
+                    low, haystack_states, exp_role=exp_role
+                )
+                all_matching_hits = g_exact or g_partial
+                if all_matching_hits and all(
+                    bool(h[3].get("disabled") or h[3].get("readonly")) for h in all_matching_hits
+                ):
+                    r_flags: list[str] = []
+                    if any(h[3].get("readonly") for h in all_matching_hits):
+                        r_flags.append("READONLY")
+                    if any(h[3].get("disabled") for h in all_matching_hits):
+                        r_flags.append("DISABLED")
+                    r_label = "/".join(r_flags) or "RESTRICTED"
+                    diagnostic_contradictions.append(
+                        f"\"{lbl}\" ({chosen_rec['role']} '{chosen_rec['label']}') is {r_label} "
+                        f"(shown but not modifiable/activatable) across all observed sessions on [{chosen_page}]."
+                    )
+                    if not closest_page:
+                        closest_page = chosen_page
+                    _add_closest_tid(chosen_tid)
+                    for h_tid, _h_sidx, h_page, _h_rec in all_matching_hits:
+                        if h_page == chosen_page:
+                            _add_closest_tid(h_tid)
+
+        elif effective_raw:
+            r_tid, r_sidx, r_page, r_ln = effective_raw[0]
+            verified_pages_set.add(r_page)
+            if not raw_line_hits:
+                _add_rescued(r_tid, r_sidx)
             verified_notes.append(
                 f'"{lbl}" -> Appears in page text `{_truncate_middle(r_ln, 110)}` '
                 f"on [{r_page}] (traj={r_tid}, state={r_sidx})"
             )
-        elif page_heading_match:
-            verified_notes.append(f'"{lbl}" -> Matches retrieved page/application title.')
+        elif effective_heading:
+            h_tid, h_sidx, h_page = effective_heading[0]
+            verified_pages_set.add(h_page)
+            if not page_heading_match:
+                _add_rescued(h_tid, h_sidx)
+            verified_notes.append(f'"{lbl}" -> Matches observed page/application title [{h_page}].')
         elif source in {"quoted", "role_phrase", "camelcase", "titlecase"}:
-            # Check if it exists elsewhere in the haystack outside retrieved trajectories
-            elsewhere_pages: list[str] = []
-            for (tid, _s_idx), inv in premises_by_state.items():
-                if tid in active_tids:
-                    continue
-                ctrl_map = inv.get("controls_by_label") or {}
-                if low in ctrl_map or any(low in k for k in ctrl_map):
-                    rt = str(inv.get("root_title") or tid)
-                    if rt not in elsewhere_pages:
-                        elsewhere_pages.append(rt)
+            absent_candidates.append(tgt)
 
-            # Collect sample available controls of the queried role on retrieved pages
-            avail_samples: list[str] = []
-            cat_for_role = INTERACTIVE_CATEGORY_BY_ROLE.get(exp_role, "buttons")
-            for _, _, inv in retrieved_states[:3]:
-                for item in (inv.get(cat_for_role) or [])[:6]:
-                    if item not in avail_samples:
-                        avail_samples.append(item)
+    # Second pass: evaluate absent targets (only emitted when globally absent across ALL haystack sessions)
+    for tgt in absent_candidates:
+        lbl = tgt["label"]
+        low = lbl.lower()
+        exp_role = tgt["expected_role"]
+        source = tgt["source"]
 
-            pages_desc = ", ".join(visited_pages[:3]) if visited_pages else "retrieved trajectories"
-            role_note = f" ({exp_role})" if exp_role else ""
-            elsewhere_note = (
-                f" (Note: found on other haystack page(s): {', '.join(elsewhere_pages[:2])})"
-                if elsewhere_pages
-                else " (absent across the entire haystack)"
+        avail_samples: list[str] = []
+        cat_for_role = INTERACTIVE_CATEGORY_BY_ROLE.get(exp_role, "buttons")
+        for _, _, inv in retrieved_states[:3]:
+            for item in (inv.get(cat_for_role) or [])[:6]:
+                if item not in avail_samples:
+                    avail_samples.append(item)
+
+        pages_desc = ", ".join(visited_pages[:3]) if visited_pages else "retrieved trajectories"
+        role_note = f" ({exp_role})" if exp_role else ""
+        avail_note = (
+            f" Available {cat_for_role} on page: {', '.join(avail_samples[:8])}."
+            if avail_samples
+            else ""
+        )
+        warning_notes.append(
+            f'[PREMISE WARNING] Queried UI target "{lbl}"{role_note} is ABSENT from the '
+            f"complete untruncated accessibility-tree control inventory of [{pages_desc}] "
+            f"(absent across the entire haystack).{avail_note} "
+            f"Do NOT hallucinate that this control/option exists."
+        )
+
+        # Bug 2 Case A: Global Control/Entity Absence on Observed Target Page
+        if (
+            source in {"quoted", "role_phrase", "camelcase"}
+            and len(low) >= 3
+            and low not in GENERIC_NON_DIAGNOSTIC_LABELS
+        ):
+            matched_page, matched_tids = _match_page_context_for_query(
+                query, lbl, retrieved_states or haystack_states, verified_pages_set
             )
-            avail_note = (
-                f" Available {cat_for_role} on page: {', '.join(avail_samples[:8])}."
-                if avail_samples
-                else ""
-            )
-            warning_notes.append(
-                f'[PREMISE WARNING] Queried UI target "{lbl}"{role_note} is ABSENT from the '
-                f"complete untruncated accessibility-tree control inventory of [{pages_desc}]"
-                f"{elsewhere_note}.{avail_note} Do NOT hallucinate that this control/option exists."
-            )
+            if matched_page:
+                diagnostic_contradictions.append(
+                    f'Queried UI target "{lbl}"{role_note} is ABSENT across all observed sessions '
+                    f"on [{matched_page}] (verified against complete untruncated accessibility trees)."
+                )
+                if not closest_page:
+                    closest_page = matched_page
+                for m_tid in matched_tids:
+                    _add_closest_tid(m_tid)
+
+    actual_controls_on_page: list[str] = []
+    if diagnostic_contradictions:
+        target_page = closest_page or (visited_pages[0] if visited_pages else "")
+        if target_page:
+            closest_page = target_page
+            actual_controls_on_page = _collect_actual_page_controls(target_page, haystack_states)
 
     return {
         "targets": targets,
         "verified": verified_notes,
         "restricted": restricted_notes,
         "warnings": warning_notes,
+        "rescued_states": rescued_states,
+        "diagnostic_contradictions": diagnostic_contradictions,
+        "closest_page": closest_page,
+        "closest_tids": closest_tids,
+        "actual_controls_on_page": actual_controls_on_page,
     }
+
+
+_ACTION_CTX_STOP_TOKENS = frozenset(
+    {
+        "click",
+        "dblclick",
+        "fill",
+        "type",
+        "press",
+        "select_option",
+        "select",
+        "check",
+        "uncheck",
+        "clear",
+        "drag_and_drop",
+        "hover",
+        "scroll",
+        "focus",
+        "initial",
+        "state",
+        "trajectory",
+        "end",
+        "none",
+        "button",
+        "textbox",
+        "combobox",
+        "link",
+        "menuitem",
+        "checkbox",
+        "option",
+        "tab",
+        "radio",
+    }
+)
+_NONEMPTY_VAL_ATTR_RE = re.compile(r"""\bvalue\s*=\s*(?:'[^']+'|"[^"]+")""")
+_SELECTED_TRUE_RE = re.compile(r"""\bselected\b(?!\s*=\s*['"]?false)""")
+_CHECKED_TRUE_RE = re.compile(r"""\bchecked\b(?!\s*=\s*['"]?false)""")
+_DISABLED_TRUE_RE = re.compile(r"""\bdisabled\b(?!\s*=\s*['"]?false)|\bunavailable\b""")
+_READONLY_TRUE_RE = re.compile(
+    r"""\breadonly\b(?!\s*=\s*['"]?false)|\bread-only\b|\beditable\s*=\s*['"]?false"""
+)
+_REQUIRED_TRUE_RE = re.compile(r"""\brequired\b(?!\s*=\s*['"]?false)|\bmandatory\b""")
 
 
 def _render_query_anchored_axtree(
@@ -1376,10 +1784,11 @@ def _render_query_anchored_axtree(
     max_chars: int = DEFAULT_CENTER_AXTREE_MAX_CHARS,
     precleaned_lines: list[str] | None = None,
     context_radius: int = 2,
+    action_context: str = "",
 ) -> str:
     """Render an AXTree slice up to `max_chars` that ALWAYS preserves lines matching query
-    keywords/phrases (±2 surrounding lines) from anywhere in a 25K+ char AXTree alongside
-    structural header/landmark lines, instead of blind middle truncation."""
+    keywords/phrases and `action_context` controls (±2 surrounding lines) from anywhere in a
+    25K+ char AXTree alongside structural/breadcrumb/form-state lines."""
     if precleaned_lines is not None:
         lines = list(precleaned_lines)
     else:
@@ -1408,9 +1817,23 @@ def _render_query_anchored_axtree(
         if tok not in STOPWORDS
     ]
 
+    action_phrases: list[str] = []
+    action_keywords: list[str] = []
+    if action_context:
+        cleaned_act = re.sub(r"<(?:initial state|end of trajectory|none)>", " ", action_context)
+        for m in QUOTED_PHRASE_RE.finditer(cleaned_act):
+            ap = _normalize_ws(m.group(1)).lower()
+            # Skip short numeric/bid-only tokens like '42' or 'a12' unless >= 3 non-digit chars
+            if len(ap) >= 2 and not ap.isdigit() and ap not in action_phrases:
+                action_phrases.append(ap)
+        for tok in dict.fromkeys(re.findall(r"[a-z0-9_/-]{3,}", cleaned_act.lower())):
+            if tok not in STOPWORDS and tok not in _ACTION_CTX_STOP_TOKENS and not tok.isdigit():
+                action_keywords.append(tok)
+
     total = len(lines)
     anchor_scores: dict[int, int] = {}
-    structural_indices: list[int] = []
+    tier1_struct: list[int] = []
+    tier2_struct: list[int] = []
 
     for idx, ln in enumerate(lines):
         low = ln.lower()
@@ -1418,30 +1841,65 @@ def _render_query_anchored_axtree(
         for ph in phrases:
             if ph in low:
                 score += 6
+        for ap in action_phrases:
+            if ap in low:
+                score += 7
         for kw in keywords:
             if kw in low:
+                score += 2
+        for akw in action_keywords:
+            if akw in low:
                 score += 2
         if score > 0:
             anchor_scores[idx] = score
 
-        stripped = ln.lstrip()
+        stripped_low = ln.lstrip().lower()
+        is_selected = bool(_SELECTED_TRUE_RE.search(low))
+        is_checked = bool(_CHECKED_TRUE_RE.search(low))
+        is_disabled = bool(_DISABLED_TRUE_RE.search(low))
+        is_readonly = bool(_READONLY_TRUE_RE.search(low))
+        is_required = bool(_REQUIRED_TRUE_RE.search(low))
+        has_val = bool(_NONEMPTY_VAL_ATTR_RE.search(ln))
+
         if (
+            stripped_low.startswith(
+                (
+                    "rootwebarea",
+                    "heading ",
+                    "dialog ",
+                    "alert ",
+                    "alertdialog ",
+                    "status ",
+                    "banner ",
+                    "tablist ",
+                    "navigation ",
+                    "breadcrumb",
+                )
+            )
+            or "breadcrumb" in low
+            or (stripped_low.startswith("tab ") and is_selected)
+            or is_disabled
+            or is_readonly
+            or is_required
+        ):
+            tier1_struct.append(idx)
+        elif (
             idx < 16
             or idx >= total - 10
-            or stripped.startswith(
-                ("RootWebArea", "heading ", "dialog ", "alert ", "alertdialog ", "status ")
-            )
-            or ("tab " in stripped[:12] and "selected" in low)
-            or "disabled" in low
-            or "readonly" in low
+            or stripped_low.startswith("tab ")
+            or has_val
+            or is_checked
+            or is_selected
         ):
-            structural_indices.append(idx)
+            tier2_struct.append(idx)
+
+    structural_indices = tier1_struct + tier2_struct
 
     must_keep: set[int] = set()
     used_chars = 0
-    anchor_budget = int(max_chars * 0.72)
+    anchor_budget = int(max_chars * 0.70)
 
-    # Prioritize highest-scoring query-matched lines (±context_radius) across the full tree
+    # Prioritize highest-scoring query & action-context matched lines (±context_radius) across the full tree
     for match_idx, _sc in sorted(anchor_scores.items(), key=lambda kv: (-kv[1], kv[0])):
         lo = max(0, match_idx - context_radius)
         hi = min(total - 1, match_idx + context_radius)
@@ -1452,7 +1910,7 @@ def _render_query_anchored_axtree(
                     must_keep.add(i)
                     used_chars += len(lines[i]) + 1
 
-    # Add structural header/landmark/restricted-control lines within remaining budget
+    # Add structural header/breadcrumb/tab/alert/form-state lines within remaining budget
     struct_budget = int(max_chars * 0.90)
     for s_idx in structural_indices:
         if s_idx in must_keep:
@@ -1895,7 +2353,11 @@ class CMLMemory(Memory):
         self._staging_finalized: bool = False
 
         self._last_query_diagnostics_local = threading.local()
-        self._http_local = threading.local()
+        self._last_read_meta_local = threading.local()
+        self._http_client = httpx.Client(
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=16),
+            timeout=60.0,
+        )
         self._llm_local = threading.local()
         self._insert_lock = threading.Lock()
 
@@ -1923,15 +2385,8 @@ class CMLMemory(Memory):
             return None
         return cache_d / f"{self._tenant_id}_ingested_namespaces.json"
 
-    def _get_http_session(self) -> requests.Session:
-        sess = getattr(self._http_local, "session", None)
-        if sess is None:
-            sess = requests.Session()
-            adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64)
-            sess.mount("http://", adapter)
-            sess.mount("https://", adapter)
-            self._http_local.session = sess
-        return sess
+    def _get_http_session(self) -> httpx.Client:
+        return self._http_client
 
     def _expand_queries_with_controller(
         self, query: str, image_cue: str = ""
@@ -2376,6 +2831,7 @@ class CMLMemory(Memory):
 
         # Pass 2: Pool 2 (`transition`, memory_type="state_transition") & Pool 4(d) (`noop_action_trap`)
         verified_actions: list[str] = []
+        enriched_all_actions: list[str] = []
         for idx in range(len(states) - 1):
             st_t = states[idx]
             st_t1 = states[idx + 1]
@@ -2401,10 +2857,17 @@ class CMLMemory(Memory):
             before_scr = str(before_resolved) if before_resolved is not None else before_scr_raw
             after_scr = str(after_resolved) if after_resolved is not None else after_scr_raw
 
-            if act != "<none>" and not diff["is_noop_trap"]:
-                verified_actions.append(
-                    f"{len(verified_actions) + 1}. {act} -> [{diff['page_anchor_t1']}]"
+            if act != "<none>":
+                diff_brief = _normalize_ws(_truncate_middle(diff["summary"], 140))
+                enriched_all_actions.append(
+                    f"{len(enriched_all_actions) + 1}. [{diff['page_anchor_t']}] -> {act} -> "
+                    f"[{diff['page_anchor_t1']}] | {diff_brief}"
                 )
+                if not diff["is_noop_trap"]:
+                    verified_actions.append(
+                        f"{len(verified_actions) + 1}. [{diff['page_anchor_t']}] -> {act} -> "
+                        f"[{diff['page_anchor_t1']}] | {diff_brief}"
+                    )
 
             trans_content = (
                 f"[State Transition {s_idx_t}->{s_idx_t1} | Goal: {_truncate_middle(goal, 130)}] "
@@ -2490,7 +2953,7 @@ class CMLMemory(Memory):
                 )
 
         # Pass 3: Pool 3 (`workflow`, memory_type="procedure" for SUCCESS) & Pool 4(a) (`gotcha` for FAILURE)
-        all_action_lines = [
+        all_action_lines = enriched_all_actions or [
             f"{i + 1}. {act}" for i, act in enumerate(transition_actions) if act and act != "<none>"
         ]
         pages_chain = " -> ".join(visited_pages[:18]) if visited_pages else _short_url(start_url)
@@ -2503,7 +2966,7 @@ class CMLMemory(Memory):
             "start_url": start_url,
             "visited_pages": visited_pages,
             "action_sequence": "\n".join(
-                (verified_actions if not is_failure and verified_actions else all_action_lines)[:35]
+                (verified_actions if not is_failure and verified_actions else all_action_lines)[:50]
             )
             or "1. <no recorded actions>",
             "gotcha_notes": gotcha_summaries[:12],
@@ -2564,7 +3027,7 @@ class CMLMemory(Memory):
                 f"[Canonical Procedural Runbook | Outcome: {outcome} | "
                 f"Pages: {_truncate_middle(pages_chain, 220)} | Terminal State: {terminal_page}] "
                 f"Goal: {_truncate_middle(goal, 260)} | "
-                f"Verified Action Sequence: {_truncate_middle(' ; '.join(runbook_steps[:22]), 900)} | "
+                f"Verified Action Sequence: {_truncate_middle(' ; '.join(runbook_steps[:45]), 2400)} | "
                 f"Key Observations: {_truncate_middle(' ; '.join(key_thoughts[:5]), 450)}"
             )
             turns.insert(
@@ -2884,16 +3347,17 @@ class CMLMemory(Memory):
             namespace = _compute_haystack_namespace(self._staged_trajectories)
             self._register_haystack_locally(namespace, ordered_tids, self._staged_pool_items_by_tid)
 
-    def _cml_read(
+    def _cml_read_with_meta(
         self,
         query_text: str,
         *,
         max_results: int,
         namespace: str,
         memory_types: list[str] | None = None,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        fast_mode: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[Any], dict[str, Any]]:
         if not query_text or not query_text.strip():
-            return [], []
+            return [], [], [], {}
         url = f"{self.cml_base_url}/api/v1/memory/read"
         headers = {
             "X-API-Key": self.cml_api_key,
@@ -2907,6 +3371,8 @@ class CMLMemory(Memory):
         }
         if memory_types is not None:
             payload["memory_types"] = list(memory_types)
+        if fast_mode:
+            payload["fast_mode"] = True
 
         for attempt in range(3):
             try:
@@ -2923,6 +3389,14 @@ class CMLMemory(Memory):
                 body = resp.json() or {}
                 raw_memories = body.get("memories") or []
                 raw_constraints = body.get("constraints") or []
+                raw_warnings = body.get("warnings")
+                warnings_list = (
+                    list(raw_warnings)
+                    if isinstance(raw_warnings, list)
+                    else ([raw_warnings] if raw_warnings else [])
+                )
+                raw_meta = body.get("retrieval_meta")
+                retrieval_meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
 
                 admitted_memories: list[dict[str, Any]] = []
                 for m in raw_memories:
@@ -2951,11 +3425,33 @@ class CMLMemory(Memory):
                     elif isinstance(c, str) and c.strip():
                         admitted_constraints.append({"text": c.strip()})
 
-                return admitted_memories, admitted_constraints
+                return admitted_memories, admitted_constraints, warnings_list, retrieval_meta
             except Exception:
                 if attempt < 2:
                     time.sleep(0.3 * (attempt + 1))
-        return [], []
+        return [], [], [], {}
+
+    def _cml_read(
+        self,
+        query_text: str,
+        *,
+        max_results: int,
+        namespace: str,
+        memory_types: list[str] | None = None,
+        fast_mode: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        memories, constraints, warnings_list, retrieval_meta = self._cml_read_with_meta(
+            query_text,
+            max_results=max_results,
+            namespace=namespace,
+            memory_types=memory_types,
+            fast_mode=fast_mode,
+        )
+        self._last_read_meta_local.last = {
+            "warnings": warnings_list,
+            "retrieval_meta": retrieval_meta,
+        }
+        return memories, constraints
 
     def _lexical_fallback_states(
         self, query: str, haystack: dict[str, Any]
@@ -3014,6 +3510,106 @@ class CMLMemory(Memory):
         require(isinstance(payload, dict), f"Invalid trajectory.json for {trajectory_id}")
         return payload
 
+    @staticmethod
+    def _extract_cml_server_signals(
+        warnings_list: list[Any], retrieval_meta: dict[str, Any]
+    ) -> list[str]:
+        signals: list[str] = []
+        seen: set[str] = set()
+
+        def _push(msg: str) -> None:
+            norm = _normalize_ws(msg)
+            if norm and norm.lower() not in seen:
+                seen.add(norm.lower())
+                signals.append(norm)
+
+        for w in warnings_list:
+            if isinstance(w, str) and w.strip():
+                _push(f"[CML Server Warning] {w}")
+            elif isinstance(w, dict):
+                txt = str(
+                    w.get("message") or w.get("text") or w.get("detail") or w.get("reason") or ""
+                ).strip()
+                if txt:
+                    _push(f"[CML Server Warning] {txt}")
+
+        if retrieval_meta:
+            for key in ("warnings", "ca1_warnings", "reality_warnings", "diagnostics"):
+                val = retrieval_meta.get(key)
+                if isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, str) and item.strip():
+                            _push(f"[CA1RealityMonitor] {item}")
+                        elif isinstance(item, dict):
+                            txt = str(
+                                item.get("message") or item.get("text") or item.get("reason") or ""
+                            ).strip()
+                            if txt:
+                                _push(f"[CA1RealityMonitor] {txt}")
+                elif isinstance(val, str) and val.strip():
+                    _push(f"[CA1RealityMonitor] {val}")
+
+            for rm_key in ("reality_monitor", "ca1_reality_monitor", "ca1"):
+                rm_val = retrieval_meta.get(rm_key)
+                if isinstance(rm_val, dict):
+                    rm_status = str(rm_val.get("status") or rm_val.get("verdict") or "").strip()
+                    rm_reason = str(
+                        rm_val.get("reason") or rm_val.get("message") or rm_val.get("summary") or ""
+                    ).strip()
+                    rm_warns = rm_val.get("warnings")
+                    if isinstance(rm_warns, list):
+                        for rw in rm_warns:
+                            if isinstance(rw, str) and rw.strip():
+                                _push(f"[CA1RealityMonitor] {rw}")
+                    if rm_reason:
+                        prefix = (
+                            f"[CA1RealityMonitor:{rm_status}]"
+                            if rm_status
+                            else "[CA1RealityMonitor]"
+                        )
+                        _push(f"{prefix} {rm_reason}")
+                    elif rm_status and rm_status.lower() in {
+                        "warning",
+                        "uncertain",
+                        "abstain",
+                        "contradiction",
+                        "low_confidence",
+                        "insufficient",
+                    }:
+                        _push(f"[CA1RealityMonitor] status={rm_status}")
+                elif isinstance(rm_val, str) and rm_val.strip():
+                    _push(f"[CA1RealityMonitor] {rm_val}")
+
+            for flag_key in (
+                "abstention_recommended",
+                "should_abstain",
+                "low_confidence",
+                "contradiction_detected",
+                "insufficient_evidence",
+            ):
+                if retrieval_meta.get(flag_key) is True:
+                    reason = str(
+                        retrieval_meta.get("uncertainty_reason")
+                        or retrieval_meta.get("abstention_reason")
+                        or retrieval_meta.get("conflict_summary")
+                        or retrieval_meta.get("diagnostic_summary")
+                        or ""
+                    ).strip()
+                    detail = f": {reason}" if reason else ""
+                    _push(f"[CA1RealityMonitor] {flag_key}=true{detail}")
+
+            for txt_key in (
+                "uncertainty_reason",
+                "abstention_reason",
+                "conflict_summary",
+                "diagnostic_summary",
+            ):
+                txt_val = retrieval_meta.get(txt_key)
+                if isinstance(txt_val, str) and txt_val.strip():
+                    _push(f"[CA1RealityMonitor] {txt_val}")
+
+        return signals
+
     def query(
         self,
         query: str,
@@ -3033,7 +3629,34 @@ class CMLMemory(Memory):
         local_transitions: list[dict[str, Any]] = haystack["transitions"]
         local_gotchas: list[dict[str, Any]] = haystack["gotchas"]
         workflows_map: dict[str, dict[str, Any]] = haystack["workflows"]
+        traj_order: list[str] = list(haystack.get("trajectory_order") or [])
+        num_trajs = max(1, len(traj_order))
+        traj_pos: dict[str, int] = {tid: idx for idx, tid in enumerate(traj_order)}
+        trajectories_map: dict[str, dict[str, Any]] = haystack.get("trajectories") or {}
+        traj_num_states: dict[str, int] = {}
+        for tid in traj_order:
+            wf_obj = workflows_map.get(tid) or {}
+            sc = wf_obj.get("state_count")
+            if isinstance(sc, int) and sc > 0:
+                traj_num_states[tid] = sc
+            else:
+                traj_num_states[tid] = (
+                    len((trajectories_map.get(tid) or {}).get("states") or []) or 1
+                )
+
         is_transition_q = bool(TRANSITION_QUERY_RE.search(query))
+        is_procedural_q = bool(PROCEDURAL_QUERY_RE.search(query))
+        is_dynamic_current_q = not bool(HISTORICAL_STATE_QUERY_RE.search(query))
+
+        def _supersession_mult(tid: str, s_idx: int) -> float:
+            if not is_dynamic_current_q:
+                return 1.0
+            pos = traj_pos.get(tid, 0)
+            n_st = max(1, traj_num_states.get(tid, 1))
+            clamped_s = max(0, min(int(s_idx), n_st - 1))
+            return (
+                1.0 + 0.08 * (pos / max(1, num_trajs - 1)) + 0.03 * (clamped_s / max(1, n_st - 1))
+            )
 
         # 1. Multimodal `query_image` perceptual/SHA1 matching (zero-LLM, sub-ms)
         image_matched_states: list[dict[str, Any]] = []
@@ -3053,7 +3676,11 @@ class CMLMemory(Memory):
                             }
                         )
                 image_matched_states.sort(
-                    key=lambda m: (float(m["similarity"]), -int(m["state_index"])),
+                    key=lambda m: (
+                        float(m["similarity"]),
+                        traj_pos.get(str(m["trajectory_id"]), 0) if is_dynamic_current_q else 0,
+                        int(m["state_index"]) if is_dynamic_current_q else -int(m["state_index"]),
+                    ),
                     reverse=True,
                 )
                 if image_matched_states:
@@ -3068,23 +3695,46 @@ class CMLMemory(Memory):
         )
         primary_query = surface_queries[0]
 
-        read_tasks: list[tuple[str, str, int, list[str] | None]] = [
-            ("primary", sq, self.top_k, None) for sq in surface_queries
+        read_tasks: list[tuple[str, str, int, list[str] | None, bool]] = [
+            ("primary", sq, self.top_k, None, idx > 0) for idx, sq in enumerate(surface_queries)
         ]
         if workflow_query and workflow_query.lower() not in {sq.lower() for sq in surface_queries}:
-            read_tasks.append(("workflow", workflow_query, max(12, self.top_k // 2), None))
-        read_tasks.append(("gotcha", primary_query, self.gotcha_top_k, ["gotcha", "constraint"]))
+            read_tasks.append(("workflow", workflow_query, max(12, self.top_k // 2), None, True))
+        read_tasks.append(
+            ("gotcha", primary_query, self.gotcha_top_k, ["gotcha", "constraint"], True)
+        )
 
-        with ThreadPoolExecutor(max_workers=max(2, len(read_tasks))) as pool:
-            futs = [
-                pool.submit(
-                    self._cml_read,
+        read_overridden = (
+            type(self)._cml_read is not CMLMemory._cml_read or "_cml_read" in self.__dict__
+        )
+
+        def _exec_read(
+            q_txt: str, k_lim: int, m_types: list[str] | None, fast_mode: bool
+        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[Any], dict[str, Any]]:
+            if read_overridden:
+                res = self._cml_read(
                     q_txt,
                     max_results=k_lim,
                     namespace=namespace,
                     memory_types=m_types,
+                    fast_mode=fast_mode,
                 )
-                for _kind, q_txt, k_lim, m_types in read_tasks
+                if isinstance(res, tuple) and len(res) == 4:
+                    return res  # type: ignore[return-value]
+                mems, cons = res
+                return mems, cons, [], {}
+            return self._cml_read_with_meta(
+                q_txt,
+                max_results=k_lim,
+                namespace=namespace,
+                memory_types=m_types,
+                fast_mode=fast_mode,
+            )
+
+        with ThreadPoolExecutor(max_workers=max(2, len(read_tasks))) as pool:
+            futs = [
+                pool.submit(_exec_read, q_txt, k_lim, m_types, fast_mode)
+                for _kind, q_txt, k_lim, m_types, fast_mode in read_tasks
             ]
             read_results = [fut.result() for fut in futs]
 
@@ -3096,6 +3746,9 @@ class CMLMemory(Memory):
         retrieved_gotcha_texts: list[str] = []
         seen_gotcha_texts: set[str] = set()
         consolidated_gists: dict[str, str] = {}
+        cml_server_signals: list[str] = []
+        seen_server_signals: set[str] = set()
+        cml_retrieval_meta: dict[str, Any] = {}
 
         def _add_gotcha_text(txt: str) -> None:
             norm = _normalize_ws(txt)
@@ -3109,7 +3762,7 @@ class CMLMemory(Memory):
             for rank_i, im in enumerate(image_matched_states[: self.max_state_slices]):
                 tid = im["trajectory_id"]
                 s_idx = int(im["state_index"])
-                boost_score = 1.5 + 0.5 * float(im["similarity"])
+                boost_score = (1.5 + 0.5 * float(im["similarity"])) * _supersession_mult(tid, s_idx)
                 traj_score_acc[tid] += boost_score
                 pinned_hits.append(
                     {
@@ -3123,9 +3776,17 @@ class CMLMemory(Memory):
                 )
             query_state_blocks.append(("[query_image]", pinned_hits))
 
-        for task_idx, ((task_role, q_txt, _k, _mt), (memories, constraints)) in enumerate(
-            zip(read_tasks, read_results, strict=True)
-        ):
+        for task_idx, (
+            (task_role, q_txt, _k, _mt, _fast),
+            (memories, constraints, warnings_list, r_meta),
+        ) in enumerate(zip(read_tasks, read_results, strict=True)):
+            if r_meta:
+                cml_retrieval_meta[task_role] = r_meta
+            for sig_txt in self._extract_cml_server_signals(warnings_list, r_meta):
+                if sig_txt.lower() not in seen_server_signals:
+                    seen_server_signals.add(sig_txt.lower())
+                    cml_server_signals.append(sig_txt)
+
             for c in constraints:
                 c_txt = str(c.get("text") or c.get("content") or "")
                 if c_txt:
@@ -3151,7 +3812,8 @@ class CMLMemory(Memory):
                     if tid and tid in self._inserted_set:
                         rel = float(mem.get("relevance") or mem.get("score") or 0.5)
                         w_mult = 1.25 if str(meta.get("lme_kind") or "") == "workflow" else 0.75
-                        traj_score_acc[tid] += w_mult * rel / (1.0 + 0.12 * rank_idx)
+                        decay_rate = 0.04 if is_dynamic_current_q else 0.12
+                        traj_score_acc[tid] += w_mult * rel / (1.0 + decay_rate * rank_idx)
                         traj_query_hits.setdefault(tid, set()).add(task_idx)
                 continue
 
@@ -3175,7 +3837,8 @@ class CMLMemory(Memory):
                     if m_text and tid not in consolidated_gists:
                         consolidated_gists[tid] = m_text[:600]
 
-                rank_decay = 1.0 / (1.0 + 0.12 * rank_idx)
+                decay_rate = 0.04 if is_dynamic_current_q else 0.12
+                rank_decay = 1.0 / (1.0 + decay_rate * rank_idx)
                 traj_score_acc[tid] += rel * rank_decay
                 traj_query_hits.setdefault(tid, set()).add(task_idx)
 
@@ -3196,11 +3859,14 @@ class CMLMemory(Memory):
                                 "after_screenshot": str(meta.get("after_screenshot") or ""),
                             }
                         )
+                    target_idx = post_idx if is_transition_q else pre_idx
                     state_hits_for_q.append(
                         {
                             "trajectory_id": tid,
-                            "state_index": post_idx if is_transition_q else pre_idx,
-                            "score": rel * (1.15 if is_transition_q else 0.95),
+                            "state_index": target_idx,
+                            "score": rel
+                            * (1.15 if is_transition_q else 0.95)
+                            * _supersession_mult(tid, target_idx),
                             "rank": rank_idx + 1,
                             "query": q_txt,
                         }
@@ -3212,22 +3878,48 @@ class CMLMemory(Memory):
                             {
                                 "trajectory_id": tid,
                                 "state_index": s_idx,
-                                "score": rel,
+                                "score": rel * _supersession_mult(tid, s_idx),
                                 "rank": rank_idx + 1,
                                 "query": q_txt,
                             }
                         )
             if state_hits_for_q:
+                if is_dynamic_current_q:
+                    state_hits_for_q.sort(
+                        key=lambda h: (
+                            float(h["score"]),
+                            traj_pos.get(h["trajectory_id"], 0),
+                            int(h["state_index"]),
+                        ),
+                        reverse=True,
+                    )
                 query_state_blocks.append((q_txt, state_hits_for_q))
 
         for tid, q_set in traj_query_hits.items():
             if len(q_set) >= 2:
                 traj_score_acc[tid] *= 1.0 + 0.15 * (len(q_set) - 1)
 
+        if is_dynamic_current_q:
+            for tid in list(traj_score_acc):
+                traj_score_acc[tid] *= 1.0 + 0.08 * (traj_pos.get(tid, 0) / max(1, num_trajs - 1))
+
         top_workflow_tids = [tid for tid, _ in traj_score_acc.most_common(self.max_workflows)]
         fallback_slices: list[dict[str, Any]] = []
         if not top_workflow_tids:
             top_workflow_tids, fallback_slices = self._lexical_fallback_states(query, haystack)
+            if is_dynamic_current_q:
+                for fs in fallback_slices:
+                    fs["score"] = float(fs["score"]) * _supersession_mult(
+                        str(fs["trajectory_id"]), int(fs["state_index"])
+                    )
+                fallback_slices.sort(
+                    key=lambda h: (
+                        float(h["score"]),
+                        traj_pos.get(h["trajectory_id"], 0),
+                        int(h["state_index"]),
+                    ),
+                    reverse=True,
+                )
 
         # Round-robin diverse state slice selection
         selected_slices: list[dict[str, Any]] = []
@@ -3257,7 +3949,14 @@ class CMLMemory(Memory):
 
         if len(selected_slices) < self.max_state_slices:
             remaining = [hit for _, hits in query_state_blocks for hit in hits] + fallback_slices
-            remaining.sort(key=lambda h: float(h["score"]), reverse=True)
+            remaining.sort(
+                key=lambda h: (
+                    float(h["score"]),
+                    traj_pos.get(h["trajectory_id"], 0) if is_dynamic_current_q else 0,
+                    int(h["state_index"]) if is_dynamic_current_q else 0,
+                ),
+                reverse=True,
+            )
             for hit in remaining:
                 if len(selected_slices) >= self.max_state_slices:
                     break
@@ -3289,6 +3988,64 @@ class CMLMemory(Memory):
             dict.fromkeys(top_workflow_tids + [s["trajectory_id"] for s in selected_slices])
         )
         relevant_tid_set = set(relevant_tids)
+
+        # 3. Deterministic Environment Premise & Affordance Verifier over untruncated Pool-5 inventories
+        premise_report = _verify_environment_premises(
+            query=query,
+            retrieved_tids=relevant_tids,
+            premises_by_state=premises_map,
+            all_haystack_tids=traj_order,
+        )
+        target_terms = [t["label"] for t in premise_report["targets"]]
+
+        # Canonical All-Sessions Ecphory Rescue: promote up to 2 rescued states into selected_slices & relevant_tids
+        rescued_list: list[tuple[str, int]] = list(premise_report.get("rescued_states") or [])
+        for r_tid, r_sidx in rescued_list[:2]:
+            already_covered = any(
+                s["trajectory_id"] == r_tid
+                and abs(int(s["state_index"]) - int(r_sidx)) <= self.slice_radius
+                for s in selected_slices
+            )
+            if not already_covered:
+                rescued_hit = {
+                    "trajectory_id": r_tid,
+                    "state_index": int(r_sidx),
+                    "score": 1.25 * _supersession_mult(r_tid, int(r_sidx)),
+                    "rank": 1,
+                    "query": f"[canonical ecphory rescue] {primary_query}",
+                    "rescued": True,
+                }
+                if len(selected_slices) >= self.max_state_slices:
+                    tid_counts = Counter(s["trajectory_id"] for s in selected_slices)
+                    non_pinned = [
+                        (idx, s)
+                        for idx, s in enumerate(selected_slices)
+                        if not s.get("rescued") and not s.get("image_matched")
+                    ]
+                    redundant = [
+                        (idx, s) for idx, s in non_pinned if tid_counts[s["trajectory_id"]] > 1
+                    ]
+                    candidates = (
+                        redundant
+                        or non_pinned
+                        or [
+                            (idx, s)
+                            for idx, s in enumerate(selected_slices)
+                            if not s.get("rescued")
+                        ]
+                    )
+                    if candidates:
+                        victim_idx, _ = min(candidates, key=lambda pair: float(pair[1]["score"]))
+                        selected_slices[victim_idx] = rescued_hit
+                else:
+                    selected_slices.append(rescued_hit)
+            if r_tid not in relevant_tid_set:
+                relevant_tids.append(r_tid)
+                relevant_tid_set.add(r_tid)
+
+        diag_contradictions: list[str] = list(premise_report.get("diagnostic_contradictions") or [])
+        effective_center_axtree_max_chars = self.center_axtree_max_chars
+
         for g in local_gotchas:
             if g["trajectory_id"] in relevant_tid_set:
                 _add_gotcha_text(g["summary"])
@@ -3322,21 +4079,16 @@ class CMLMemory(Memory):
                         }
                     )
 
-        # 3. Deterministic Environment Premise & Affordance Verifier over untruncated Pool-5 inventories
-        premise_report = _verify_environment_premises(
-            query=query,
-            retrieved_tids=relevant_tids,
-            premises_by_state=premises_map,
-            all_haystack_tids=haystack["trajectory_order"],
-        )
-        target_terms = [t["label"] for t in premise_report["targets"]]
-
         items: list[MemoryContextItem] = []
 
         # Top-of-context Section: Active Environment Constraints, Gotchas & Premise Verification
         verifier_lines: list[str] = [
             "## Active Environment Constraints, Gotchas & Premise Verification\n"
         ]
+        if cml_server_signals:
+            verifier_lines.append("### CML Metacognitive & Reality-Monitor Signals\n")
+            for sig_ln in cml_server_signals[:6]:
+                verifier_lines.append(f"- {sig_ln}\n")
         if premise_report["warnings"]:
             verifier_lines.append("### Premise & Affordance Warnings\n")
             for w in premise_report["warnings"][:6]:
@@ -3364,6 +4116,8 @@ class CMLMemory(Memory):
             items.append({"type": "text", "value": "".join(verifier_lines).strip() + "\n"})
 
         # Section 2: Workflow Playbooks
+        total_sessions = len(traj_order) or max(1, len(self.inserted_trajectory_ids))
+        wf_action_line_cap = 45 if is_procedural_q else 35
         if top_workflow_tids:
             wf_lines: list[str] = [
                 "## Retrieved Workflow Playbooks & Environment Observations (CognitiveMemoryLayer)\n"
@@ -3371,6 +4125,7 @@ class CMLMemory(Memory):
             for rank_i, tid in enumerate(top_workflow_tids, start=1):
                 wf = workflows_map.get(tid) or {}
                 outcome_val = str(wf.get("outcome", "unknown"))
+                sess_ord = traj_pos.get(tid, 0) + 1
                 pages_str = " -> ".join((wf.get("visited_pages") or [])[:15])
                 failure_note = (
                     "  * IMPORTANT: This task run ended in FAILURE — do NOT assume its attempted goal succeeded; "
@@ -3378,9 +4133,10 @@ class CMLMemory(Memory):
                     if outcome_val.lower() == "failure"
                     else ""
                 )
-                act_lines = (wf.get("action_sequence") or "").splitlines()[:35]
+                act_lines = (wf.get("action_sequence") or "").splitlines()[:wf_action_line_cap]
                 wf_lines.append(
-                    f"\n### Workflow Memory {rank_i} (trajectory={tid}, outcome={outcome_val.upper()})\n"
+                    f"\n### Workflow Memory {rank_i} (trajectory={tid}, "
+                    f"session_order={sess_ord}/{total_sessions}, outcome={outcome_val.upper()})\n"
                     f"{failure_note}"
                     f"- Goal: {wf.get('goal', '')}\n"
                     f"- Start URL: {wf.get('start_url', '')}\n"
@@ -3401,6 +4157,39 @@ class CMLMemory(Memory):
                     "value": "\n## Retrieved UI State Slices & Transition Evidence\n",
                 }
             )
+            title_positions: dict[str, list[tuple[int, int, int]]] = {}
+            url_positions: dict[str, list[tuple[int, int, int]]] = {}
+            for slice_i, sl in enumerate(selected_slices):
+                s_tid = sl["trajectory_id"]
+                c_idx = int(sl["state_index"])
+                inv_c = premises_map.get((s_tid, c_idx)) or {}
+                norm_title = _normalize_ws(str(inv_c.get("root_title") or "")).lower()
+                raw_url = str(inv_c.get("url") or "")
+                if not raw_url:
+                    tr_obj = trajectories_map.get(s_tid) or {}
+                    for st_item in tr_obj.get("states") or []:
+                        if (
+                            isinstance(st_item, dict)
+                            and int(st_item.get("state_index", -1)) == c_idx
+                        ):
+                            raw_url = str(st_item.get("url") or "")
+                            break
+                parsed_u = urlparse(raw_url)
+                norm_url = (
+                    f"{parsed_u.netloc}{parsed_u.path}".rstrip("/").lower() if raw_url else ""
+                )
+                pos_tuple = (traj_pos.get(s_tid, 0), c_idx, slice_i)
+                if norm_title:
+                    title_positions.setdefault(norm_title, []).append(pos_tuple)
+                if norm_url:
+                    url_positions.setdefault(norm_url, []).append(pos_tuple)
+
+            latest_shared_slice_indices: set[int] = set()
+            for group in list(title_positions.values()) + list(url_positions.values()):
+                if len(group) >= 2:
+                    best_pos = max(group, key=lambda x: (x[0], x[1]))
+                    latest_shared_slice_indices.add(best_pos[2])
+
             traj_cache: dict[str, dict[str, Any]] = {}
             for slice_rank, sl in enumerate(selected_slices, start=1):
                 tid = sl["trajectory_id"]
@@ -3425,7 +4214,7 @@ class CMLMemory(Memory):
                         continue
                     is_center = s_i == center_idx
                     max_ax_chars = (
-                        self.center_axtree_max_chars
+                        effective_center_axtree_max_chars
                         if is_center
                         else self.neighbor_axtree_max_chars
                     )
@@ -3446,12 +4235,18 @@ class CMLMemory(Memory):
                         else "<none>"
                     )
                     inv = premises_map.get((tid, s_i))
+                    action_ctx = " ".join(
+                        part
+                        for part in (in_act, out_act)
+                        if part and part not in {"<initial state>", "<end of trajectory>", "<none>"}
+                    )
                     anchored_ax = _render_query_anchored_axtree(
                         str(st.get("text") or ""),
                         query=query,
                         target_terms=target_terms,
                         max_chars=max_ax_chars,
                         precleaned_lines=inv["raw_lines"] if inv else None,
+                        action_context=action_ctx,
                     )
                     role_tag = " [CENTER MATCH]" if is_center else ""
                     state_blocks.append(
@@ -3477,9 +4272,16 @@ class CMLMemory(Memory):
                     if traj_outcome.lower() == "failure"
                     else f"- Trajectory Outcome: {traj_outcome}\n"
                 )
+                sess_ord = traj_pos.get(tid, 0) + 1
+                latest_tag = (
+                    " [LATEST OBSERVED SESSION FOR PAGE]"
+                    if (slice_rank - 1) in latest_shared_slice_indices
+                    else ""
+                )
                 slice_header = (
                     f"### UI State Slice {slice_rank} "
-                    f"(trajectory={tid}, center_state={center_idx}, score={float(sl['score']):.4f})\n"
+                    f"(trajectory={tid}, session_order={sess_ord}/{total_sessions}, "
+                    f"center_state={center_idx}, score={float(sl['score']):.4f}){latest_tag}\n"
                     f"- Matched Query: {sl['query']}\n"
                     f"- Trajectory Goal: {traj.get('goal', '')}\n"
                     f"{slice_outcome_banner}\n" + "\n\n".join(state_blocks) + "\n"
@@ -3539,6 +4341,35 @@ class CMLMemory(Memory):
         else:
             items.extend(scr_items)
 
+        # Universal Bottom-Anchored Prefrontal Metacognitive Recall-to-Reject Block
+        meta_lines: list[str] = ["## Metacognitive Source-Monitoring & Premise Check\n"]
+        if diag_contradictions or premise_report["warnings"] or premise_report["restricted"]:
+            meta_lines.append("### Disconfirmed / Restricted Signals\n")
+            for dc in diag_contradictions[:4]:
+                meta_lines.append(f"- [DIAGNOSTIC CONTRADICTION] {dc}\n")
+            if not diag_contradictions:
+                for w in premise_report["warnings"][:3]:
+                    meta_lines.append(f"- {w}\n")
+            for r in premise_report["restricted"][:4]:
+                meta_lines.append(f"- [RESTRICTED CONTROL] {r}\n")
+        actual_ctrls = list(premise_report.get("actual_controls_on_page") or [])
+        if actual_ctrls:
+            meta_lines.append("### Verified Controls & Options Actually Observed on Page\n")
+            for ac in actual_ctrls[:6]:
+                meta_lines.append(f"- {ac}\n")
+        meta_lines.append(
+            "- **(a) Observed Premise Disconfirmation (Recall-to-Reject):** When the target "
+            "page/form/table/workflow IS shown above, verify spatial adjacency, exact counts, "
+            "tabs/columns/options, state transitions, and disabled/readonly flags. If the question "
+            "presupposes an intermediate field, N-th tab/option/stage/link, state change, or edit "
+            "capability that is absent or restricted on that observed page, explicitly state it "
+            "does NOT exist and cite what is actually shown — never guess a nearby control and "
+            "NEVER output `UNKNOWN` when the observed page disproves the premise.\n"
+            "- **(b) True Unobserved Target:** Reserve `UNKNOWN` strictly for when the target "
+            "page or workflow itself was never observed in memory.\n"
+        )
+        items.append({"type": "text", "value": "".join(meta_lines)})
+
         elapsed_s = round(time.perf_counter() - t0, 4)
         self._last_query_diagnostics_local.info = {
             "tenant_id": self._tenant_id,
@@ -3546,10 +4377,16 @@ class CMLMemory(Memory):
             "query_latency_s": elapsed_s,
             "surface_queries": surface_queries,
             "is_transition_query": is_transition_q,
+            "is_procedural_query": is_procedural_q,
+            "is_dynamic_current_query": is_dynamic_current_q,
             "image_matched_states": image_matched_states[:4],
             "premise_warnings_count": len(premise_report["warnings"]),
             "restricted_controls_count": len(premise_report["restricted"]),
             "verified_controls_count": len(premise_report["verified"]),
+            "rescued_states": rescued_list,
+            "diagnostic_contradictions": diag_contradictions,
+            "cml_server_signals": cml_server_signals,
+            "cml_retrieval_meta": cml_retrieval_meta,
             "selected_workflow_trajectories": top_workflow_tids,
             "selected_screenshots": selected_screenshots,
             "selected_state_slices": [

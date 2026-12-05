@@ -1,0 +1,374 @@
+# Cognitive Memory Layer (CML v3.2) — Architecture & Neuroscience
+
+> **Related Docs:** [README](../README.md) · [Usage & API Guide](./usage.md) · [Evaluations & Benchmarks](./evaluations.md) · [Architecture State](./STATE.md)
+
+CML v3.2 is a direct computational translation of **eight foundational mechanisms** from cognitive and computational neuroscience, implemented identically across the **FastAPI + PostgreSQL (`pgvector` + `tsvector`) + Neo4j + Redis** server and the single-file **`SQLite + FTS5`** embedded Python SDK (`py-cml` `3.2.0`).
+
+---
+
+## Table of Contents
+
+- [Whole-Brain System Overview](#whole-brain-system-overview)
+- [Eight Neuroscience Foundations](#eight-neuroscience-foundations)
+- [4-Pathway Ecphory & Cognitive Constraint Layer](#4-pathway-ecphory--cognitive-constraint-layer)
+- [Memory Types (`MemoryType`)](#memory-types-memorytype)
+- [Extraction, Consolidation & Enrichment Modes](#extraction-consolidation--enrichment-modes)
+- [ActiveCML Intrinsic Memory](#activecml-intrinsic-memory)
+- [Module-Mapping Tables](#module-mapping-tables)
+- [Academic References](#academic-references)
+
+---
+
+## Whole-Brain System Overview
+
+```mermaid
+flowchart TB
+    CLIENT["Client / py-cml SDK\n(Sync, Async, or Zero-Server Embedded)"] --> API["FastAPI REST API / Embedded Engine"]
+    API --> ORCH["MemoryOrchestrator"]
+
+    ORCH --> WRITE["Write & Perirhinal Multimodal Path"]
+    ORCH --> SLEEP["Windowed Micro-Sleep Consolidator"]
+    ORCH --> READ["4-Pathway Ecphory & ACC Read Path"]
+    ORCH --> SIM["Hippocampal Forward Preplay (/simulate)"]
+    ORCH --> FB["Dopaminergic RPE & Procedural (/feedback)"]
+    ORCH --> FORGET["Rac1/Cofilin Active Forgetting"]
+
+    WRITE --> GATE["Sensory + Baddeley WM + CREB WriteGate + Time Cells"]
+    SLEEP --> CONWAY["Coref Facts + N-ary Hyperedges + Proustian Cues\n+ Conway Chapter Gists + Tier-3 DMN Self-Profiles"]
+
+    READ --> FUSE["Dense + Dentate Gyrus BM25 + <5ms Hypergraph PPR + Proustian Cues"]
+    FUSE --> RERANK["Cross-Encoder (CUDA/INT8) + LC-NE/ACh Gain + CA1 Reality Monitor"]
+    RERANK --> PACKET["MemoryPacket + Timeline Deltas + ActiveCML Intrinsic"]
+
+    GATE --> STORE[("Server: Postgres (pgvector + tsvector) + Neo4j + Redis\nEmbedded: Single-File SQLite + FTS5 + SQLiteGraph/FactStore")]
+    CONWAY --> STORE
+    STORE --> FUSE
+    FB --> STORE
+    SIM --> FUSE
+```
+
+### Data Flow: Write → Micro-Sleep → 4-Pathway Read → Preplay & Feedback
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#F8FAFC', 'primaryTextColor': '#0F172A', 'primaryBorderColor': '#475569', 'lineColor': '#64748B', 'fontSize': '13px'}}}%%
+flowchart LR
+    classDef write fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e40af
+    classDef sleep fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#92400e
+    classDef store fill:#f3e8ff,stroke:#9333ea,stroke-width:2px,color:#581c87
+    classDef read fill:#ecfdf5,stroke:#059669,stroke-width:2px,color:#065f46
+    classDef loop fill:#ffe4e6,stroke:#e11d48,stroke-width:2px,color:#9f1239
+
+    subgraph Encode ["1. WRITE & CONSOLIDATE"]
+        direction TB
+        W1["Text + Media\n(Perirhinal)"]:::write
+        W2["Baddeley WM +\nSemchunk + WriteGate"]:::write
+        W3["Time Cells +\nSomatic + Prospective"]:::write
+        C1["Windowed Micro-Sleep\n(CRC32 Chunks + Cache)"]:::sleep
+        W1 --> W2 --> W3 --> C1
+    end
+
+    subgraph BrainStore ["2. WHOLE-BRAIN STORES"]
+        direction TB
+        S1[("Hippocampal Episodes\npgvector + tsvector / FTS5")]:::store
+        S2[("Cortical Hypergraph (<5ms PPR)\n+ Neo4j / SQLiteGraphStore")]:::store
+        S3[("Conway Tier-2 Gists +\nTier-3 DMN Self + Skills")]:::store
+    end
+
+    subgraph Ecphory ["3. 4-PATHWAY READ"]
+        direction TB
+        R1["Query + Laya System 1\n+ LC-NE / ACh Gain"]:::read
+        R2["Dense + BM25 + Hypergraph PPR\n+ Grounded Proustian Cues"]:::read
+        R3["Cross-Encoder (CUDA/INT8) +\nACC 2-Hop + CLS Slots"]:::read
+        R4["Time Cell Deltas +\nCA1 Monitor + Packet"]:::read
+        R1 --> R2 --> R3 --> R4
+    end
+
+    subgraph ActionLoop ["4. SIMULATE & ADAPT"]
+        direction TB
+        A1["Forward Preplay\n(/memory/simulate)"]:::loop
+        A2["Dopaminergic RPE\n(/memory/feedback)"]:::loop
+    end
+
+    W3 --> S1
+    C1 --> S1
+    C1 --> S2
+    C1 --> S3
+    S1 --> R2
+    S2 --> R2
+    S3 --> R2
+    R4 --> A1
+    A2 --> S2
+    A2 --> S3
+```
+
+---
+
+## Eight Neuroscience Foundations
+
+### 1. Atkinson & Shiffrin / Baddeley / Murray & Bussey — Multi-Store, Executive Working Memory & Perirhinal Pipeline
+
+<sup>Refs: Atkinson & Shiffrin (1968) [13]; Baddeley (2000); Miller (1956) [6]; Murray & Bussey (1999) [22]; Han et al. (2007) [5]</sup>
+
+```text
+  Text + Media (Perirhinal)         Attention / Binding                CREB Write Gate
+  Input + Visual Binding  ────────►  Redis Executive WM       ───────►  Long-Term Stores
+  (token + media descriptors)        (goals, subtasks, coref)           (Hippocampus + Cortex)
+        │                                      │                                │
+        └─── PII Redaction                     └─── L1 + Redis eviction         └─── Pruning
+```
+
+- **Perirhinal Multimodal Binding (`PerirhinalSensoryEncoder`):** Optional `media` attachments pass through `src/memory/sensory/perirhinal.py`, binding visual/sensory descriptors into unified 768-d representations on `write()`.
+- **Read-Write Redis-Backed Executive Working Memory (`WorkingMemoryManager`):** Replaces legacy write-only sensory/short-term buffers with Redis + L1 `BoundedStateMap` executive working memory (`src/memory/working/manager.py`, `FEATURES__WORKING_MEMORY_CONTEXT_BINDING_ENABLED=true`). Tracks post-gate PII-redacted turns, `active_goals`, `active_subtasks`, `recent_errors`, and Baddeley entity focus — conditioning `read()`/`turn()`/`get_session_context()` queries and injecting `## Active Working Memory`.
+- **CREB/Npas4 Write Allocation (`WriteGate`) & Chunking (`SemchunkChunker`):** `SemchunkChunker` segments input via Hugging Face tokenizers, `PIIRedactor` strips sensitive spans pre-storage, and `WriteGate.evaluate()` selects salient/novel/risk-relevant engrams while protecting state-shift cues (`no longer`, `switched`, `stopped`) and boosting constraint chunks (`importance += 0.2`).
+
+### 2. Complementary Learning Systems (CLS) + Multiple Trace Theory (MTT) & Micro-Sleep
+
+<sup>Refs: McClelland et al. (1995) [1]; Nadel & Moscovitch (1997); Rasch & Born (2013) [12]</sup>
+
+| System | Brain Region | Speed | What It Stores in CML v3.2 | Persistence |
+| :--- | :--- | :--- | :--- | :--- |
+| **Hippocampal + Dentate Gyrus** | Medial Temporal Lobe | Fast (one-shot) | Verbatim episodes + dense 768-d vectors + orthogonal `tsvector` / `FTS5` sparse lexical traces | Postgres / SQLite |
+| **Cortical + Hypergraph** | Distributed Neocortex | Consolidated | Structured `FactSchema` facts + N-ary `HyperedgeEngram` incidence graph (`<5ms` PPR) | Postgres + Neo4j / SQLite |
+
+- **Dentate Gyrus Sparse Pattern Separation:** `HippocampalStore.encode_batch()` stores verbatim episodes alongside orthogonal sparse lexical traces (`sparse_lexical_search()` via PostgreSQL `tsvector` GIN with conjunction-boosted IDF `ts_rank_cd`, or SQLite `FTS5` `bm25()`).
+- **Windowed Micro-Sleep Consolidation (`WindowedMicroSleepConsolidator`):** CRC32 content-defined dialogue windows (~14–30 turns) are consolidated in a single cached LLM pass (with content-addressable SQLite extraction cache) into coreference-resolved atomic semantic facts (using multi-valued predicate hashing `subj:cat:pred_<hash6>`), N-ary `HyperedgeEngram`s, Grounded Proustian Cue Pointers, Conway Tier-2 Chapter Gists, and Tier-3 DMN Self-Profiles, complemented by `ConsolidationWorker` Sharp-Wave Ripple (SWR) replay.
+- **Multiple Trace Theory (MTT) Verbatim Shield (v3.2):** Episodic traces remain anchored and protected from destructive overwriting during neocortical abstraction. CLS stratified slot allocation ensures verbatim parent episodes are never crowded out by synthetic summaries or off-topic constraints.
+
+### 3. Conway 3-Tier Self-Memory System, Persistent DMN & Grounded Proustian Recall
+
+<sup>Refs: Conway & Pleydell-Pearce (2000) [15]; Berntsen (2009) [19]</sup>
+
+Human autobiographical memory is organized into three interacting tiers:
+
+- **Tier 1 — Event-Specific Knowledge:** Verbatim hippocampal dialogue episodes (`HippocampalStore`).
+- **Tier 2 — Lifetime Periods / Chapter Gists:** Window-level narrative chapter summaries (`conway_tier="chapter_gist"`).
+- **Tier 3 — The Conceptual Self (Default Mode Network):** Persistent per-speaker values, recurring stressors, identity traits, and communication style (`ConceptualSelfProfile` in `PersistentDMNStore` & `DMNTheoryOfMind`, `src/memory/dmn.py`).
+
+To bridge **semantic disconnect** (for example, `"Where should we book dinner tonight?"` sharing zero surface keywords with `"I went into anaphylaxis from shrimp last April"`), consolidation indexes **Grounded Proustian Cue Pointers** — future trigger scenarios that resolve directly back to their **verbatim `parent_episode_id`** at read time so exact episodic detail is never lost to paraphrase.
+
+### 4. Cortical Hypergraphs & CA3 Spreading Activation / Session-IOR
+
+<sup>Refs: HippoRAG / Gutierrez et al. (2024) [8]; Tulving (1983) [2]; HawkinsDB [10]; Mem0 [9]; LoCoMo-Plus [14]</sup>
+
+- **Bipartite Cortical Hypergraph (`CorticalHypergraphEngine`):** Binds N-ary event tuples into a sparse bipartite incidence graph (`src/memory/neocortical/hypergraph.py`) supporting `<5ms` Personalized PageRank (PPR) multi-hop spreading activation across entities and engrams, backed by Neo4j in server mode (`CALL (e)` hop caps and composite-indexed case-variant lookups) and `SQLiteGraphStore` in embedded mode.
+- **CA3–PFC Session-IOR Multi-Hop Loop (v3.2):** Iterative `CA3` pattern completion paired with Prefrontal Inhibition of Return (`Session-IOR`) prevents re-visiting already-traversed bridge entities across multi-hop retrieval passes, enabling clean 2-hop and multi-hop evidence chaining.
+- **Differentiated Cognitive Pools (`MemoryType.STATE_TRANSITION`, `MemoryType.GOTCHA`):** Zero-decay (`decay_rate=0.0`) protection on verified constraints and gotchas (`<=0.001` for `state`) and unified `[Causal]` / `[State]` / `[Goal]` / `[Value]` / `[Policy]` / `[Gotcha]` invariants protect long-horizon rules from erosion.
+
+CML synthesizes eight complementary neuro-AI frameworks into one cohesive engine:
+
+| Framework | Paper / Origin | What CML v3.2 Takes From It |
+| :--- | :--- | :--- |
+| **CLS + MTT Theory** | McClelland et al. (1995) [1]; Nadel & Moscovitch (1997) | Fast hippocampal episodes + consolidated cortical stores + stratified packet slots + verbatim trace shielding |
+| **Conway SMS** | Conway & Pleydell-Pearce (2000) [15] | 3-tier autobiographical hierarchy (Verbatim Episodes → Chapter Gists → DMN Self-Profile) |
+| **HippoRAG + Hypergraph** | Gutierrez et al. (2024) [8] | Knowledge graph + N-ary Bipartite Cortical Hypergraph with `<5ms` Personalized PageRank & Session-IOR |
+| **Madeleine / Proustian** | Berntsen (2009) [19] | Grounded involuntary cue pointers resolving directly back to verbatim parent episodes |
+| **HawkinsDB** | Thousand Brains Theory [10] | 17 cognitive memory types with distinct biological decay profiles (zero-decay constraint/gotcha shielding) |
+| **Mem0** | mem0.ai (2024) [9] | Add/Update/Delete/No-change AGM belief revision & `:SUPERSEDES` / `:CONTRADICTS` lineage |
+| **LoCoMo-Plus** | Li et al. (2026) [14] | Level-2 implicit cognitive constraint memory (`goal` / `value` / `state` / `causal` / `policy` / `gotcha`) |
+| **ActiveCML & Laya** | CML Intrinsic + Convai Laya | Subcortical ~20ms System 1 routing + Associative Residual Adapter + logit bias, steering, KV-prefix & LoRA routing |
+
+### 5. Hippocampal Time Cells & Calendar Granularity
+
+<sup>Refs: Eichenbaum (2014) [16]</sup>
+
+Converting `"last month"` into `-30 days` (`2023-04-25`) fabricates false calendar precision when a speaker meant `April 2023`. CML's `temporal_resolver.py` models **multi-scale Hippocampal Time Cells**, tagging every temporal anchor with an explicit `TemporalGranularity` (`day`, `week`, `month`, `season`, `year`, while skipping `vague` phrases such as `"recently"`). At read time, `HippocampalTimeCellEngine` (`src/retrieval/temporal_engine.py`) renders `[said 2023-05-25, refers to April 2023]` and synthesizes a deterministic `## Computed Event Timeline & Calendar Deltas` block.
+
+### 6. BA10 Prospective Memory + vlPFC Interference Control + CA1 Reality Monitoring & Reconsolidation
+
+<sup>Refs: Nader et al. (2000) [3]; Hasselmo (2006) [20]; Aston-Jones & Cohen (2005) [21]</sup>
+
+- **Rostral PFC (`BA10`) Prospective Goal/Value Indexing (v3.2):** `ProspectiveMemoryEngine` (`src/memory/prospective.py`) indexes causal, goal, and value intention triggers at encode time and triggers read-time parent-episode ecphory when future situations match stored commitments (driving a `+9.00pp` jump on LoCoMo-Plus `goal` cues).
+- **`vlPFC` Interference Gating (v3.2):** Ventrolateral Prefrontal Cortex interference control suppresses competing, outdated, or off-namespace distractors during candidate selection.
+- **CA1 Comparator, OFC Reality Monitoring & Prefrontal Diagnostic Recall-to-Reject:** `CA1RealityMonitor` (`src/retrieval/reality_monitor.py`) paired with Stage-2 `LLM_INTERNAL` grounding checks query presuppositions and **speaker-attribution bindings** (`supported` | `inferable` | `speaker_swap` | `unsupported_premise`). In v3.2, **Prefrontal Diagnostic Recall-to-Reject** verifies missing evidence before answering, lifting LongMemEval-V2 premise abstention to `64.84%` (`2.37x` over v3.1).
+- **Bi-Temporal Reconsolidation & Formal AGM Belief Revision:** `LabileStateTracker` and `ReconsolidationService` mark retrieved memories labile, detect contradictions via `ConflictDetector`, and apply `BeliefRevisionEngine` operations (`REINFORCE`, `TIME_SLICE`, `MERGE`, `ADD_HYPOTHESIS`). `supersedes_id`, `:SUPERSEDES` / `:CONTRADICTS` graph lineage, and `valid_to` (`exclude_expired=True`) enforce formal belief revision across vector, BM25, fact, graph, and PPR pathways.
+- **LC-NE & ACh Neuromodulatory Gain + Amygdala Somatic Markers:** `NeuromodulatoryController` (`src/memory/neuromodulation.py`) computes an `ACh` encoding/retrieval mode gate from novelty and an `NE` exploration gain from retrieval entropy, dynamically scaling Cross-Encoder temperature and triggering **ACC 2-hop iterative recollection** when initial evidence is insufficient. `SomaticMarkerTagger` (`src/memory/somatic.py`) adds valence/arousal tagging and flashbulb decay modulation.
+
+### 7. Basal Ganglia Procedural Skills + VTA Dopaminergic RPE + Hippocampal Forward Preplay
+
+<sup>Refs: Schultz et al. (1997) [17]; Pfeiffer & Foster (2013) [18]</sup>
+
+- **Basal Ganglia Procedural Compilation & VTA Dopaminergic RPE:** Via `POST /api/v1/memory/feedback` (`memory.feedback()`), `DopamineRPEEngine` (`src/reconsolidation/dopamine_rpe.py`) computes a **Reward Prediction Error** `` `δ = r - V` ``:
+  - **Positive RPE (`` `δ > 0` ``):** Strengthens synaptic weights on retrieved memories and co-activated cortical hyperedges, and compiles reusable **Procedural Skill** playbooks (`ProceduralMemoryEngine`, `src/memory/procedural.py`).
+  - **Negative RPE (`` `δ < 0` ``):** Depresses misleading hyperedge weights, marks cited memories `labile` for reconsolidation, and records explicit pitfall warnings (`GOTCHA`) in the procedural skill store.
+- **Hippocampal Forward Preplay & Counterfactual Simulation:** Before acting at a decision point, hippocampal place cells sweep forward along candidate trajectories. Via `POST /api/v1/memory/simulate` (`memory.simulate()`), `HippocampalPreplaySimulator` (`src/retrieval/preplay.py`) evaluates a proposed action or draft response against stored constraints, Conway Tier-3 DMN profiles, and procedural pitfalls, returning `alignment_score`, `constraint_violations`, `predicted_outcomes`, and `safer_alternative`.
+
+### 8. Rac1/Cofilin Active Forgetting
+
+<sup>Refs: Shuai et al. (2010) [4]</sup>
+
+Forgetting is an active Rac1/Cofilin-mediated pruning process rather than passive overflow. `ForgettingWorker` and `ForgettingScorer` (`src/forgetting/`) score traces across six factors — importance, recency, access frequency, confidence, memory type, and dependency count — while `_PROTECTED_TYPES` (`constraint`, `gotcha`) shield invariants at `decay_rate=0.0`. Memories are triaged into five actions: **Keep**, **Decay**, **Silence** (dormant until reactivated by a high-specificity Bjork ecphory cue), **Compress**, or **Delete**.
+
+---
+
+## 4-Pathway Ecphory & Cognitive Constraint Layer
+
+Standard RAG retrieves chunks with high surface cosine similarity. CML reconstructs context through **4-Pathway Ecphory + Prefrontal Reranking**:
+
+```text
+Stored (Session 1):  "I went into anaphylaxis from shrimp last spring."   (episodic cue)
+Micro-Sleep Pointer: "restaurant / seafood / dinner recommendation" ────► [verbatim parent_episode_id]
+User Query (Later):  "Where should we book dinner tonight?"               (semantically distant trigger)
+```
+
+1. **4 Parallel Candidate Pathways:**
+   - **(a) Dense Vector:** `pgvector` HNSW (`hnsw.iterative_scan = relaxed_order` + `004_multivariate_tenant_stats`) or SQLite cosine + 3-cue Cognitive HyDE, backed by L1 LRU (`0.025ms`) and binary `float32` Redis embedding cache.
+   - **(b) Dentate Gyrus Sparse BM25:** Conjunction-boosted IDF PostgreSQL `tsvector` GIN (`<=200` two-stage bounded candidate cap) or SQLite `FTS5` `bm25()`.
+   - **(c) Bipartite Cortical Hypergraph PPR:** `<5ms` multi-hop entity-engram spreading activation with Neo4j `CALL (e)` hop caps / `SQLiteGraphStore`.
+   - **(d) Grounded Proustian Cue Pointers:** Resolves synthetic trigger hits directly to their verbatim hippocampal `parent_episode_id`, augmented by `±2` post-merge conversational contiguity.
+2. **System-1 Query-Side Associative Residual Adapter:** `AssociativeResidualAdapter` (`src/retrieval/associative_adapter.py`) applies zero-LLM low-rank query residual projection (`Delta_q = (q @ A) @ B`) plus per-`(tenant_id, namespace)` cortical Proustian bridge scoring `s(q, m) = cos(q, m) + alpha * r_assoc(q, m)` over frozen memory embeddings.
+3. **Synaptic Co-Activation Resonance & True-Logit Cross-Encoder:** Candidates matched across multiple pathways receive a non-linear coincidence bonus before `CrossEncoderScorer` (`BAAI/bge-reranker-base`, CUDA FP16 or `265ms` INT8 CPU Cross-Encoder, raw logits with date/speaker headers) scores query–evidence entailment.
+4. **ACC Iterative 2-Hop Loop, Stage-2 Grounding & CLS Stratified Slots:** When LC-NE/ACh neuromodulation detects low top-3 support, the Anterior Cingulate Cortex loop extracts missing entity/temporal bridges (gated by `Session-IOR`) and fires a targeted second hop. Stage-2 batched `LLM_INTERNAL` candidate evaluation verifies `supported` / `inferable` / `speaker_swap` / `unsupported_premise` grounding, and `MemoryPacketBuilder` allocates stratified slots while rendering unified `## Active User Constraints (Must Follow)` invariants (`[Causal]`, `[State]`, `[Goal]`, `[Value]`, `[Policy]`, `[Gotcha]`).
+5. **Fast Mode (`fast_mode=True`):** Bypasses heavy LLM expansion/reranking stages when low latency is prioritized, delivering `211ms` median read latency (`15.6x` speedup; `1.72s` on 4-subquery 50,896-row Enterprise fan-outs).
+
+---
+
+## Memory Types (`MemoryType`)
+
+CML supports **17 cognitive memory types** defined in `src/core/enums.py` (`MemoryType`), assigned at write time in `src/memory/hippocampal/write_gate.py` (`_determine_memory_types()`) and retained by type in `src/forgetting/scorer.py` (`ScorerConfig.type_bonuses`):
+
+| Type | Description | Decay Profile |
+| :--- | :--- | :--- |
+| `episodic_event` | A specific personal event anchored in time/place. | Fast |
+| `semantic_fact` | A factual statement about the world or domain knowledge. | Slow |
+| `procedure` | Step-by-step instructions or compiled procedural skill playbook. | Stable |
+| `constraint` | A hard/soft rule, policy, or must/never condition (zero-decay protected). | Zero-Decay |
+| `state_transition` | Explicit state reversal or status shift (`switched`, `stopped`, `no longer`). | Ultra-Slow |
+| `gotcha` | Recurring deployment/workflow trap or failure invariant (zero-decay protected). | Zero-Decay |
+| `hypothesis` | A tentative explanation or guess. | Confirm |
+| `preference` | A stable like/dislike or personal choice. | Medium |
+| `task_state` | Current progress/status of a task. | Very Fast |
+| `conversation` | General conversational turn with little durable content. | Session |
+| `message` | Message-like communication content. | Session |
+| `tool_result` | Output or observation from a tool/API/query. | Task |
+| `reasoning_step` | Intermediate reasoning or derivation step. | Session |
+| `scratch` | Temporary short-term note. | Fast |
+| `knowledge` | Domain information suitable for long-term memory. | Stable |
+| `observation` | Observed condition or signal. | Session |
+| `plan` | Future actions or strategy. | Task |
+
+---
+
+## Extraction, Consolidation & Enrichment Modes
+
+CML supports three complementary operating regimes (configurable via `FEATURES__*` in `.env` or per-request):
+
+1. **Fast Hippocampal Write + Windowed Micro-Sleep Consolidation (Recommended for High-Throughput + SOTA Accuracy):** Ingest turns via `POST /api/v1/memory/write_batch` (`FEATURES__BATCH_WRITE_SYSTEM1_FASTPATH=true`, `>300 turns/s`) and run `consolidate_windowed` periodically (~16× fewer LLM calls than per-turn extraction via CRC32 content-defined windows + SQLite extraction cache).
+2. **Online Per-Turn Unified LLM Extraction (`FEATURES__USE_LLM_ENABLED=true`, default):** `UnifiedWritePathExtractor` extracts entities, relations, constraints, facts, PII spans, and importance on every `write()`. If a cloud provider (`openai`, `gemini`, `claude`) is configured without an API key, CML logs a warning and falls back gracefully to deterministic heuristics.
+3. **Zero-LLM Deterministic Mode (`FEATURES__USE_LLM_ENABLED=false`):** Pure regex/Jaccard write-time facts, 4-axis constraint extraction, granularity-aware Time Cells, Dentate Gyrus BM25, dense vectors, Somatic/Prospective tagging, and Cross-Encoder reranking with zero LLM calls.
+
+---
+
+## ActiveCML Intrinsic Memory
+
+Alongside `MemoryPacket` context reconstruction, CML includes the tiered **ActiveCML** intrinsic memory subsystem (`src/intrinsic/`, enabled via `FEATURES__INTRINSIC_MEMORY_ENABLED=true`, exposed via `ReadResponse.intrinsic_injection` in `py-cml`):
+
+- **I-2 Logit Bias (`src/intrinsic/logit_interface.py`):** Synthesizes token-level logit bias maps from high-priority constraints and entities.
+- **I-3 Activation Steering (`src/intrinsic/activation_hooks.py`):** `contextvars`-isolated residual-stream steering hooks safe under concurrent async requests.
+- **I-4 Synaptic KV-Prefix (`src/intrinsic/prefix_synaptic.py`):** Canonical prefix block synthesis and tiered KV-prefix caching.
+- **I-5 / I-8 Controller & Dynamic LoRA Router (`src/intrinsic/controller.py`, `src/intrinsic/lora_router.py`):** Unified intrinsic payload synthesis and tenant/domain LoRA adapter routing.
+
+---
+
+## Module-Mapping Tables
+
+### `src/memory/` — Sensory, Working, Hippocampal, Neocortical & Whole-Brain Subsystems
+
+| Biological Mechanism | Code Component | Module Path |
+| :--- | :--- | :--- |
+| Whole-brain coordinator | `MemoryOrchestrator`, write pipeline helpers | `src/memory/orchestrator.py`, `src/memory/_write_pipeline.py` |
+| Perirhinal multimodal cortex | `PerirhinalSensoryEncoder` (`media=` visual/sensory descriptor binding) | `src/memory/sensory/perirhinal.py` |
+| Read-Write Executive Working Memory | `WorkingMemoryManager`, `BoundedStateMap`, working memory models | `src/memory/working/manager.py`, `src/memory/working/models.py` |
+| Semantic chunking | `SemchunkChunker` (Hugging Face tokenizer) | `src/memory/working/chunker.py` |
+| CREB/Npas4 write allocation | `WriteGate.evaluate()`, `WriteGateConfig` (`+0.2` constraint boost) | `src/memory/hippocampal/write_gate.py` |
+| PII redaction | `PIIRedactor` (typed span redaction pre-storage) | `src/memory/hippocampal/redactor.py` |
+| Hippocampal one-shot episodic store | `HippocampalStore.encode_batch()` | `src/memory/hippocampal/store.py` |
+| Neocortical schema & cognitive axes | `FactSchema`, `FactCategory` (`GOAL`, `STATE`, `VALUE`, `CAUSAL`, `POLICY`) | `src/memory/neocortical/schemas.py` |
+| Bipartite Cortical Hypergraph | `CorticalHypergraphEngine` (N-ary `HyperedgeEngram`, `<5ms` PPR) | `src/memory/neocortical/hypergraph.py` |
+| Amygdala somatic markers | `SomaticMarkerTagger` (valence/arousal, flashbulb decay modulation) | `src/memory/somatic.py` |
+| Rostral PFC (`BA10`) prospective memory | `ProspectiveMemoryEngine` (causal/goal/value intention triggers) | `src/memory/prospective.py` |
+| Default Mode Network (Conway Tier-3 Self) | `DMNTheoryOfMind`, `PersistentDMNStore` (`ConceptualSelfProfile`) | `src/memory/dmn.py` |
+| LC-NE & ACh neuromodulatory gain | `NeuromodulatoryController` (novelty mode gate + surprise gain) | `src/memory/neuromodulation.py` |
+| Basal Ganglia procedural memory | `ProceduralMemoryEngine` (`ProceduralSkill` compilation & pitfalls) | `src/memory/procedural.py` |
+
+### `src/retrieval/` — 4-Pathway Ecphory, Reranking, Grounding & Preplay
+
+| Biological Mechanism | Code Component | Module Path |
+| :--- | :--- | :--- |
+| Query classification & planning | `QueryClassifier`, `RetrievalPlanner` | `src/retrieval/classifier.py`, `src/retrieval/planner.py` |
+| 4-Pathway hybrid ecphory & `fast_mode` | `MemoryRetriever` (Dense + BM25 + PPR + Proustian Cues) | `src/retrieval/memory_retriever.py` |
+| System-1 associative adapter | `AssociativeResidualAdapter` (low-rank residual + Proustian bridges) | `src/retrieval/associative_adapter.py` |
+| Cognitive HyDE & Stage-2 grounding | `HyDEGenerator`, `evaluate_candidates_and_grounding()` | `src/retrieval/hyde.py` |
+| Prefrontal Cross-Encoder | `CrossEncoderScorer` (CUDA FP16 / `265ms` INT8 CPU reranking) | `src/retrieval/cross_encoder.py` |
+| CLS slot allocation & ACC loop | `MemoryReranker` (co-activation resonance, CLS slots, ACC 2-hop) | `src/retrieval/reranker.py` |
+| CA1 comparator & OFC reality monitor | `CA1RealityMonitor` (presupposition & speaker-attribution checks) | `src/retrieval/reality_monitor.py` |
+| Hippocampal Time Cells (read side) | `HippocampalTimeCellEngine` (calendar deltas & timeline block) | `src/retrieval/temporal_engine.py` |
+| Hippocampal forward preplay | `HippocampalPreplaySimulator` (`POST /memory/simulate`) | `src/retrieval/preplay.py` |
+| Packet assembly & explainability | `MemoryPacketBuilder`, `explain`, `augmenters`, `graph_expansion` | `src/retrieval/packet_builder.py`, `src/retrieval/augmenters.py`, `src/retrieval/explain.py`, `src/retrieval/graph_expansion.py` |
+
+### `src/consolidation/` — Windowed Micro-Sleep & SWR Replay
+
+| Biological Mechanism | Code Component | Module Path |
+| :--- | :--- | :--- |
+| Windowed Micro-Sleep Consolidation | `WindowedMicroSleepConsolidator` (CRC32 windows, SQLite cache, coref facts, hyperedges, Proustian cues, Conway Tier-2/3) | `src/consolidation/windowed_consolidator.py` |
+| Salience-weighted SWR replay | `EpisodeSampler`, `ConsolidationWorker` (`swr_links_induced`) | `src/consolidation/sampler.py`, `src/consolidation/worker.py` |
+| Semantic clustering & migration | `SemanticClusterer`, `GistExtractor`, `ConsolidationMigrator` | `src/consolidation/` |
+
+### `src/reconsolidation/` — Labile State, AGM Revision & Dopaminergic RPE
+
+| Biological Mechanism | Code Component | Module Path |
+| :--- | :--- | :--- |
+| Labile state & conflict detection | `LabileStateTracker`, `ConflictDetector` | `src/reconsolidation/` |
+| Bi-temporal AGM belief revision | `BeliefRevisionEngine` (`REINFORCE`, `TIME_SLICE`, `MERGE`, `ADD_HYPOTHESIS`), `ReconsolidationService` | `src/reconsolidation/` |
+| VTA Dopaminergic RPE | `DopamineRPEEngine` (`POST /memory/feedback`, `` `δ = r - V` `` weight & skill updates) | `src/reconsolidation/dopamine_rpe.py` |
+
+### `src/forgetting/` — Rac1/Cofilin Synaptic Pruning
+
+| Biological Mechanism | Code Component | Module Path |
+| :--- | :--- | :--- |
+| 6-factor relevance scoring | `ForgettingScorer`, `ScorerConfig.type_bonuses`, `_PROTECTED_TYPES` | `src/forgetting/scorer.py` |
+| Proactive/retroactive interference | `InterferenceDetector` | `src/forgetting/interference.py` |
+| Five pruning actions & worker | `Keep` / `Decay` / `Silence` / `Compress` / `Delete`, `ForgettingWorker` | `src/forgetting/actions.py`, `src/forgetting/` |
+
+### `src/storage/`, `src/extraction/`, `src/core/` & `src/intrinsic/`
+
+| Subsystem | Code Component | Module Path |
+| :--- | :--- | :--- |
+| PostgreSQL (`pgvector` + `tsvector` GIN) | `PostgresMemoryStore` (`sparse_lexical_search`, HNSW `iterative_scan`, `004_multivariate_tenant_stats`) | `src/storage/postgres.py` |
+| Neo4j cortical graph | `Neo4jGraphStore` (`personalized_pagerank`, `get_entity_facts_batch`) | `src/storage/neo4j.py` |
+| Embedded SQLite parity (`py-cml`) | `SQLiteMemoryStore` (`FTS5` `bm25()`), `SQLiteFactStore`, `SQLiteGraphStore` | `packages/py-cml/src/cml/storage/sqlite_store.py`, `packages/py-cml/src/cml/storage/sqlite_neocortical.py` |
+| Extraction & Time Cell anchoring | `UnifiedWritePathExtractor`, `temporal_resolver.py` (`TemporalGranularity`) | `src/extraction/unified_write_extractor.py`, `src/extraction/temporal_resolver.py` |
+| Subcortical System 1 & Core Types | `LayaSystem1Engine`, `MemoryType`, `Settings` | `src/core/laya_system1.py`, `src/core/enums.py`, `src/core/config.py` |
+| ActiveCML Intrinsic Memory | `IntrinsicMemoryController`, logit bias, steering hooks, KV-prefix, LoRA router | `src/intrinsic/controller.py`, `src/intrinsic/logit_interface.py`, `src/intrinsic/activation_hooks.py`, `src/intrinsic/prefix_synaptic.py`, `src/intrinsic/lora_router.py` |
+
+---
+
+## Academic References
+
+### Neuroscience Foundations
+
+1. McClelland, J.L., McNaughton, B.L., & O'Reilly, R.C. (1995). ["Why there are complementary learning systems in the hippocampus and neocortex."](https://doi.org/10.1037/0033-295X.102.3.419) *Psychological Review*, 102(3), 419–457.
+2. Tulving, E. (1983). *Elements of Episodic Memory*. Oxford University Press.
+3. Nader, K., Schafe, G.E., & Le Doux, J.E. (2000). ["Fear memories require protein synthesis in the amygdala for reconsolidation after retrieval."](https://doi.org/10.1038/35021052) *Nature*, 406(6797), 722–726.
+4. Shuai, Y., et al. (2010). ["Forgetting is regulated through Rac activity in Drosophila."](https://doi.org/10.1016/j.cell.2009.12.044) *Cell*, 140(4), 579–589.
+5. Han, J.H., et al. (2007). ["Neuronal competition and selection during memory formation."](https://doi.org/10.1126/science.1139438) *Science*, 316(5823), 457–460.
+6. Miller, G.A. (1956). ["The magical number seven, plus or minus two."](https://doi.org/10.1037/h0043158) *Psychological Review*, 63(2), 81–97.
+7. Bartlett, F.C. (1932). *Remembering: A Study in Experimental and Social Psychology*. Cambridge University Press.
+12. Rasch, B., & Born, J. (2013). ["About sleep's role in memory."](https://doi.org/10.1152/physrev.00032.2012) *Physiological Reviews*, 93(2), 681–766.
+13. Atkinson, R.C., & Shiffrin, R.M. (1968). "Human memory: A proposed system and its control processes." *Psychology of Learning and Motivation*, 2, 89–195.
+15. Conway, M.A., & Pleydell-Pearce, C.W. (2000). ["The construction of autobiographical memories in the self-memory system."](https://doi.org/10.1037/0033-295X.107.2.261) *Psychological Review*, 107(2), 261–288.
+16. Eichenbaum, H. (2014). ["Time cells in the hippocampus: a new dimension for mapping memories."](https://doi.org/10.1038/nrn3827) *Nature Reviews Neuroscience*, 15(11), 732–744.
+17. Schultz, W., Dayan, P., & Montague, P.R. (1997). ["A neural substrate of prediction and reward."](https://doi.org/10.1126/science.275.5306.1593) *Science*, 275(5306), 1593–1599.
+18. Pfeiffer, B.E., & Foster, D.J. (2013). ["Hippocampal place-cell sequences depict future paths to remembered goals."](https://doi.org/10.1038/nature12112) *Nature*, 497(7447), 74–79.
+19. Berntsen, D. (2009). *Involuntary Autobiographical Memories: An Introduction to the Unbidden Past*. Cambridge University Press.
+20. Hasselmo, M.E. (2006). ["The role of acetylcholine in learning and memory."](https://doi.org/10.1016/j.conb.2006.09.002) *Current Opinion in Neurobiology*, 16(6), 710–715.
+21. Aston-Jones, G., & Cohen, J.D. (2005). ["An integrative theory of locus coeruleus-norepinephrine function: adaptive gain and optimal performance."](https://doi.org/10.1146/annurev.neuro.28.061604.135709) *Annual Review of Neuroscience*, 28, 403–450.
+22. Murray, E.A., & Bussey, T.J. (1999). ["Perceptual-mnemonic functions of the perirhinal cortex."](https://doi.org/10.1016/S1364-6613(99)01303-0) *Trends in Cognitive Sciences*, 3(4), 142–151.
+
+### AI Memory Frameworks
+
+8. HippoRAG (2024). ["Neurobiologically Inspired Long-Term Memory for Large Language Models."](https://arxiv.org/abs/2405.14831) *arXiv:2405.14831*.
+9. Mem0 (2024). ["Mem0: The Memory Layer for AI Applications."](https://github.com/mem0ai/mem0) GitHub.
+10. HawkinsDB (2024). ["HawkinsDB: A Thousand Brains Theory inspired Database."](https://github.com/harishsg993010/HawkinsDB) GitHub.
+11. Wu, T., et al. (2024). ["From Human Memory to AI Memory: A Survey."](https://arxiv.org/abs/2404.15965) *arXiv:2404.15965*.
+14. Li, Y., et al. (2026). ["Locomo-Plus: Beyond-Factual Cognitive Memory Evaluation Framework for LLM Agents."](https://arxiv.org/abs/2602.10715) *arXiv:2602.10715*.
+23. Wu, D., et al. (2026). ["LongMemEval-V2: Evaluating Long-Term Agent Memory Toward Experienced Colleagues."](https://arxiv.org/pdf/2605.12493.pdf) *arXiv:2605.12493*.

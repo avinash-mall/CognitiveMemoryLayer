@@ -8,6 +8,7 @@ and Verbatim Episode IDs) with a fast in-memory sparse bipartite Personalized Pa
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 from collections import defaultdict
@@ -186,6 +187,7 @@ class CorticalHypergraphEngine:
         self.sqlite_store = sqlite_store
         self.neo4j_graph = neo4j_graph
         self._indices: dict[str, _TenantBipartiteIndex] = defaultdict(_TenantBipartiteIndex)
+        self._hydrate_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     @staticmethod
     def make_engram_key(tenant_id: str, summary: str, episode_ids: list[str]) -> str:
@@ -196,52 +198,56 @@ class CorticalHypergraphEngine:
         idx = self._indices[tenant_id]
         if idx.hydrated:
             return idx
-        idx.hydrated = True
+        async with self._hydrate_locks[tenant_id]:
+            idx = self._indices[tenant_id]
+            if idx.hydrated:
+                return idx
 
-        # 1. Hydrate from Postgres if configured
-        if self.pg_session_factory is not None:
-            try:
-                from sqlalchemy import select
+            # 1. Hydrate from Postgres if configured
+            if self.pg_session_factory is not None:
+                try:
+                    from sqlalchemy import select
 
-                from ...storage.models import HyperedgeEngramModel
+                    from ...storage.models import HyperedgeEngramModel
 
-                async with self.pg_session_factory() as session:
-                    res = await session.execute(
-                        select(HyperedgeEngramModel)
-                        .where(HyperedgeEngramModel.tenant_id == tenant_id)
-                        .limit(5000)
-                    )
-                    for row in res.scalars().all():
-                        idx.upsert_engram(
-                            HyperedgeEngram(
-                                id=str(row.id),
-                                engram_key=row.engram_key,
-                                tenant_id=row.tenant_id,
-                                event_summary=row.event_summary,
-                                actors=list(row.actors or []),
-                                entities=list(row.entities or []),
-                                temporal_anchor=row.temporal_anchor,
-                                location=row.location,
-                                causal_state=row.causal_state,
-                                prospective_cues=list(row.prospective_cues or []),
-                                sensory_descriptors=list(row.sensory_descriptors or []),
-                                episode_ids=[str(x) for x in (row.episode_ids or [])],
-                                confidence=float(row.confidence or 0.85),
-                                synaptic_weight=float(row.synaptic_weight or 1.0),
-                            )
+                    async with self.pg_session_factory() as session:
+                        res = await session.execute(
+                            select(HyperedgeEngramModel)
+                            .where(HyperedgeEngramModel.tenant_id == tenant_id)
+                            .limit(5000)
                         )
-            except Exception as exc:
-                logger.debug("hypergraph_pg_hydrate_skipped", extra={"error": str(exc)})
+                        for row in res.scalars().all():
+                            idx.upsert_engram(
+                                HyperedgeEngram(
+                                    id=str(row.id),
+                                    engram_key=row.engram_key,
+                                    tenant_id=row.tenant_id,
+                                    event_summary=row.event_summary,
+                                    actors=list(row.actors or []),
+                                    entities=list(row.entities or []),
+                                    temporal_anchor=row.temporal_anchor,
+                                    location=row.location,
+                                    causal_state=row.causal_state,
+                                    prospective_cues=list(row.prospective_cues or []),
+                                    sensory_descriptors=list(row.sensory_descriptors or []),
+                                    episode_ids=[str(x) for x in (row.episode_ids or [])],
+                                    confidence=float(row.confidence or 0.85),
+                                    synaptic_weight=float(row.synaptic_weight or 1.0),
+                                )
+                            )
+                except Exception as exc:
+                    logger.debug("hypergraph_pg_hydrate_skipped", extra={"error": str(exc)})
 
-        # 2. Hydrate from SQLite if configured
-        if self.sqlite_store is not None and hasattr(self.sqlite_store, "load_hyperedges"):
-            try:
-                rows = await self.sqlite_store.load_hyperedges(tenant_id)
-                for r in rows:
-                    idx.upsert_engram(r)
-            except Exception as exc:
-                logger.debug("hypergraph_sqlite_hydrate_skipped", extra={"error": str(exc)})
+            # 2. Hydrate from SQLite if configured
+            if self.sqlite_store is not None and hasattr(self.sqlite_store, "load_hyperedges"):
+                try:
+                    rows = await self.sqlite_store.load_hyperedges(tenant_id)
+                    for r in rows:
+                        idx.upsert_engram(r)
+                except Exception as exc:
+                    logger.debug("hypergraph_sqlite_hydrate_skipped", extra={"error": str(exc)})
 
+            idx.hydrated = True
         return idx
 
     async def upsert_engrams(self, tenant_id: str, engrams: list[HyperedgeEngram]) -> int:

@@ -313,6 +313,12 @@ class SQLiteMemoryStore(MemoryStoreBase):
             query += " AND (valid_to IS NULL OR valid_to >= ?)"
             params.append(datetime.now(UTC).isoformat())
 
+        if filters.get("pointer_only"):
+            query += (
+                " AND (metadata LIKE '%proustian_cue_pointer%'"
+                " OR metadata LIKE '%prospective_implication%')"
+            )
+
         return query, params
 
     async def upsert(self, record: MemoryRecordCreate) -> MemoryRecord:
@@ -447,6 +453,40 @@ class SQLiteMemoryStore(MemoryStoreBase):
         if row is None:
             return None
         return self._row_to_record(dict(row))
+
+    async def get_by_ids_batch(
+        self,
+        record_ids: list[UUID],
+        lightweight: bool = False,
+    ) -> list[MemoryRecord]:
+        """Get multiple records by IDs in batched SQLite queries."""
+        if not record_ids:
+            return []
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        self._db.row_factory = aiosqlite.Row
+        cols = (
+            "id, tenant_id, type, status, text, key, namespace, NULL AS embedding, "
+            "entities, relations, metadata, context_tags, confidence, importance, "
+            "access_count, decay_rate, timestamp, written_at, valid_from, valid_to, "
+            "content_hash, version, supersedes_id, provenance, source_session_id, "
+            "agent_id, last_accessed_at, labile"
+            if lightweight
+            else "*"
+        )
+        out: list[MemoryRecord] = []
+        str_ids = [str(rid) for rid in record_ids]
+        for i in range(0, len(str_ids), 500):
+            chunk = str_ids[i : i + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            async with self._db.execute(
+                f"SELECT {cols} FROM memories WHERE id IN ({placeholders})",
+                chunk,
+            ) as cursor:
+                rows = await cursor.fetchall()
+            out.extend(self._row_to_record(dict(r)) for r in rows)
+        return out
 
     async def get_by_key(
         self,
@@ -717,12 +757,22 @@ class SQLiteMemoryStore(MemoryStoreBase):
         order_by: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        lightweight: bool = False,
     ) -> list[MemoryRecord]:
         if self._db is None:
             await self.initialize()
         assert self._db is not None
         self._db.row_factory = aiosqlite.Row
-        q = "SELECT * FROM memories WHERE tenant_id = ?"
+        cols = (
+            "id, tenant_id, type, status, text, key, namespace, NULL AS embedding, "
+            "entities, relations, metadata, context_tags, confidence, importance, "
+            "access_count, decay_rate, timestamp, written_at, valid_from, valid_to, "
+            "content_hash, version, supersedes_id, provenance, source_session_id, "
+            "agent_id, last_accessed_at, labile"
+            if lightweight
+            else "*"
+        )
+        q = f"SELECT {cols} FROM memories WHERE tenant_id = ?"
         params: list[Any] = [tenant_id]
         q, params = self._apply_filters(q, params, filters)
         order_clause = "timestamp DESC"
@@ -750,6 +800,13 @@ class SQLiteMemoryStore(MemoryStoreBase):
                     for r in records
                     if not (r.metadata or {}).get("consolidated")
                     and not (r.metadata or {}).get("window_consolidated")
+                ]
+            if filters.get("pointer_only"):
+                records = [
+                    r
+                    for r in records
+                    if (r.metadata or {}).get("proustian_cue_pointer")
+                    or (r.metadata or {}).get("prospective_implication")
                 ]
         return records
 

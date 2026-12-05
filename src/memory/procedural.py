@@ -7,12 +7,21 @@ with synaptic weights modulated by Dopaminergic Reward Prediction Error (RPE).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from ..core.enums import MemoryType
 from ..utils.similarity import cosine_similarity, jaccard, word_set
+
+_NEGATIVE_RPE_RE = re.compile(
+    r"\b(?:gotcha|fail(?:ure|ed)?|error|readonly|read-only|disabled|blocked|forbidden)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -29,12 +38,12 @@ class ProceduralSkill:
     synaptic_weight: float = 1.0
     embedding: list[float] | None = None
 
-    def format_playbook_line(self) -> str:
+    def format_playbook_line(self, max_steps: int = 10, max_pitfalls: int = 5) -> str:
         parts = [f"When: {self.trigger_pattern}"]
         if self.steps:
-            parts.append(f"Do: {'; '.join(self.steps[:3])}")
+            parts.append(f"Do: {'; '.join(self.steps[:max_steps])}")
         if self.pitfalls:
-            parts.append(f"Avoid: {'; '.join(self.pitfalls[:3])}")
+            parts.append(f"Avoid: {'; '.join(self.pitfalls[:max_pitfalls])}")
         total = max(1, self.success_count + self.failure_count)
         rate = self.success_count / total
         parts.append(f"(weight={self.synaptic_weight:.2f}, reliability={rate:.0%})")
@@ -67,6 +76,7 @@ class ProceduralMemoryEngine:
         self.sqlite_store = sqlite_store
         self._cache: dict[str, dict[str, ProceduralSkill]] = {}
         self._hydrated: set[str] = set()
+        self._hydrate_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     @staticmethod
     def make_skill_key(trigger_pattern: str) -> str:
@@ -76,54 +86,59 @@ class ProceduralMemoryEngine:
     async def _ensure_hydrated(self, tenant_id: str) -> dict[str, ProceduralSkill]:
         if tenant_id in self._hydrated:
             return self._cache.setdefault(tenant_id, {})
-        self._hydrated.add(tenant_id)
-        bucket = self._cache.setdefault(tenant_id, {})
+        async with self._hydrate_locks[tenant_id]:
+            if tenant_id in self._hydrated:
+                return self._cache.setdefault(tenant_id, {})
+            bucket = self._cache.setdefault(tenant_id, {})
 
-        if self.pg_session_factory is not None:
-            try:
-                from sqlalchemy import select
+            if self.pg_session_factory is not None:
+                try:
+                    from sqlalchemy import select
 
-                from ..storage.models import ProceduralSkillModel
+                    from ..storage.models import ProceduralSkillModel
 
-                async with self.pg_session_factory() as session:
-                    res = await session.execute(
-                        select(ProceduralSkillModel)
-                        .where(ProceduralSkillModel.tenant_id == tenant_id)
-                        .limit(500)
-                    )
-                    for row in res.scalars().all():
-                        bucket[row.skill_key] = ProceduralSkill(
-                            skill_key=row.skill_key,
-                            tenant_id=tenant_id,
-                            trigger_pattern=row.trigger_pattern,
-                            steps=list(row.steps or []),
-                            pitfalls=list(row.pitfalls or []),
-                            success_count=int(row.success_count or 1),
-                            failure_count=int(row.failure_count or 0),
-                            synaptic_weight=float(row.synaptic_weight or 1.0),
-                            embedding=list(row.embedding_json) if row.embedding_json else None,
+                    async with self.pg_session_factory() as session:
+                        res = await session.execute(
+                            select(ProceduralSkillModel)
+                            .where(ProceduralSkillModel.tenant_id == tenant_id)
+                            .limit(500)
                         )
-            except Exception:
-                pass
+                        for row in res.scalars().all():
+                            bucket[row.skill_key] = ProceduralSkill(
+                                skill_key=row.skill_key,
+                                tenant_id=tenant_id,
+                                trigger_pattern=row.trigger_pattern,
+                                steps=list(row.steps or []),
+                                pitfalls=list(row.pitfalls or []),
+                                success_count=int(row.success_count or 1),
+                                failure_count=int(row.failure_count or 0),
+                                synaptic_weight=float(row.synaptic_weight or 1.0),
+                                embedding=list(row.embedding_json) if row.embedding_json else None,
+                            )
+                except Exception:
+                    pass
 
-        if self.sqlite_store is not None and hasattr(self.sqlite_store, "load_procedural_skills"):
-            try:
-                rows = await self.sqlite_store.load_procedural_skills(tenant_id)
-                for r in rows:
-                    bucket[r["skill_key"]] = ProceduralSkill(
-                        skill_key=r["skill_key"],
-                        tenant_id=tenant_id,
-                        trigger_pattern=r["trigger_pattern"],
-                        steps=list(r.get("steps") or []),
-                        pitfalls=list(r.get("pitfalls") or []),
-                        success_count=int(r.get("success_count", 1)),
-                        failure_count=int(r.get("failure_count", 0)),
-                        synaptic_weight=float(r.get("synaptic_weight", 1.0)),
-                        embedding=r.get("embedding"),
-                    )
-            except Exception:
-                pass
+            if self.sqlite_store is not None and hasattr(
+                self.sqlite_store, "load_procedural_skills"
+            ):
+                try:
+                    rows = await self.sqlite_store.load_procedural_skills(tenant_id)
+                    for r in rows:
+                        bucket[r["skill_key"]] = ProceduralSkill(
+                            skill_key=r["skill_key"],
+                            tenant_id=tenant_id,
+                            trigger_pattern=r["trigger_pattern"],
+                            steps=list(r.get("steps") or []),
+                            pitfalls=list(r.get("pitfalls") or []),
+                            success_count=int(r.get("success_count", 1)),
+                            failure_count=int(r.get("failure_count", 0)),
+                            synaptic_weight=float(r.get("synaptic_weight", 1.0)),
+                            embedding=r.get("embedding"),
+                        )
+                except Exception:
+                    pass
 
+            self._hydrated.add(tenant_id)
         return bucket
 
     async def upsert_skill(
@@ -260,3 +275,194 @@ class ProceduralMemoryEngine:
                 scored.append((rel * sk.synaptic_weight, sk))
         scored.sort(key=lambda x: x[0], reverse=True)
         return [sk for _, sk in scored[:top_k]]
+
+    @staticmethod
+    def _is_procedural_record(record: Any) -> bool:
+        rec_type = getattr(record, "type", None)
+        if rec_type in (MemoryType.PROCEDURE, MemoryType.GOTCHA) or str(rec_type) in (
+            "procedure",
+            "gotcha",
+        ):
+            return True
+        raw_meta = getattr(record, "metadata", None)
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
+        if meta.get("memory_kind") in ("workflow", "transition", "gotcha"):
+            return True
+        return any(meta.get(k) for k in ("action_sequence", "steps", "action"))
+
+    @staticmethod
+    def _extract_trigger_from_record(record: Any, meta: dict[str, Any]) -> str:
+        for key in ("trigger_pattern", "goal", "task", "title", "workflow"):
+            val = str(meta.get(key) or "").strip()
+            if val:
+                return val[:160]
+        text = str(getattr(record, "text", "") or "").strip()
+        for raw_line in text.splitlines():
+            cleaned = raw_line.strip().lstrip("#*-• ").strip()
+            if cleaned:
+                return cleaned[:160]
+        return ""
+
+    @staticmethod
+    def _is_gotcha_record(record: Any, meta: dict[str, Any]) -> bool:
+        rec_type = getattr(record, "type", None)
+        return (
+            rec_type == MemoryType.GOTCHA
+            or str(rec_type) == "gotcha"
+            or meta.get("memory_kind") == "gotcha"
+        )
+
+    @classmethod
+    def _compile_record_group(
+        cls, group: list[tuple[int, Any]]
+    ) -> tuple[str, list[str], list[str], bool] | None:
+        def _order_key(item: tuple[int, Any]) -> tuple[int, float, int]:
+            orig_idx, r = item
+            rm = getattr(r, "metadata", None)
+            m = rm if isinstance(rm, dict) else {}
+            raw_step = m.get("state_index", m.get("step_index", m.get("turn_index")))
+            step_num = int(raw_step) if isinstance(raw_step, int) else orig_idx
+            ts_obj = getattr(r, "timestamp", None)
+            ts_val = (
+                float(ts_obj.timestamp())
+                if ts_obj is not None and hasattr(ts_obj, "timestamp")
+                else 0.0
+            )
+            return (step_num, ts_val, orig_idx)
+
+        ordered_recs = [r for _, r in sorted(group, key=_order_key)]
+
+        trigger_pattern = ""
+        fallback_trigger = ""
+        steps: list[str] = []
+        seen_steps: set[str] = set()
+        pitfalls: list[str] = []
+        seen_pitfalls: set[str] = set()
+        outcome = ""
+
+        def _add_step(raw_step: Any) -> None:
+            s = str(raw_step or "").strip()
+            if s and s not in seen_steps and len(steps) < 16:
+                seen_steps.add(s)
+                steps.append(s)
+
+        def _add_pitfall(raw_pf: Any) -> None:
+            p = str(raw_pf or "").strip()
+            if p and p not in seen_pitfalls:
+                seen_pitfalls.add(p)
+                pitfalls.append(p)
+
+        for rec in ordered_recs:
+            raw_meta = getattr(rec, "metadata", None)
+            meta = raw_meta if isinstance(raw_meta, dict) else {}
+            is_gotcha = cls._is_gotcha_record(rec, meta)
+
+            cand_trig = cls._extract_trigger_from_record(rec, meta)
+            if cand_trig:
+                if not fallback_trigger:
+                    fallback_trigger = cand_trig
+                has_explicit_goal = any(
+                    str(meta.get(k) or "").strip()
+                    for k in ("trigger_pattern", "goal", "task", "title", "workflow")
+                )
+                if (has_explicit_goal or not is_gotcha) and not trigger_pattern:
+                    trigger_pattern = cand_trig
+
+            added_meta_step = False
+            for list_key in ("action_sequence", "steps"):
+                seq = meta.get(list_key)
+                if isinstance(seq, list):
+                    for item in seq:
+                        _add_step(item)
+                        added_meta_step = True
+                elif isinstance(seq, str) and seq.strip():
+                    for part in re.split(r"[;\n]+", seq):
+                        _add_step(part)
+                        added_meta_step = True
+
+            if meta.get("action"):
+                _add_step(meta["action"])
+                added_meta_step = True
+
+            text = str(getattr(rec, "text", "") or "").strip()
+            if not is_gotcha and not added_meta_step and text:
+                lines = [
+                    ln.strip().lstrip("-*• ").strip() for ln in text.splitlines() if ln.strip()
+                ]
+                if len(lines) > 1 and cand_trig and lines[0].lstrip("# ").strip() == cand_trig:
+                    lines = lines[1:]
+                for ln in lines:
+                    if not _NEGATIVE_RPE_RE.search(ln):
+                        _add_step(ln)
+
+            if is_gotcha:
+                _add_pitfall(meta.get("pitfall") or meta.get("reason") or meta.get("error") or text)
+
+            if isinstance(meta.get("pitfalls"), list):
+                for pf in meta["pitfalls"]:
+                    _add_pitfall(pf)
+            for err_key in ("error", "failure_reason", "warning"):
+                if meta.get(err_key):
+                    _add_pitfall(meta[err_key])
+
+            if text and _NEGATIVE_RPE_RE.search(text):
+                matched_lines = [
+                    ln.strip().lstrip("-*• ").strip()
+                    for ln in text.splitlines()
+                    if ln.strip() and _NEGATIVE_RPE_RE.search(ln)
+                ]
+                if matched_lines:
+                    for mln in matched_lines:
+                        _add_pitfall(mln)
+                else:
+                    _add_pitfall(text)
+
+            rec_outcome = str(meta.get("outcome") or meta.get("status") or "").strip().lower()
+            if rec_outcome:
+                outcome = rec_outcome
+            elif meta.get("success") is False:
+                outcome = "failure"
+
+        final_trigger = trigger_pattern or fallback_trigger
+        if not final_trigger or (not steps and not pitfalls):
+            return None
+        return final_trigger, steps, pitfalls, outcome != "failure"
+
+    async def compile_from_records(self, tenant_id: str, records: list[Any]) -> int:
+        """Compile procedural records, transitions, and gotchas into ProceduralSkills."""
+        if not records:
+            return 0
+
+        grouped: dict[str, list[tuple[int, Any]]] = defaultdict(list)
+        for idx, rec in enumerate(records):
+            if not self._is_procedural_record(rec):
+                continue
+            raw_meta = getattr(rec, "metadata", None)
+            meta = raw_meta if isinstance(raw_meta, dict) else {}
+            if meta.get("trajectory_id"):
+                gkey = f"traj:{meta['trajectory_id']}"
+            elif getattr(rec, "source_session_id", None):
+                gkey = f"sess:{rec.source_session_id}"
+            else:
+                trig = self._extract_trigger_from_record(rec, meta)
+                if not trig:
+                    continue
+                gkey = f"trig:{' '.join(trig.lower().split())}"
+            grouped[gkey].append((idx, rec))
+
+        compiled = 0
+        for group in grouped.values():
+            result = self._compile_record_group(group)
+            if result is None:
+                continue
+            final_trigger, steps, pitfalls, is_success = result
+            await self.upsert_skill(
+                tenant_id,
+                final_trigger,
+                steps=steps,
+                pitfalls=pitfalls,
+                is_success=is_success,
+            )
+            compiled += 1
+
+        return compiled

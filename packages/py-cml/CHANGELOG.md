@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-05
+
+### Added
+
+- **`WindowConsolidateResponse.procedural_skills` Contract Parity** (`cml_contracts.models`, `src/api/routes.py`, `cml.embedded`): added `procedural_skills: int = 0` to `WindowConsolidateResponse` so Basal Ganglia compiled skill counts flow end-to-end in both HTTP (`POST /memory/consolidate_windowed`) and Embedded (`EmbeddedCognitiveMemoryLayer.consolidate_windowed()`) modes.
+- **New `ReadResponse` Metacognitive & Whole-Brain Properties** (`cml.models.responses`): added typed `@property` helpers `reality_monitoring`, `procedural_skills`, `dmn_self_profiles`, and `preplay_alerts` reading safely from `retrieval_meta` alongside `working_memory`, `state_transitions`, and `gotchas`.
+- **SQLite Embedded Store Parity (`SQLiteMemoryStore` & `SQLiteFactStore`)**:
+  - Added `lightweight: bool = False` to `SQLiteMemoryStore.scan()` and `SQLiteMemoryStore.get_by_ids_batch()` so `MemoryRetriever`, `AssociativeResidualAdapter`, and `WindowedMicroSleepConsolidator` run without `TypeError` in `EmbeddedCognitiveMemoryLayer`.
+  - Added `filters.get("pointer_only")` support in `SQLiteMemoryStore.scan()` matching `PostgresMemoryStore.scan()` (`proustian_cue_pointer` / `prospective_implication`).
+  - Added `namespace` filtering and `include_superseded: bool = False` support to `SQLiteFactStore.search_facts()`, returning historical superseded facts ordered with `is_current` first.
+  - Added out-of-order `valid_from` bi-temporal backfill lineage in `SQLiteFactStore.upsert_fact()`, keeping the newer `is_current = 1` fact untouched while recording older historical intervals (`is_current = 0`, `valid_to = existing.valid_from`).
+- **Neuro-Faithful Retrieval, Low-Latency `fast_mode=True` & Benchmark Milestones**: documented `v3.2.0` `fast_mode=True` low-latency reads (`211ms` median), Multiple Trace Theory verbatim-first context, `BA10` prospective goal/value triggers, `vlPFC` interference gating, `CA3-PFC` Session-`IOR` multi-hop recall, and `v3.2` benchmark milestones (`72.16%` LoCoMo-Plus / `61.86%` LongMemEval-V2 [`58.26` LAFS]).
+
 ## [3.1.0] — 2026-12-04
 
 ### Added

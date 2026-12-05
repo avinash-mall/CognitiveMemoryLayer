@@ -418,6 +418,7 @@ class EmbeddedCognitiveMemoryLayer:
         format: str = "packet",
         user_timezone: str | None = None,
         namespace: str | None = None,
+        fast_mode: bool = False,
     ) -> ReadResponse:
         """Retrieve memories by query."""
         self._ensure_initialized()
@@ -427,17 +428,20 @@ class EmbeddedCognitiveMemoryLayer:
             if memory_types
             else None
         )
-        packet = await self._orchestrator.read(
-            tenant_id=self._config.tenant_id,
-            query=query,
-            max_results=max_results,
-            context_filter=context_filter,
-            memory_types=memory_type_values,
-            since=since,
-            until=until,
-            user_timezone=user_timezone,
-            namespace=namespace,
-        )
+        read_kwargs: dict[str, Any] = {
+            "tenant_id": self._config.tenant_id,
+            "query": query,
+            "max_results": max_results,
+            "context_filter": context_filter,
+            "memory_types": memory_type_values,
+            "since": since,
+            "until": until,
+            "user_timezone": user_timezone,
+            "namespace": namespace,
+        }
+        if fast_mode:
+            read_kwargs["skip_llm_probing"] = True
+        packet = await self._orchestrator.read(**read_kwargs)
         elapsed_ms = (time.perf_counter() - t0) * 1000
         return _packet_to_read_response(query, packet, elapsed_ms, format)
 
@@ -615,6 +619,7 @@ class EmbeddedCognitiveMemoryLayer:
         until: datetime | None = None,
         user_timezone: str | None = None,
         namespace: str | None = None,
+        fast_mode: bool = False,
     ) -> str:
         """Convenience: return LLM context string."""
         result = await self.read(
@@ -627,6 +632,7 @@ class EmbeddedCognitiveMemoryLayer:
             user_timezone=user_timezone,
             namespace=namespace,
             format="llm_context",
+            fast_mode=fast_mode,
         )
         return result.context
 
@@ -815,8 +821,10 @@ class EmbeddedCognitiveMemoryLayer:
         *,
         max_results: int = 10,
         response_format: str = "packet",
+        fast_mode: bool = False,
     ) -> list[ReadResponse]:
         """Execute multiple read queries sequentially in embedded mode."""
         return [
-            await self.read(q, max_results=max_results, format=response_format) for q in queries
+            await self.read(q, max_results=max_results, format=response_format, fast_mode=fast_mode)
+            for q in queries
         ]

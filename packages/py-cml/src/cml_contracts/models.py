@@ -594,6 +594,7 @@ class ReadMemoryRequest(BaseModel):
         None  # IANA timezone (e.g. "America/New_York") for "today"/"yesterday"
     )
     namespace: str | None = None
+    fast_mode: bool = False
 
 
 class FactItem(BaseModel):
@@ -646,6 +647,7 @@ class WindowConsolidateResponse(BaseModel):
     proustian_pointers_stored: int = 0
     chapters_stored: int = 0
     dmn_profiles_updated: int = 0
+    procedural_skills: int = 0
 
 
 class FeedbackRequest(BaseModel):

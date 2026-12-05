@@ -181,6 +181,7 @@ class MemoryOrchestrator(WritePipelineMixin):
             llm_client=internal_llm,
             dmn_store=dmn_store,
             window_size=wsize,
+            procedural_engine=procedural_engine,
         )
         dopamine_rpe = DopamineRPEEngine(
             episodic_store=episodic_store,
@@ -301,6 +302,7 @@ class MemoryOrchestrator(WritePipelineMixin):
             llm_client=runtime_llm,
             dmn_store=dmn_store,
             window_size=wsize,
+            procedural_engine=procedural_engine,
         )
         dopamine_rpe = DopamineRPEEngine(
             episodic_store=episodic_store,
@@ -637,21 +639,32 @@ class MemoryOrchestrator(WritePipelineMixin):
         source_session_id: str | None = None,
         working_memory_scope_id: str | None = None,
         namespace: str | None = None,
+        skip_llm_probing: bool = False,
     ) -> MemoryPacket:
         """Retrieve relevant memories. Holistic: tenant-only."""
-        return await self.retriever.retrieve(
-            tenant_id=tenant_id,
-            query=query,
-            max_results=max_results,
-            context_filter=context_filter,
-            memory_types=memory_types,
-            since=since,
-            until=until,
-            user_timezone=user_timezone,
-            source_session_id=source_session_id,
-            working_memory_scope_id=working_memory_scope_id,
-            namespace=namespace,
-        )
+        retrieve_kwargs: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "query": query,
+            "max_results": max_results,
+            "context_filter": context_filter,
+            "memory_types": memory_types,
+            "since": since,
+            "until": until,
+            "user_timezone": user_timezone,
+            "source_session_id": source_session_id,
+            "working_memory_scope_id": working_memory_scope_id,
+            "namespace": namespace,
+        }
+        if skip_llm_probing:
+            try:
+                return await self.retriever.retrieve(
+                    **retrieve_kwargs,
+                    skip_llm_probing=True,
+                )
+            except TypeError as exc:
+                if "skip_llm_probing" not in str(exc):
+                    raise
+        return await self.retriever.retrieve(**retrieve_kwargs)
 
     async def update(
         self,
@@ -1009,6 +1022,7 @@ class MemoryOrchestrator(WritePipelineMixin):
                 "proustian_pointers_stored": 0,
                 "chapters_stored": 0,
                 "dmn_profiles_updated": 0,
+                "procedural_skills": 0,
             }
 
         consolidator = self.windowed_consolidator
@@ -1019,6 +1033,7 @@ class MemoryOrchestrator(WritePipelineMixin):
                 embedding_client=self.hippocampal.embeddings,
                 llm_client=getattr(self.retriever, "llm_client", None),
                 dmn_store=self.dmn_store,
+                procedural_engine=self.procedural_engine,
             )
             self.windowed_consolidator = consolidator
 

@@ -332,6 +332,9 @@ class GraphExpansionMixin:
         span = hi - lo
 
         best: dict[str, float] = {}
+        direct_records: list[tuple[Any, float]] = []
+        graph_fact_entries: list[dict[str, Any]] = []
+        seen_fact_texts: set[str] = set()
         for r, score in zip(results, raw, strict=True):
             normalised = (
                 GRAPH_RELEVANCE_CEILING
@@ -344,17 +347,75 @@ class GraphExpansionMixin:
                 for rid in props.get("evidence_ids") or []:
                     if normalised > best.get(str(rid), 0.0):
                         best[str(rid)] = normalised
-        if not best:
+            for rec_obj in r.get("records") or []:
+                direct_records.append((rec_obj, normalised))
+            entity_name = str(r.get("entity") or "").strip()
+            for f_entry in r.get("facts") or []:
+                if isinstance(f_entry, dict):
+                    f_val = str(f_entry.get("value") or f_entry.get("text") or "").strip()
+                    if not f_val:
+                        continue
+                    f_subj = str(f_entry.get("subject") or entity_name).strip()
+                    f_pred = str(f_entry.get("predicate") or "").strip()
+                    if f_subj and f_subj.lower() not in f_val.lower():
+                        f_text = f"{f_subj}: {f_val}"
+                    elif f_pred and f_pred.lower() not in f_val.lower():
+                        f_text = f"{f_pred}: {f_val}"
+                    else:
+                        f_text = f_val
+                    f_key = f_entry.get("key")
+                    f_conf = float(f_entry.get("confidence", 0.75) or 0.75)
+                elif isinstance(f_entry, str) and f_entry.strip():
+                    f_val = f_entry.strip()
+                    f_text = (
+                        f"{entity_name}: {f_val}"
+                        if entity_name and entity_name.lower() not in f_val.lower()
+                        else f_val
+                    )
+                    f_key = None
+                    f_conf = 0.75
+                else:
+                    continue
+                if f_text in seen_fact_texts:
+                    continue
+                seen_fact_texts.add(f_text)
+                graph_fact_entries.append(
+                    {
+                        "type": "semantic_fact",
+                        "source": "graph_fact",
+                        "tenant_id": tenant_id,
+                        "key": f_key,
+                        "text": f_text,
+                        "confidence": f_conf,
+                        "relevance": round(
+                            max(GRAPH_RELEVANCE_FLOOR, min(GRAPH_RELEVANCE_CEILING, normalised)),
+                            4,
+                        ),
+                    }
+                )
+
+        if not best and not direct_records and not graph_fact_entries:
             return []
 
-        ranked = sorted(best.items(), key=lambda kv: kv[1], reverse=True)[: step.top_k]
-        ids: list[UUID] = []
-        for rid, _score in ranked:
-            try:
-                ids.append(UUID(rid))
-            except (ValueError, AttributeError, TypeError):
-                continue
-        records = await self.hippocampal.store.get_by_ids_batch(ids)
+        records: list[Any] = []
+        if best:
+            ranked = sorted(best.items(), key=lambda kv: kv[1], reverse=True)[: step.top_k]
+            ids: list[UUID] = []
+            for rid, _score in ranked:
+                try:
+                    ids.append(UUID(rid))
+                except (ValueError, AttributeError, TypeError):
+                    continue
+            if ids:
+                records = list(await self.hippocampal.store.get_by_ids_batch(ids))
+
+        seen_rec_ids = {str(getattr(rec, "id", "")) for rec in records}
+        for rec_obj, rec_score in direct_records:
+            rid_str = str(getattr(rec_obj, "id", ""))
+            if rid_str and rid_str not in seen_rec_ids:
+                seen_rec_ids.add(rid_str)
+                best.setdefault(rid_str, rec_score)
+                records.append(rec_obj)
 
         from datetime import UTC, datetime
 
@@ -364,6 +425,7 @@ class GraphExpansionMixin:
         tf = getattr(step, "time_filter", None)
         step_ns = tf.get("namespace") if isinstance(tf, dict) else None
         items = []
+        seen_item_texts: set[str] = set()
         for record in records:
             if record.tenant_id != tenant_id:
                 continue
@@ -376,6 +438,7 @@ class GraphExpansionMixin:
                 continue
             if step_ns and getattr(record, "namespace", None) != step_ns:
                 continue
+            seen_item_texts.add(record.text)
             items.append(
                 {
                     "type": record.type.value,
@@ -387,6 +450,13 @@ class GraphExpansionMixin:
                     "record": record,
                 }
             )
+
+        if graph_fact_entries:
+            fact_cap = max(2, step.top_k - len(items)) if step.top_k else len(graph_fact_entries)
+            for gf in graph_fact_entries[:fact_cap]:
+                if gf["text"] not in seen_item_texts:
+                    seen_item_texts.add(gf["text"])
+                    items.append(gf)
         return items
 
     @staticmethod

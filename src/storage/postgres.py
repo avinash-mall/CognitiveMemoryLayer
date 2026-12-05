@@ -6,6 +6,7 @@ from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import and_, delete, func, or_, select, text, update
+from sqlalchemy.orm import defer
 
 from ..core.enums import MemorySource, MemoryStatus, MemoryType
 from ..core.schemas import EntityMention, MemoryRecord, MemoryRecordCreate, Provenance, Relation
@@ -67,6 +68,16 @@ def _unconsolidated_clause():
     return and_(
         or_(marker.is_(None), marker != "true"),
         or_(win_marker.is_(None), win_marker != "true"),
+    )
+
+
+def _lightweight_options() -> tuple[Any, ...]:
+    """Defer heavy JSONB/vector columns when caller only needs metadata/text/timestamps."""
+    return (
+        defer(MemoryRecordModel.embedding),
+        defer(MemoryRecordModel.entities),
+        defer(MemoryRecordModel.relations),
+        defer(MemoryRecordModel.provenance),
     )
 
 
@@ -170,14 +181,19 @@ class PostgresMemoryStore(MemoryStoreBase):
             model = r.scalar_one_or_none()
             return self._to_schema(model) if model else None
 
-    async def get_by_ids_batch(self, record_ids: list[UUID]) -> list[MemoryRecord]:
+    async def get_by_ids_batch(
+        self,
+        record_ids: list[UUID],
+        lightweight: bool = False,
+    ) -> list[MemoryRecord]:
         """Get multiple records by IDs in a single query."""
         if not record_ids:
             return []
         async with self.session_factory() as session:
-            r = await session.execute(
-                select(MemoryRecordModel).where(MemoryRecordModel.id.in_(record_ids))
-            )
+            q = select(MemoryRecordModel).where(MemoryRecordModel.id.in_(record_ids))
+            if lightweight:
+                q = q.options(*_lightweight_options())
+            r = await session.execute(q)
             models = r.scalars().all()
             return [rec for m in models if (rec := self._to_schema(m)) is not None]
 
@@ -283,7 +299,13 @@ class PostgresMemoryStore(MemoryStoreBase):
                 )
                 if settings.features.hnsw_ef_search_tuning:
                     ef_search = max(settings.retrieval.hnsw_ef_search, top_k)
-                    await session.execute(text(f"SET LOCAL hnsw.ef_search = {ef_search}"))
+                    sf_kw = getattr(self.session_factory, "kw", None)
+                    bind = sf_kw.get("bind") if isinstance(sf_kw, dict) else None
+                    from .connection import get_engine_default_ef_search
+
+                    default_ef = get_engine_default_ef_search(bind)
+                    if default_ef != ef_search:
+                        await session.execute(text(f"SET LOCAL hnsw.ef_search = {ef_search}"))
             except Exception as exc:
                 _logger.debug("hnsw_ef_search_set_failed", error=str(exc))
 
@@ -502,6 +524,7 @@ class PostgresMemoryStore(MemoryStoreBase):
 
                 # Bounded two-stage GIN candidate selection BEFORE computing expensive ts_rank_cd
                 # over TOASTed text (prevents 40k-row re-tokenization stalls on large tenants).
+                # Short-circuit tiered tsquery so selective multi-term hits skip broad OR scans.
                 fetch_k = max(top_k * 4, 80)
                 cand_cap = max(fetch_k * 2, 200)
                 cand_ids: list[Any] = []
@@ -520,7 +543,7 @@ class PostgresMemoryStore(MemoryStoreBase):
                             seen_cids.add(r_id)
                             cand_ids.append(r_id)
 
-                if len(cand_ids) < fetch_k and len(unique_tokens) >= 3:
+                if len(cand_ids) < top_k * 2 and len(unique_tokens) >= 3:
                     pair_terms = sorted(unique_tokens, key=len, reverse=True)[:4]
                     pairs = [
                         f"({pair_terms[i]} & {pair_terms[j]})"
@@ -539,7 +562,7 @@ class PostgresMemoryStore(MemoryStoreBase):
                                 seen_cids.add(r_id)
                                 cand_ids.append(r_id)
 
-                if len(cand_ids) < fetch_k:
+                if len(cand_ids) < top_k * 2:
                     q_broad = (
                         _apply_lex_filters(select(MemoryRecordModel.id))
                         .where(ts_vec.op("@@")(ts_q))
@@ -559,18 +582,15 @@ class PostgresMemoryStore(MemoryStoreBase):
                 ).label("lex_rank")
 
                 q = (
-                    select(MemoryRecordModel, rank_expr)
+                    select(MemoryRecordModel.id, MemoryRecordModel.text, rank_expr)
                     .where(MemoryRecordModel.id.in_(cand_ids))
                     .order_by(rank_expr.desc())
                     .limit(fetch_k)
                 )
                 res = await session.execute(q)
-                raw_rows: list[tuple[MemoryRecord, float]] = []
-                for row in res:
-                    model, raw_rank = row[0], float(row[1] or 0.0)
-                    rec = self._to_schema(model)
-                    if rec is not None:
-                        raw_rows.append((rec, raw_rank))
+                raw_rows: list[tuple[Any, str, float]] = [
+                    (row[0], row[1] or "", float(row[2] or 0.0)) for row in res
+                ]
 
                 if not raw_rows:
                     return []
@@ -578,22 +598,44 @@ class PostgresMemoryStore(MemoryStoreBase):
                 # IDF re-scoring across fetched pool so hub speaker names ("Caroline") never outrank rare terms ("researching")
                 n_docs = len(raw_rows)
                 stems = [t[:5] if len(t) > 5 else t for t in unique_tokens]
-                doc_texts = [(r.text or "").lower() for r, _ in raw_rows]
+                doc_texts = [r_text.lower() for _, r_text, _ in raw_rows]
                 df = {st: sum(1 for dt in doc_texts if st in dt) for st in stems}
                 idf = {st: math.log(1.0 + (n_docs + 1.0) / (df[st] + 0.5)) for st in stems}
                 total_idf = max(sum(idf.values()), 1e-6)
 
-                rescored: list[tuple[float, MemoryRecord]] = []
-                for (rec, raw_rank), dt in zip(raw_rows, doc_texts, strict=False):
+                rescored: list[tuple[float, Any]] = []
+                for (r_id, _, raw_rank), dt in zip(raw_rows, doc_texts, strict=False):
                     matched_idf = sum(w for st, w in idf.items() if st in dt)
                     idf_cov = matched_idf / total_idf
                     combined = 0.65 * idf_cov + 0.35 * min(1.0, raw_rank)
                     calibrated = min(0.94, 0.48 + 0.46 * combined)
-                    rec.metadata["_lexical_score"] = round(calibrated, 4)
-                    rescored.append((calibrated, rec))
+                    rescored.append((calibrated, r_id))
 
                 rescored.sort(key=lambda item: item[0], reverse=True)
-                return [(rec, sc) for sc, rec in rescored[:top_k]]
+                winners = rescored[:top_k]
+                top_ids = [r_id for _, r_id in winners]
+                if not top_ids:
+                    return []
+
+                hyd_q = (
+                    select(MemoryRecordModel)
+                    .options(defer(MemoryRecordModel.embedding))
+                    .where(MemoryRecordModel.id.in_(top_ids))
+                )
+                hyd_res = await session.execute(hyd_q)
+                by_id: dict[Any, MemoryRecord] = {}
+                for model in hyd_res.scalars().all():
+                    rec = self._to_schema(model)
+                    if rec is not None:
+                        by_id[model.id] = rec
+
+                out: list[tuple[MemoryRecord, float]] = []
+                for calibrated, r_id in winners:
+                    rec = by_id.get(r_id)
+                    if rec is not None:
+                        rec.metadata["_lexical_score"] = round(calibrated, 4)
+                        out.append((rec, calibrated))
+                return out
         except Exception as exc:
             _logger.debug("postgres_sparse_lexical_fallback", error=str(exc))
             return await super().sparse_lexical_search(
@@ -607,9 +649,12 @@ class PostgresMemoryStore(MemoryStoreBase):
         order_by: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        lightweight: bool = False,
     ) -> list[MemoryRecord]:
         async with self.session_factory() as session:
             q = select(MemoryRecordModel).where(MemoryRecordModel.tenant_id == tenant_id)
+            if lightweight:
+                q = q.options(*_lightweight_options())
             if filters and "context_tags" in filters:
                 q = q.where(MemoryRecordModel.context_tags.overlap(filters["context_tags"]))
             if filters and "source_session_id" in filters:
@@ -644,6 +689,13 @@ class PostgresMemoryStore(MemoryStoreBase):
                         q = q.where(time_col <= until)
                 if filters.get("unconsolidated"):
                     q = q.where(_unconsolidated_clause())
+                if filters.get("pointer_only"):
+                    q = q.where(
+                        or_(
+                            MemoryRecordModel.key.like("proustian:%"),
+                            MemoryRecordModel.key.like("prospective:%"),
+                        )
+                    )
             if order_by:
                 col_name = order_by.lstrip("-")
                 col = getattr(MemoryRecordModel, col_name, None)
@@ -901,6 +953,15 @@ class PostgresMemoryStore(MemoryStoreBase):
     def _to_schema(self, model: MemoryRecordModel | None) -> MemoryRecord | None:
         if model is None:
             return None
+        unloaded: set[str] = set()
+        try:
+            from sqlalchemy import inspect as sa_inspect
+
+            insp = sa_inspect(model)
+            if insp is not None:
+                unloaded = set(insp.unloaded)
+        except Exception:
+            unloaded = set()
         try:
             mem_type = MemoryType(cast("str", model.type))
         except ValueError:
@@ -919,12 +980,18 @@ class PostgresMemoryStore(MemoryStoreBase):
                 model.status,
             )
             status = MemoryStatus.ACTIVE
-        try:
-            provenance = Provenance(**(cast("dict", model.provenance) or {}))
-        except (TypeError, ValueError):
-            provenance = Provenance(source=MemorySource.AGENT_INFERRED)
+        if "provenance" in unloaded:
+            provenance = Provenance(source=MemorySource.USER_EXPLICIT)
+        else:
+            try:
+                provenance = Provenance(**(cast("dict", model.provenance) or {}))
+            except (TypeError, ValueError):
+                provenance = Provenance(source=MemorySource.AGENT_INFERRED)
         context_tags = getattr(model, "context_tags", None) or []
         source_session_id = getattr(model, "source_session_id", None)
+        raw_embedding = None if "embedding" in unloaded else model.embedding
+        raw_entities = None if "entities" in unloaded else model.entities
+        raw_relations = None if "relations" in unloaded else model.relations
         return MemoryRecord(
             id=cast("UUID", model.id),
             tenant_id=cast("str", model.tenant_id),
@@ -935,9 +1002,9 @@ class PostgresMemoryStore(MemoryStoreBase):
             type=mem_type,
             text=cast("str", model.text),
             key=cast("str | None", model.key),
-            embedding=list(model.embedding) if model.embedding is not None else None,
-            entities=[EntityMention(**e) for e in (cast("list", model.entities) or [])],
-            relations=[Relation(**r) for r in (cast("list", model.relations) or [])],
+            embedding=list(raw_embedding) if raw_embedding is not None else None,
+            entities=[EntityMention(**e) for e in (cast("list", raw_entities) or [])],
+            relations=[Relation(**r) for r in (cast("list", raw_relations) or [])],
             metadata=cast("dict", model.meta) or {},
             timestamp=cast("datetime", model.timestamp),
             written_at=cast("datetime", model.written_at),

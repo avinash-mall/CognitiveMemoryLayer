@@ -134,10 +134,33 @@ class WorkingMemoryManager:
         if self.redis is not None and hasattr(self.redis, "smembers"):
             try:
                 members = await self.redis.smembers(self._redis_index_key(tenant_id))
-                for m in list(members or [])[:12]:
-                    sc = m.decode("utf-8") if isinstance(m, bytes) else str(m)
-                    if sc:
-                        await self.get_state(tenant_id, sc)
+                scopes = [
+                    sc
+                    for m in list(members or [])[:12]
+                    if (sc := (m.decode("utf-8") if isinstance(m, bytes) else str(m)))
+                ]
+                missing_scopes = [
+                    sc for sc in scopes if self._states.get(self._get_key(tenant_id, sc)) is None
+                ]
+                if missing_scopes:
+                    if hasattr(self.redis, "mget"):
+                        rkeys = [self._redis_state_key(tenant_id, sc) for sc in missing_scopes]
+                        raw_values = await self.redis.mget(*rkeys)
+                        for sc, raw in zip(missing_scopes, raw_values, strict=False):
+                            if not raw:
+                                continue
+                            try:
+                                decoded = (
+                                    raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                                )
+                                state = WorkingMemoryState.from_dict(json.loads(decoded))
+                                state.max_chunks = self.max_chunks
+                                self._states.set(self._get_key(tenant_id, sc), state)
+                            except Exception:
+                                pass
+                    else:
+                        for sc in missing_scopes:
+                            await self.get_state(tenant_id, sc)
             except Exception:
                 pass
 
