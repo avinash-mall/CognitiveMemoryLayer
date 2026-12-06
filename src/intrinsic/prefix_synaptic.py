@@ -227,11 +227,9 @@ class SynapticKVInjector:
         if config is None:
             for src in src_layers:
                 if getattr(src, "is_sliding", False):
-                    cloned.layers.append(
-                        DynamicSlidingWindowLayer(
-                            sliding_window=getattr(src, "sliding_window", None)
-                        )
-                    )
+                    sw_raw = getattr(src, "sliding_window", None)
+                    sw_val = int(sw_raw) if isinstance(sw_raw, int) else 4096
+                    cloned.layers.append(DynamicSlidingWindowLayer(sliding_window=sw_val))
                 else:
                     cloned.layers.append(DynamicLayer())
 
