@@ -74,6 +74,10 @@ embedded = [
 gemini = ["google-generativeai"]
 claude = ["anthropic"]
 laya = ["laya>=0.5"]
+intrinsic = [
+    "peft>=0.14",
+    "accelerate>=1.0",
+]
 eval = [
     "requests>=2.32",
     "tqdm>=4.66",

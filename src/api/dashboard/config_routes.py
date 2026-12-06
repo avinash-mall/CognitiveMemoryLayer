@@ -10,6 +10,7 @@ from ...core.config import (
     ChunkerSettings,
     EmbeddingInternalSettings,
     FeatureFlags,
+    IntrinsicSettings,
     PerformanceSettings,
     RerankerSettings,
     RetrievalSettings,
@@ -81,6 +82,29 @@ def _feature_item(
     )
 
 
+def _intrinsic_item(
+    intrinsic_cfg: IntrinsicSettings,
+    field_name: str,
+) -> ConfigItem:
+    """Build a ConfigItem for an IntrinsicSettings field directly from Pydantic metadata."""
+    field_info = IntrinsicSettings.model_fields[field_name]
+    default_val = field_info.default
+    env_var = f"INTRINSIC__{field_name.upper()}"
+    is_bool = isinstance(default_val, bool)
+    return ConfigItem(
+        key=f"intrinsic.{field_name}",
+        value=getattr(intrinsic_cfg, field_name),
+        default_value=default_val,
+        is_editable=True,
+        source=_config_source(env_var),
+        description=field_info.description or "",
+        requires_restart=True,
+        is_required=False,
+        env_var=env_var,
+        options=["true", "false"] if is_bool else None,
+    )
+
+
 def _validate_config_updates(updates: dict[str, Any]) -> list[str]:
     """Validate config updates. Returns list of error messages."""
     errors: list[str] = []
@@ -137,6 +161,18 @@ def _validate_config_updates(updates: dict[str, Any]) -> list[str]:
         elif key in {"features.prospective_index_count", "features.consolidation_recurrence_min"}:
             if not isinstance(val, (int, float)) or val < 1:
                 errors.append(f"{key} must be >= 1")
+        elif key == "intrinsic.max_vram_mb":
+            if not isinstance(val, (int, float)) or val < 64 or val > 65536:
+                errors.append("intrinsic.max_vram_mb must be between 64 and 65536")
+        elif key == "intrinsic.max_ram_mb":
+            if not isinstance(val, (int, float)) or val < 128 or val > 65536:
+                errors.append("intrinsic.max_ram_mb must be between 128 and 65536")
+        elif key in {"intrinsic.knn_lambda", "intrinsic.steering_decay_gamma"}:
+            if not isinstance(val, (int, float)) or val < 0 or val > 1:
+                errors.append(f"{key} must be between 0 and 1")
+        elif key == "intrinsic.steering_scale_factor":
+            if not isinstance(val, (int, float)) or val < 0 or val > 2:
+                errors.append("intrinsic.steering_scale_factor must be between 0 and 2")
     return errors
 
 
@@ -908,6 +944,15 @@ async def dashboard_config(
                 _feature_item(feat, "windowed_consolidation_enabled"),
                 _feature_item(feat, "windowed_consolidation_turn_size"),
             ],
+        )
+    )
+
+    # ── Intrinsic Memory (ActiveCML) ───────────────────────────────────────────
+    intrinsic_cfg = getattr(settings, "intrinsic", None) or IntrinsicSettings()
+    sections.append(
+        ConfigSection(
+            name="Intrinsic Memory (ActiveCML)",
+            items=[_intrinsic_item(intrinsic_cfg, fk) for fk in IntrinsicSettings.model_fields],
         )
     )
 

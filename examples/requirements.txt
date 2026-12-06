@@ -1,8 +1,8 @@
 # Requirements for Cognitive Memory Layer Examples
 # Install with: pip install -r examples/requirements.txt
 
-# py-cml: cognitive-memory-layer (install from packages/py-cml in monorepo)
-cognitive-memory-layer>=0.1.0
+# py-cml: cognitive-memory-layer (from repo root: pip install -e . or pip install -e ".[embedded]")
+cognitive-memory-layer>=3.2.0
 
 # Load repo root .env
 python-dotenv>=1.0

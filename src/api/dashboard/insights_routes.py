@@ -35,6 +35,7 @@ from ._shared import (
     DashboardForgettingPreviewItem,
     DashboardForgettingPreviewRequest,
     DashboardForgettingPreviewResponse,
+    DashboardIntrinsicOverviewResponse,
     DashboardOpsMetric,
     DashboardOpsResponse,
     DashboardQualityIssue,
@@ -1220,3 +1221,126 @@ async def dashboard_evaluation_summary(
     except Exception as exc:
         logger.error("dashboard_evaluation_summary_error", error=str(exc))
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.get("/intrinsic/overview", response_model=DashboardIntrinsicOverviewResponse)
+async def dashboard_intrinsic_overview(
+    auth: AuthContext = Depends(require_admin_permission),
+):
+    """Admin overview of Multi-Model ActiveCML intrinsic memory runtime, projectors, and caches."""
+    import importlib
+
+    settings = get_settings()
+    intrinsic_cfg = getattr(settings, "intrinsic", None)
+    enabled = bool(getattr(settings.features, "intrinsic_memory_enabled", True))
+    default_target_model = getattr(intrinsic_cfg, "default_target_model", None)
+    allow_hf_load = bool(getattr(intrinsic_cfg, "allow_in_server_hf_load", False))
+
+    registered_hf_models: list[str] = []
+    calibrated_projectors: list[str] = []
+    domain_lora_adapters: dict[str, str] = {}
+    cache_stats: dict[str, Any] = {}
+    supported_families: list[str] = []
+
+    try:
+        intrinsic_mod = importlib.import_module("src.intrinsic")
+    except ImportError:
+        intrinsic_mod = None
+
+    if intrinsic_mod is not None:
+        get_runtime_fn = getattr(intrinsic_mod, "get_intrinsic_runtime", None)
+        if callable(get_runtime_fn):
+            try:
+                runtime = get_runtime_fn()
+                reg_fn = getattr(runtime, "registered_hf_models", None)
+                if callable(reg_fn):
+                    registered_hf_models = [str(m) for m in (reg_fn() or [])]
+                elif isinstance(getattr(runtime, "_hf_models", None), dict):
+                    registered_hf_models = [str(m) for m in runtime._hf_models]
+            except Exception as exc:
+                logger.debug("dashboard_intrinsic_runtime_probe_failed", error=str(exc))
+
+        get_store_fn = getattr(intrinsic_mod, "get_tiered_intrinsic_store", None)
+        if get_store_fn is None:
+            try:
+                ts_mod = importlib.import_module("src.intrinsic.tiered_store")
+                get_store_fn = getattr(ts_mod, "get_tiered_intrinsic_store", None)
+            except ImportError:
+                pass
+        if callable(get_store_fn):
+            try:
+                store = get_store_fn()
+                for proj_attr in ("calibrated_projectors", "list_projectors"):
+                    proj_fn = getattr(store, proj_attr, None)
+                    if callable(proj_fn):
+                        calibrated_projectors = [str(p) for p in (proj_fn() or [])]
+                        break
+                else:
+                    if isinstance(getattr(store, "_projectors", None), dict):
+                        calibrated_projectors = [str(p) for p in store._projectors]
+
+                for stats_attr in ("stats", "cache_stats", "get_stats"):
+                    stats_fn = getattr(store, stats_attr, None)
+                    if callable(stats_fn):
+                        raw_stats = stats_fn()
+                        if isinstance(raw_stats, dict):
+                            cache_stats = dict(raw_stats)
+                        break
+                if not calibrated_projectors and isinstance(
+                    cache_stats.get("registered_projector_models"), list
+                ):
+                    calibrated_projectors = [
+                        str(p) for p in cache_stats["registered_projector_models"]
+                    ]
+            except Exception as exc:
+                logger.debug("dashboard_intrinsic_store_probe_failed", error=str(exc))
+
+        get_ctrl_fn = getattr(intrinsic_mod, "get_intrinsic_controller", None)
+        if callable(get_ctrl_fn):
+            try:
+                controller = get_ctrl_fn()
+                lora_router = getattr(controller, "lora_router", None)
+                raw_adapters = getattr(lora_router, "domain_adapters", None)
+                if isinstance(raw_adapters, dict):
+                    domain_lora_adapters = {str(k): str(v) for k, v in raw_adapters.items()}
+            except Exception as exc:
+                logger.debug("dashboard_intrinsic_controller_probe_failed", error=str(exc))
+
+        model_family_enum = getattr(intrinsic_mod, "ModelFamily", None)
+        if model_family_enum is None:
+            try:
+                mp_mod = importlib.import_module("src.intrinsic.model_profiles")
+                model_family_enum = getattr(mp_mod, "ModelFamily", None)
+            except ImportError:
+                pass
+        if model_family_enum is not None:
+            try:
+                supported_families = [str(getattr(f, "value", f)) for f in model_family_enum]
+            except TypeError:
+                pass
+        if not supported_families:
+            registry_cls = getattr(intrinsic_mod, "ModelProfileRegistry", None)
+            if registry_cls is None:
+                try:
+                    mp_mod = importlib.import_module("src.intrinsic.model_profiles")
+                    registry_cls = getattr(mp_mod, "ModelProfileRegistry", None)
+                except ImportError:
+                    pass
+            if registry_cls is not None:
+                families_fn = getattr(registry_cls, "supported_families", None)
+                if callable(families_fn):
+                    try:
+                        supported_families = [str(f) for f in (families_fn() or [])]
+                    except Exception:
+                        pass
+
+    return DashboardIntrinsicOverviewResponse(
+        enabled=enabled,
+        default_target_model=default_target_model,
+        vram_guardrail_allow_hf_load=allow_hf_load,
+        registered_hf_models=registered_hf_models,
+        calibrated_projectors=calibrated_projectors,
+        domain_lora_adapters=domain_lora_adapters,
+        cache_stats=cache_stats,
+        supported_families=supported_families,
+    )

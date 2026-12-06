@@ -364,13 +364,29 @@ class MemoryPacketBuilder:
         packet: MemoryPacket,
         max_tokens: int = 3000,
         format: str = "markdown",
+        *,
+        prepend_synaptic_prefix: bool = False,
     ) -> str:
         """Format packet for LLM context injection."""
         if format == "markdown":
-            return self._format_markdown(packet, max_tokens)
-        if format == "json":
-            return self._format_json(packet, max_tokens)
-        return packet.to_context_string(max_chars=max_tokens * 4)
+            rendered = self._format_markdown(packet, max_tokens)
+        elif format == "json":
+            rendered = self._format_json(packet, max_tokens)
+        else:
+            rendered = packet.to_context_string(max_chars=max_tokens * 4)
+
+        if prepend_synaptic_prefix:
+            retrieval_meta = getattr(packet, "retrieval_meta", None) or {}
+            intrinsic_meta = retrieval_meta.get("intrinsic_injection") or {}
+            canonical_prefix = (
+                intrinsic_meta.get("canonical_kv_prefix")
+                if isinstance(intrinsic_meta, dict)
+                else None
+            )
+            if isinstance(canonical_prefix, str) and canonical_prefix.strip():
+                prefix_block = canonical_prefix.strip()
+                rendered = f"{prefix_block}\n\n{rendered}" if rendered else prefix_block
+        return rendered
 
     @staticmethod
     def _source_label(mem: RetrievedMemory) -> str:

@@ -1,6 +1,9 @@
 """API routes for memory operations. Holistic: tenant-only, no scopes."""
 
+import asyncio
+import importlib
 import json
+import os
 import traceback
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -13,7 +16,7 @@ from ..core.config import get_settings
 from ..core.exceptions import MemoryAccessDenied, MemoryNotFoundError
 from ..memory.orchestrator import MemoryOrchestrator
 from ..memory.seamless_provider import SeamlessMemoryProvider
-from ..utils.metrics import MEMORY_READS, MEMORY_WRITES
+from ..utils.metrics import INTRINSIC_GENERATIONS, MEMORY_READS, MEMORY_WRITES
 from .auth import AuthContext, get_auth_context, require_admin_permission, require_write_permission
 from .schemas import (
     CreateSessionRequest,
@@ -22,6 +25,10 @@ from .schemas import (
     FeedbackResponse,
     ForgetRequest,
     ForgetResponse,
+    IntrinsicCalibrateRequest,
+    IntrinsicCalibrateResponse,
+    IntrinsicGenerateRequest,
+    IntrinsicGenerateResponse,
     MemoryItem,
     MemoryStats,
     ProcessTurnRequest,
@@ -43,6 +50,7 @@ from .schemas import (
 
 logger = structlog.get_logger()
 router = APIRouter(tags=["memory"])
+_NO_LOGIT_BIAS_ENDPOINTS: set[str] = set()
 
 
 def get_orchestrator(request: Request) -> MemoryOrchestrator:
@@ -184,19 +192,23 @@ async def process_turn(
             max_context_tokens=body.max_context_tokens,
             auto_store=True,
         )
-        result = await provider.process_turn(
-            tenant_id=auth.tenant_id,
-            user_message=body.user_message,
-            assistant_response=body.assistant_response,
-            session_id=body.session_id,
-            timestamp=body.timestamp,
-            user_timezone=body.user_timezone,
-        )
+        turn_kwargs: dict[str, Any] = {
+            "tenant_id": auth.tenant_id,
+            "user_message": body.user_message,
+            "assistant_response": body.assistant_response,
+            "session_id": body.session_id,
+            "timestamp": body.timestamp,
+            "user_timezone": body.user_timezone,
+        }
+        if getattr(body, "target_model", None) is not None:
+            turn_kwargs["target_model"] = body.target_model
+        result = await provider.process_turn(**turn_kwargs)
         return ProcessTurnResponse(
             memory_context=result.memory_context,
             memories_retrieved=len(result.injected_memories),
             memories_stored=result.stored_count,
             reconsolidation_applied=result.reconsolidation_applied,
+            intrinsic_injection=getattr(result, "intrinsic_injection", None),
         )
     except Exception as e:
         logger.exception("process_turn_failed", tenant_id=auth.tenant_id, error=str(e))
@@ -233,6 +245,8 @@ async def _execute_read_memory(
         read_kwargs["source_session_id"] = source_session_id
     if getattr(body, "fast_mode", False):
         read_kwargs["skip_llm_probing"] = True
+    if getattr(body, "target_model", None) is not None:
+        read_kwargs["target_model"] = body.target_model
     packet = await orchestrator.read(**read_kwargs)
     elapsed_ms = (datetime.now(UTC) - start).total_seconds() * 1000
 
@@ -625,6 +639,8 @@ async def read_memory_stream(
             }
             if getattr(body, "fast_mode", False):
                 stream_kwargs["skip_llm_probing"] = True
+            if getattr(body, "target_model", None) is not None:
+                stream_kwargs["target_model"] = body.target_model
             packet = await orchestrator.read(**stream_kwargs)
             for mem in packet.all_memories:
                 item = _to_memory_item(mem)
@@ -646,3 +662,469 @@ async def read_memory_stream(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+def _resolve_intrinsic_symbol(name: str, fallback_submodules: tuple[str, ...] = ()) -> Any:
+    """Resolve an optional ActiveCML symbol from src.intrinsic lazily."""
+    try:
+        intrinsic_mod = importlib.import_module("src.intrinsic")
+        sym = getattr(intrinsic_mod, name, None)
+        if sym is not None:
+            return sym
+    except ImportError:
+        pass
+    for submod in fallback_submodules:
+        try:
+            mod = importlib.import_module(f"src.intrinsic.{submod}")
+            sym = getattr(mod, name, None)
+            if sym is not None:
+                return sym
+        except ImportError:
+            continue
+    return None
+
+
+def _is_hf_model_registered(runtime: Any, model_id: str) -> bool:
+    """Check whether a model_id is registered as a white-box HF model in runtime."""
+    if runtime is None:
+        return False
+    for attr in ("has_hf_model", "is_registered"):
+        fn = getattr(runtime, attr, None)
+        if callable(fn):
+            return bool(fn(model_id))
+    reg_fn = getattr(runtime, "registered_hf_models", None)
+    if callable(reg_fn):
+        return model_id in (reg_fn() or [])
+    hf_models = getattr(runtime, "_hf_models", None)
+    if isinstance(hf_models, dict):
+        return model_id in hf_models
+    return False
+
+
+def _register_projector_in_store(store: Any, model_id: str, projector: Any) -> None:
+    """Register a fitted CrossSpaceProjector in the tiered intrinsic store."""
+    if store is None:
+        return
+    for method_name in ("register_projector", "put_projector", "set_projector"):
+        fn = getattr(store, method_name, None)
+        if callable(fn):
+            try:
+                fn(model_id, projector)
+            except TypeError:
+                fn(projector)
+            return
+
+
+@router.post("/memory/intrinsic/calibrate", response_model=IntrinsicCalibrateResponse)
+async def calibrate_intrinsic_projector(
+    body: IntrinsicCalibrateRequest,
+    auth: AuthContext = Depends(require_write_permission),
+    orchestrator: MemoryOrchestrator = Depends(get_orchestrator),
+):
+    """Calibrate a CrossSpaceProjector from explicit embedding/hidden pairs or a registered HF model."""
+    cross_space_cls = _resolve_intrinsic_symbol(
+        "CrossSpaceProjector",
+        ("activation_hooks", "cross_space", "projector", "space_projector"),
+    )
+    get_store_fn = _resolve_intrinsic_symbol(
+        "get_tiered_intrinsic_store", ("tiered_store", "store")
+    )
+    get_runtime_fn = _resolve_intrinsic_symbol("get_intrinsic_runtime", ("runtime", "controller"))
+
+    store = get_store_fn() if callable(get_store_fn) else None
+    runtime = get_runtime_fn() if callable(get_runtime_fn) else None
+
+    try:
+        if body.embeddings is not None and body.hidden_by_layer is not None:
+            if cross_space_cls is None:
+                raise HTTPException(
+                    status_code=501,
+                    detail="CrossSpaceProjector is not available in this installation.",
+                )
+            try:
+                hidden_by_layer_int = {int(k): v for k, v in body.hidden_by_layer.items()}
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="hidden_by_layer keys must be integer layer indices.",
+                ) from exc
+
+            projector = cross_space_cls.fit_pairs(
+                body.model_id,
+                body.embeddings,
+                hidden_by_layer_int,
+                rank=body.rank,
+                reg=body.reg,
+            )
+            _register_projector_in_store(store, body.model_id, projector)
+
+            embed_dim = int(
+                getattr(projector, "embed_dim", len(body.embeddings[0]) if body.embeddings else 0)
+            )
+            first_layer: list[list[float]] = next(iter(hidden_by_layer_int.values()), [])
+            hidden_dim = int(
+                getattr(projector, "hidden_dim", len(first_layer[0]) if first_layer else 0)
+            )
+            layers_calibrated = sorted(
+                int(layer)
+                for layer in (getattr(projector, "layers", None) or hidden_by_layer_int.keys())
+            )
+            return IntrinsicCalibrateResponse(
+                success=True,
+                model_id=body.model_id,
+                embed_dim=embed_dim,
+                hidden_dim=hidden_dim,
+                layers_calibrated=layers_calibrated,
+                rank=body.rank,
+                message=f"Calibrated CrossSpaceProjector for '{body.model_id}' from {len(body.embeddings)} pairs.",
+            )
+
+        if not _is_hf_model_registered(runtime, body.model_id):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Model '{body.model_id}' is not registered as a white-box HF model and "
+                    "no calibration pairs (embeddings, hidden_by_layer) were provided."
+                ),
+            )
+
+        embeddings_client = getattr(getattr(orchestrator, "hippocampal", None), "embeddings", None)
+        if embeddings_client is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Hippocampal embedding client is unavailable for live HF calibration.",
+            )
+
+        projector = None
+        cal_proj_fn = getattr(runtime, "calibrate_model_projector", None)
+        if callable(cal_proj_fn):
+            loop = asyncio.get_running_loop()
+
+            def _sync_embed_fn(texts: list[str]) -> list[list[float]]:
+                if hasattr(embeddings_client, "embed_batch"):
+                    res = asyncio.run_coroutine_threadsafe(
+                        embeddings_client.embed_batch(texts), loop
+                    ).result()
+                    return [list(getattr(r, "embedding", r)) for r in res]
+
+                async def _embed_all() -> list[list[float]]:
+                    out = []
+                    for text in texts:
+                        item = await embeddings_client.embed(text)
+                        out.append(list(getattr(item, "embedding", item)))
+                    return out
+
+                return asyncio.run_coroutine_threadsafe(_embed_all(), loop).result()
+
+            projector = await asyncio.to_thread(
+                cal_proj_fn,
+                body.model_id,
+                _sync_embed_fn,
+                rank=body.rank,
+            )
+
+        if projector is None:
+            for method_name in ("calibrate_hf", "calibrate_model", "calibrate_projector"):
+                fn = getattr(runtime, method_name, None)
+                if callable(fn):
+                    projector = await asyncio.to_thread(
+                        fn,
+                        body.model_id,
+                        embeddings_client,
+                        rank=body.rank,
+                        reg=body.reg,
+                    )
+                    break
+
+        if projector is None and cross_space_cls is not None:
+            for cls_method in ("fit_from_hf", "calibrate_from_hf"):
+                fn = getattr(cross_space_cls, cls_method, None)
+                if callable(fn):
+                    projector = await asyncio.to_thread(
+                        fn,
+                        runtime,
+                        body.model_id,
+                        embeddings_client,
+                        rank=body.rank,
+                        reg=body.reg,
+                    )
+                    break
+
+        if projector is None:
+            raise HTTPException(
+                status_code=501,
+                detail="Live HF calibration handler is not implemented in intrinsic runtime.",
+            )
+
+        _register_projector_in_store(store, body.model_id, projector)
+        embed_dim = int(getattr(projector, "embed_dim", 0) or 0)
+        hidden_dim = int(getattr(projector, "hidden_dim", 0) or 0)
+        layers_calibrated = sorted(
+            int(layer) for layer in (getattr(projector, "layers", None) or [])
+        )
+        return IntrinsicCalibrateResponse(
+            success=True,
+            model_id=body.model_id,
+            embed_dim=embed_dim,
+            hidden_dim=hidden_dim,
+            layers_calibrated=layers_calibrated,
+            rank=body.rank,
+            message=f"Calibrated CrossSpaceProjector from live HF model '{body.model_id}'.",
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("intrinsic_calibrate_failed", tenant_id=auth.tenant_id, error=str(e))
+        raise HTTPException(status_code=500, detail=_safe_500_detail(e))
+
+
+@router.post("/memory/generate", response_model=IntrinsicGenerateResponse)
+async def generate_with_intrinsic_memory(
+    body: IntrinsicGenerateRequest,
+    auth: AuthContext = Depends(get_auth_context),
+    orchestrator: MemoryOrchestrator = Depends(get_orchestrator),
+):
+    """Retrieve memories, synthesize ActiveCML intrinsic spec, and generate a grounded response."""
+    if body.store_turn and not auth.can_write:
+        raise HTTPException(status_code=403, detail="Write permission required to store turn")
+
+    start = datetime.now(UTC)
+    settings = get_settings()
+    intrinsic_cfg = getattr(settings, "intrinsic", None)
+    effective_model = (
+        body.target_model
+        or getattr(intrinsic_cfg, "default_target_model", None)
+        or settings.llm_internal.model
+    )
+    query = body.query or body.prompt
+
+    try:
+        read_kwargs: dict[str, Any] = {
+            "tenant_id": auth.tenant_id,
+            "query": query,
+            "max_results": body.max_results,
+            "target_model": effective_model,
+            "skip_llm_probing": body.fast_mode,
+        }
+        if body.namespace is not None:
+            read_kwargs["namespace"] = body.namespace
+        if body.session_id is not None:
+            read_kwargs["working_memory_scope_id"] = body.session_id
+
+        try:
+            packet = await orchestrator.read(**read_kwargs)
+        except TypeError as exc:
+            err_msg = str(exc)
+            if "target_model" in err_msg:
+                read_kwargs.pop("target_model", None)
+            if "skip_llm_probing" in err_msg:
+                read_kwargs.pop("skip_llm_probing", None)
+            packet = await orchestrator.read(**read_kwargs)
+
+        raw_spec = (getattr(packet, "retrieval_meta", None) or {}).get("intrinsic_injection")
+        spec_dict: dict[str, Any] = raw_spec if isinstance(raw_spec, dict) else {}
+
+        from ..retrieval.packet_builder import MemoryPacketBuilder
+
+        llm_context = MemoryPacketBuilder().to_llm_context(
+            packet,
+            prepend_synaptic_prefix=True,
+        )
+        full_system_prompt = (
+            f"{llm_context}\n\n{body.system_prompt}" if llm_context else body.system_prompt
+        )
+
+        get_runtime_fn = _resolve_intrinsic_symbol("get_intrinsic_runtime", ("runtime",))
+        runtime = get_runtime_fn() if callable(get_runtime_fn) else None
+        hf_registered = _is_hf_model_registered(runtime, effective_model)
+
+        applied_mechanisms: list[str] = []
+        provider_used = body.provider
+
+        if body.provider == "hf_whitebox" or (body.provider == "auto" and hf_registered):
+            if runtime is None or not callable(getattr(runtime, "generate_hf", None)):
+                raise HTTPException(
+                    status_code=501,
+                    detail="White-box HuggingFace intrinsic runtime is unavailable.",
+                )
+            if not hf_registered:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Model '{effective_model}' is not registered in the white-box HF runtime.",
+                )
+            hf_result = await asyncio.to_thread(
+                runtime.generate_hf,
+                effective_model,
+                body.prompt,
+                packet,
+                max_new_tokens=body.max_new_tokens,
+                temperature=body.temperature,
+                tenant_id=auth.tenant_id,
+            )
+            if isinstance(hf_result, str):
+                generated_text = hf_result
+                applied_mechanisms = list(spec_dict.get("selected_depths") or [])
+            elif isinstance(hf_result, dict):
+                generated_text = str(hf_result.get("text", "") or "")
+                if isinstance(hf_result.get("spec"), dict):
+                    raw_spec = hf_result["spec"]
+                    spec_dict = raw_spec
+                applied_mechanisms = list(
+                    hf_result.get("applied_mechanisms")
+                    or hf_result.get("depths_applied")
+                    or spec_dict.get("selected_depths")
+                    or []
+                )
+            else:
+                generated_text = str(getattr(hf_result, "text", "") or "")
+                applied_mechanisms = list(
+                    getattr(hf_result, "applied_mechanisms", None)
+                    or getattr(hf_result, "depths_applied", None)
+                    or spec_dict.get("selected_depths")
+                    or []
+                )
+            provider_used = "hf_whitebox"
+        else:
+            from ..utils.llm import (
+                OpenAICompatibleClient,
+                _build_llm_client_from_config,
+                _content_or_warn,
+            )
+
+            cfg_provider = (settings.llm_internal.provider or "openai").lower()
+            target_provider = cfg_provider if body.provider == "auto" else body.provider
+            if target_provider in ("anthropic", "claude", "gemini"):
+                api_key = (
+                    settings.llm_internal.api_key
+                    or os.environ.get("OPENAI_API_KEY")
+                    or os.environ.get("OPENROUTER_API_KEY")
+                    or ""
+                )
+                client = _build_llm_client_from_config(
+                    provider=target_provider,
+                    model=effective_model,
+                    api_key=api_key,
+                    base_url=settings.llm_internal.base_url,
+                    env_prefix="LLM_INTERNAL",
+                    extra_body=settings.llm_internal.extra_body,
+                )
+                generated_text = await client.complete(
+                    body.prompt,
+                    temperature=body.temperature,
+                    max_tokens=body.max_new_tokens,
+                    system_prompt=full_system_prompt,
+                )
+                provider_used = (
+                    "anthropic" if target_provider in ("anthropic", "claude") else "gemini"
+                )
+                if spec_dict.get("canonical_kv_prefix"):
+                    applied_mechanisms.append("synaptic_kv")
+            else:
+                vllm_lora_routing = bool(getattr(intrinsic_cfg, "vllm_lora_routing", False))
+                lora_adapter_id = spec_dict.get("lora_adapter_id")
+                request_model = (
+                    str(lora_adapter_id)
+                    if (vllm_lora_routing and lora_adapter_id)
+                    else effective_model
+                )
+                oai_client = OpenAICompatibleClient(model=request_model)
+                base_url = str(
+                    getattr(oai_client, "_base_url", "")
+                    or getattr(getattr(oai_client, "client", None), "base_url", "")
+                    or ""
+                ).rstrip("/")
+                endpoint_key = f"{base_url}::{oai_client.model}"
+                raw_logit_bias = spec_dict.get("logit_bias")
+                logit_bias_ok = (
+                    isinstance(raw_logit_bias, dict)
+                    and bool(raw_logit_bias)
+                    and spec_dict.get("logit_bias_compatible", True) is not False
+                    and spec_dict.get("logit_bias_applicable", True) is not False
+                    and endpoint_key not in _NO_LOGIT_BIAS_ENDPOINTS
+                )
+
+                if (
+                    logit_bias_ok
+                    and hasattr(oai_client, "client")
+                    and hasattr(oai_client.client, "chat")
+                ):
+                    messages: list[dict[str, str]] = []
+                    if full_system_prompt:
+                        messages.append({"role": "system", "content": full_system_prompt})
+                    messages.append({"role": "user", "content": body.prompt})
+                    try:
+                        response = await oai_client.client.chat.completions.create(
+                            model=oai_client.model,
+                            messages=messages,  # type: ignore[arg-type]
+                            temperature=body.temperature,
+                            max_tokens=body.max_new_tokens,
+                            logit_bias=raw_logit_bias,
+                            extra_body=oai_client.extra_body,
+                        )
+                        generated_text = _content_or_warn(
+                            response, where="intrinsic_generate", max_tokens=body.max_new_tokens
+                        )
+                        applied_mechanisms.append("logit")
+                    except Exception as exc:
+                        err_lower = str(exc).lower()
+                        if any(
+                            tok in err_lower
+                            for tok in ("logit_bias", "400", "422", "invalid_request")
+                        ):
+                            _NO_LOGIT_BIAS_ENDPOINTS.add(endpoint_key)
+                            logger.warning(
+                                "intrinsic_logit_bias_unsupported_fallback",
+                                endpoint=endpoint_key,
+                                error=str(exc),
+                            )
+                            generated_text = await oai_client.complete(
+                                body.prompt,
+                                temperature=body.temperature,
+                                max_tokens=body.max_new_tokens,
+                                system_prompt=full_system_prompt,
+                            )
+                        else:
+                            raise
+                else:
+                    generated_text = await oai_client.complete(
+                        body.prompt,
+                        temperature=body.temperature,
+                        max_tokens=body.max_new_tokens,
+                        system_prompt=full_system_prompt,
+                    )
+                if spec_dict.get("canonical_kv_prefix"):
+                    applied_mechanisms.append("synaptic_kv")
+                if vllm_lora_routing and lora_adapter_id:
+                    applied_mechanisms.append("weight_lora")
+                provider_used = "openai_compatible"
+
+        INTRINSIC_GENERATIONS.labels(provider=provider_used, status="success").inc()
+
+        if body.store_turn:
+            await orchestrator.write(
+                tenant_id=auth.tenant_id,
+                content=f"User: {body.prompt}\nAssistant: {generated_text}",
+                session_id=body.session_id,
+                namespace=body.namespace,
+                context_tags=["conversation", "intrinsic_generate"],
+                metadata={"target_model": effective_model, "provider": provider_used},
+            )
+
+        elapsed_ms = round((datetime.now(UTC) - start).total_seconds() * 1000, 2)
+        return IntrinsicGenerateResponse(
+            text=generated_text,
+            target_model=effective_model,
+            provider_used=provider_used,
+            memories_retrieved=len(getattr(packet, "all_memories", []) or []),
+            selected_depths=list(spec_dict.get("selected_depths") or []),
+            applied_mechanisms=applied_mechanisms,
+            intrinsic_injection=raw_spec if isinstance(raw_spec, dict) else None,
+            elapsed_ms=elapsed_ms,
+        )
+    except HTTPException:
+        INTRINSIC_GENERATIONS.labels(provider=body.provider, status="error").inc()
+        raise
+    except Exception as e:
+        INTRINSIC_GENERATIONS.labels(provider=body.provider, status="error").inc()
+        logger.exception("intrinsic_generate_failed", tenant_id=auth.tenant_id, error=str(e))
+        raise HTTPException(status_code=500, detail=_safe_500_detail(e))

@@ -36,6 +36,11 @@ from task_eval.llm_as_judge import (
     label_to_score,
 )
 
+from cml.eval.config import (
+    INTRINSIC_MODE_CHOICES,
+    apply_intrinsic_prompt_prefix,
+    extract_intrinsic_injection,
+)
 from cml.eval.locomo import (
     QA_PROMPT,
     _build_conversation_groups,
@@ -94,6 +99,19 @@ def _run_openrouter_batch(
             created = _or_request("POST", "/batches", api_key, payload)
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in (400, 422) and "logit_bias" in err_body.lower():
+                stripped_any = False
+                for item in chunk:
+                    b = item.get("body")
+                    if isinstance(b, dict) and "logit_bias" in b:
+                        b.pop("logit_bias", None)
+                        stripped_any = True
+                if stripped_any:
+                    print(
+                        f"[{label}] HTTP {exc.code} rejected logit_bias; retrying chunk without logit_bias",
+                        flush=True,
+                    )
+                    continue
             if exc.code == 402 and cur_chunk_size > 100:
                 cur_chunk_size = max(100, cur_chunk_size // 2)
                 print(
@@ -223,6 +241,9 @@ def _run_openrouter_sync(
             except urllib.error.HTTPError as exc:
                 err_body = exc.read().decode("utf-8", errors="replace")
                 last_err = RuntimeError(f"HTTP {exc.code}: {err_body[:300]}")
+                if exc.code in (400, 422) and "logit_bias" in body:
+                    body.pop("logit_bias", None)
+                    continue
                 if exc.code == 402:
                     cur_mt = int(body.get("max_tokens") or 200)
                     if cur_mt > 80:
@@ -378,6 +399,13 @@ def main() -> None:
         "--reuse-contexts-from",
         default="",
         help="Optional path to existing predictions JSON to reuse retrieved_context by orig_index",
+    )
+    parser.add_argument(
+        "--intrinsic-mode",
+        type=str,
+        default="off",
+        choices=list(INTRINSIC_MODE_CHOICES),
+        help="ActiveCML intrinsic injection mode ('off', 'prefix', 'logit', 'full')",
     )
     args = parser.parse_args()
     judge_model = args.judge_model or args.model
@@ -608,11 +636,13 @@ def main() -> None:
             except Exception:
                 reused_ctx_map = {}
 
-        if len(reused_ctx_map) < len(samples):
+        if len(reused_ctx_map) < len(samples) or args.intrinsic_mode != "off":
             print(
-                f"[Phase B] Reading CML contexts for {len(samples) - len(reused_ctx_map)}/{len(samples)} samples ({args.read_workers} workers)...",
+                f"[Phase B] Reading CML contexts for {len(samples)} samples ({args.read_workers} workers, intrinsic_mode={args.intrinsic_mode})...",
                 flush=True,
             )
+
+        target_qa_model = args.model.removesuffix(":batch")
 
         def _read_sample(pair_idx_and_item: tuple[int, tuple[int, dict]]) -> tuple[int, dict, dict]:
             i, (orig_idx, sample) = pair_idx_and_item
@@ -624,12 +654,24 @@ def main() -> None:
                 if category == "Cognitive"
                 else trigger
             )
-            if orig_idx in reused_ctx_map:
+            intrinsic_spec: dict = {}
+            if orig_idx in reused_ctx_map and args.intrinsic_mode == "off":
                 llm_context = reused_ctx_map[orig_idx]
             else:
-                llm_context = _cml_read(
-                    args.cml_url, args.cml_api_key, tenant_id, read_query, args.max_results
+                read_res = _cml_read(
+                    args.cml_url,
+                    args.cml_api_key,
+                    tenant_id,
+                    read_query,
+                    args.max_results,
+                    return_full=args.intrinsic_mode != "off",
+                    target_model=target_qa_model if args.intrinsic_mode != "off" else None,
                 )
+                if isinstance(read_res, tuple):
+                    llm_context, raw_json = read_res
+                    intrinsic_spec = extract_intrinsic_injection(raw_json)
+                else:
+                    llm_context = read_res
             effective_context = (
                 llm_context
                 if len(llm_context or "") > 30
@@ -639,11 +681,16 @@ def main() -> None:
                 _, prompt = format_cognitive_trigger_and_prompt(sample, effective_context)
             else:
                 prompt = effective_context + "\n\n" + QA_PROMPT.format(trigger)
+            prompt = apply_intrinsic_prompt_prefix(prompt, intrinsic_spec, args.intrinsic_mode)
             qa_body: dict = {
                 "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": args.qa_max_tokens,
                 "temperature": 0,
             }
+            if args.intrinsic_mode in ("logit", "full"):
+                raw_bias = intrinsic_spec.get("logit_bias")
+                if isinstance(raw_bias, dict) and raw_bias:
+                    qa_body["logit_bias"] = raw_bias
             qa_body.update(_extra_body_for_model(args.model))
             req_obj = {"custom_id": f"qa-{orig_idx}", "body": qa_body}
             meta_obj = {
@@ -658,7 +705,7 @@ def main() -> None:
             return i, req_obj, meta_obj
 
         indexed_results: dict[int, tuple[dict, dict]] = {}
-        if reused_ctx_map and len(reused_ctx_map) >= len(samples):
+        if reused_ctx_map and len(reused_ctx_map) >= len(samples) and args.intrinsic_mode == "off":
             for item in enumerate(selected_pairs):
                 idx_i, req_obj, meta_obj = _read_sample(item)
                 indexed_results[idx_i] = (req_obj, meta_obj)

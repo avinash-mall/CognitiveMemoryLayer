@@ -65,3 +65,17 @@ DB_POOL_INVALIDATIONS_TOTAL = Counter(
     "cml_db_pool_invalidations_total",
     "Total SQL pool invalidation events",
 )
+
+# ── ActiveCML Intrinsic Memory metrics ──────────────────────────────
+
+INTRINSIC_SPECS_COMPUTED = Counter(
+    "cml_intrinsic_specs_computed_total",
+    "Total ActiveCML specs synthesized",
+    ["model_family"],
+)
+
+INTRINSIC_GENERATIONS = Counter(
+    "cml_intrinsic_generations_total",
+    "Total ActiveCML intrinsic generations",
+    ["provider", "status"],
+)

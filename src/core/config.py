@@ -457,6 +457,70 @@ class PerformanceSettings(PydanticBaseModel):
         return min(os.cpu_count() or 4, 8)
 
 
+class IntrinsicSettings(BaseSettings):
+    """ActiveCML Multi-Model Intrinsic Memory settings. Env: INTRINSIC__*."""
+
+    default_target_model: str | None = Field(
+        default=None,
+        description="Optional default target model ID for ActiveCML spec synthesis when caller omits target_model.",
+    )
+    cache_dir: str = Field(
+        default=".cache/cml_intrinsic",
+        description="Directory for cold-tier cross-space projectors and distilled LoRA adapters.",
+    )
+    max_vram_mb: int = Field(
+        default=1024,
+        ge=64,
+        le=65536,
+        description="Maximum GPU VRAM budget (MB) for hot-tier KV/steering caches.",
+    )
+    max_ram_mb: int = Field(
+        default=2048,
+        ge=128,
+        le=65536,
+        description="Maximum CPU RAM budget (MB) for warm-tier intrinsic caches.",
+    )
+    enable_knn_lm: bool = Field(
+        default=True,
+        description="Enable kNN-LM non-parametric logit interpolation for white-box HF models.",
+    )
+    knn_lambda: float = Field(
+        default=0.22,
+        ge=0.0,
+        le=1.0,
+        description="Base kNN-LM interpolation weight.",
+    )
+    steering_scale_factor: float = Field(
+        default=0.45,
+        ge=0.0,
+        le=2.0,
+        description="Base residual-stream steering scale multiplier.",
+    )
+    steering_decay_gamma: float = Field(
+        default=0.85,
+        ge=0.0,
+        le=1.0,
+        description="Exponential per-step decode decay for activation steering.",
+    )
+    vllm_lora_routing: bool = Field(
+        default=False,
+        description="When true, route vLLM HTTP requests to adapter_id via model field.",
+    )
+    local_hf_model_id: str | None = Field(
+        default=None,
+        description="Optional HuggingFace CausalLM ID/path for opt-in server-side white-box /memory/generate.",
+    )
+    allow_in_server_hf_load: bool = Field(
+        default=False,
+        description="VRAM guardrail: only load in-process HuggingFace CausalLM inside API server when explicitly enabled.",
+    )
+
+    model_config = {
+        "env_prefix": "INTRINSIC__",
+        "extra": "ignore",
+    }
+
+
 class Settings(BaseSettings):
     """Application settings with nested configuration."""
 
@@ -481,6 +545,7 @@ class Settings(BaseSettings):
     features: FeatureFlags = Field(default_factory=FeatureFlags)
     retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
     performance: PerformanceSettings = Field(default_factory=PerformanceSettings)
+    intrinsic: IntrinsicSettings = Field(default_factory=IntrinsicSettings)
 
     model_config = {
         "env_file": ".env",

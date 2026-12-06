@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import re
 import struct
 import threading
@@ -186,10 +187,27 @@ class LocalEmbeddings(EmbeddingClient):
                         resolved_device = "cuda"
                 except Exception:
                     resolved_device = "cpu"
+        model_kwargs: dict[str, Any] = {
+            "trust_remote_code": True,
+            "low_cpu_mem_usage": True,
+        }
+        dtype_override = os.environ.get("EMBEDDING_INTERNAL__TORCH_DTYPE", "").strip().lower()
+        if dtype_override and torch is not None:
+            dtype_map = {
+                "bfloat16": getattr(torch, "bfloat16", None),
+                "bf16": getattr(torch, "bfloat16", None),
+                "float16": getattr(torch, "float16", None),
+                "fp16": getattr(torch, "float16", None),
+                "float32": getattr(torch, "float32", None),
+                "fp32": getattr(torch, "float32", None),
+            }
+            resolved_dtype = dtype_map.get(dtype_override)
+            if resolved_dtype is not None:
+                model_kwargs["dtype"] = resolved_dtype
         sentence_transformer_kwargs: dict[str, Any] = {
             "trust_remote_code": True,
             "device": resolved_device,
-            "model_kwargs": {"trust_remote_code": True},
+            "model_kwargs": model_kwargs,
             "tokenizer_kwargs": {"trust_remote_code": True},
             "config_kwargs": {"trust_remote_code": True},
         }

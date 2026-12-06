@@ -14,6 +14,7 @@ from cml_contracts.models import (
     CreateSessionResponse,
     DashboardComponentsResponse,
     DashboardConfigResponse,
+    DashboardIntrinsicOverviewResponse,
     DashboardJobItem,
     DashboardJobsResponse,
     DashboardLabileResponse,
@@ -38,6 +39,8 @@ from cml_contracts.models import (
     GraphSearchResult,
     GraphStatsResponse,
     HourlyRequestCount,
+    IntrinsicCalibrateResponse,
+    IntrinsicGenerateResponse,
     MemoryItem,
     MemoryStats,
     ProcessTurnResponse,
@@ -66,6 +69,7 @@ __all__ = [
     "DashboardConfigResponse",
     "DashboardFactItem",
     "DashboardFactListResponse",
+    "DashboardIntrinsicOverviewResponse",
     "DashboardJobItem",
     "DashboardJobsResponse",
     "DashboardLabileResponse",
@@ -90,6 +94,8 @@ __all__ = [
     "GraphStatsResponse",
     "HealthResponse",
     "HourlyRequestCount",
+    "IntrinsicCalibrateResponse",
+    "IntrinsicGenerateResponse",
     "MemoryItem",
     "RateLimitEntry",
     "ReadResponse",
@@ -187,6 +193,30 @@ class ReadResponse(ReadMemoryResponse):
             return None
         payload = self.retrieval_meta.get("intrinsic_injection")
         return payload if isinstance(payload, dict) else None
+
+    @property
+    def synaptic_kv_prefix(self) -> str | None:
+        """Return canonical synaptic KV prefix string from intrinsic_injection, if present."""
+        val = (self.intrinsic_injection or {}).get("canonical_kv_prefix")
+        return str(val) if isinstance(val, str) and val else None
+
+    @property
+    def logit_bias(self) -> dict[str, float]:
+        """Return token logit_bias map from intrinsic_injection."""
+        raw = (self.intrinsic_injection or {}).get("logit_bias")
+        return {str(k): float(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+    @property
+    def anthropic_system_blocks(self) -> list[dict[str, Any]]:
+        """Return Anthropic ephemeral-cached system blocks from intrinsic_injection."""
+        raw = (self.intrinsic_injection or {}).get("anthropic_system_blocks")
+        return [dict(b) for b in raw if isinstance(b, dict)] if isinstance(raw, list) else []
+
+    @property
+    def intrinsic_selected_depths(self) -> list[str]:
+        """Return selected ActiveCML intrinsic depths from intrinsic_injection."""
+        raw = (self.intrinsic_injection or {}).get("selected_depths")
+        return [str(d) for d in raw] if isinstance(raw, list) else []
 
     @property
     def working_memory(self) -> dict[str, Any] | None:

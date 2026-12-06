@@ -269,6 +269,12 @@ def parse_args() -> argparse.Namespace:
         help="Enable LLM gisting during windowed consolidation (defaults to fast zero-LLM consolidation)",
     )
     p.add_argument("--consolidation-workers", type=int, default=8)
+    p.add_argument(
+        "--intrinsic-mode",
+        choices=["off", "prefix", "logit", "full"],
+        default="off",
+        help="ActiveCML intrinsic injection mode ('off', 'prefix', 'logit', 'full')",
+    )
     return p.parse_args()
 
 
@@ -595,6 +601,9 @@ def main() -> int:
     env[args.evaluator_api_key_env] = cloud_key
     env["CML_BASE_URL"] = args.cml_base_url
     env["CML_API_KEY"] = cml_api_key
+    env["CML_INTRINSIC_MODE"] = args.intrinsic_mode
+    if args.intrinsic_mode != "off":
+        env["CML_INTRINSIC_TARGET_MODEL"] = args.local_model
 
     submission_points: list[Any] = []
     per_method_combined: dict[str, dict[str, Any]] = {}

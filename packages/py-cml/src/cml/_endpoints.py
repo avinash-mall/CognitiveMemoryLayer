@@ -20,6 +20,8 @@ from cml.models import (
     CreateSessionRequest,
     FeedbackRequest,
     ForgetRequest,
+    IntrinsicCalibrateRequest,
+    IntrinsicGenerateRequest,
     ReadRequest,
     ReadResponse,
     SimulateRequest,
@@ -87,6 +89,7 @@ def build_read_body(
     user_timezone: str | None = None,
     namespace: str | None = None,
     fast_mode: bool = False,
+    target_model: str | None = None,
 ) -> dict[str, Any]:
     payload = _dump_request(
         ReadRequest,
@@ -101,6 +104,7 @@ def build_read_body(
         user_timezone=user_timezone,
         namespace=namespace,
         fast_mode=fast_mode,
+        target_model=target_model,
     )
     if not fast_mode:
         payload.pop("fast_mode", None)
@@ -118,6 +122,7 @@ def build_read_stream_body(
     user_timezone: str | None = None,
     namespace: str | None = None,
     fast_mode: bool = False,
+    target_model: str | None = None,
 ) -> dict[str, Any]:
     payload = _dump_request(
         ReadRequest,
@@ -131,6 +136,7 @@ def build_read_stream_body(
         user_timezone=user_timezone,
         namespace=namespace,
         fast_mode=fast_mode,
+        target_model=target_model,
     )
     if not fast_mode:
         payload.pop("fast_mode", None)
@@ -149,6 +155,7 @@ def build_turn_body(
     max_context_tokens: int = 1500,
     timestamp: datetime | None = None,
     user_timezone: str | None = None,
+    target_model: str | None = None,
 ) -> dict[str, Any]:
     return _dump_request(
         TurnRequest,
@@ -158,6 +165,60 @@ def build_turn_body(
         max_context_tokens=max_context_tokens,
         timestamp=timestamp,
         user_timezone=user_timezone,
+        target_model=target_model,
+    )
+
+
+def build_intrinsic_generate_body(
+    prompt: str,
+    *,
+    query: str | None = None,
+    target_model: str | None = None,
+    provider: Literal["auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"] = "auto",
+    system_prompt: str = "You are a helpful assistant with persistent memory.",
+    session_id: str | None = None,
+    namespace: str | None = None,
+    max_results: int = 10,
+    max_new_tokens: int = 256,
+    temperature: float = 0.2,
+    fast_mode: bool = False,
+    store_turn: bool = False,
+) -> dict[str, Any]:
+    return _dump_request(
+        IntrinsicGenerateRequest,
+        prompt=prompt,
+        query=query,
+        target_model=target_model,
+        provider=provider,
+        system_prompt=system_prompt,
+        session_id=session_id,
+        namespace=namespace,
+        max_results=max_results,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        fast_mode=fast_mode,
+        store_turn=store_turn,
+    )
+
+
+def build_intrinsic_calibrate_body(
+    model_id: str,
+    *,
+    embeddings: list[list[float]] | None = None,
+    hidden_by_layer: dict[str, list[list[float]]] | dict[int, list[list[float]]] | None = None,
+    rank: int = 32,
+    reg: float = 1.0,
+) -> dict[str, Any]:
+    normalized_hidden = (
+        {str(k): v for k, v in hidden_by_layer.items()} if hidden_by_layer is not None else None
+    )
+    return _dump_request(
+        IntrinsicCalibrateRequest,
+        model_id=model_id,
+        embeddings=embeddings,
+        hidden_by_layer=normalized_hidden,
+        rank=rank,
+        reg=reg,
     )
 
 

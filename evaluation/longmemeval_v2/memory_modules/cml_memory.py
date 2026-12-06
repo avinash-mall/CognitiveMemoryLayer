@@ -205,6 +205,7 @@ DEFAULT_CML_BATCH_SIZE = 64
 DEFAULT_CML_TIMEOUT_SECONDS = 180.0
 DEFAULT_CONSOLIDATE_USE_LLM = False
 DEFAULT_ENABLE_WINDOWED_CONSOLIDATION = True
+DEFAULT_INTRINSIC_MODE = "off"
 
 DEFAULT_CONTROLLER_MODEL = "Qwen/Qwen3.5-9B"
 DEFAULT_CONTROLLER_BASE_URL = "http://127.0.0.1:8023/v1"
@@ -2176,6 +2177,26 @@ class CMLMemory(Memory):
                             ),
                         )
                     ),
+                    "intrinsic_mode": str(
+                        cml_params.get(
+                            "intrinsic_mode",
+                            raw_params.get(
+                                "intrinsic_mode",
+                                os.getenv("CML_INTRINSIC_MODE", DEFAULT_INTRINSIC_MODE),
+                            ),
+                        )
+                    )
+                    .strip()
+                    .lower(),
+                    "target_model": str(
+                        cml_params.get(
+                            "target_model",
+                            raw_params.get(
+                                "target_model",
+                                os.getenv("CML_INTRINSIC_TARGET_MODEL", ""),
+                            ),
+                        )
+                    ).strip(),
                 },
                 "controller_params": {
                     "model": str(
@@ -2314,8 +2335,27 @@ class CMLMemory(Memory):
         self.cml_timeout_seconds = float(cml_p["timeout_seconds"])
         self.consolidate_use_llm = bool(cml_p["consolidate_use_llm"])
         self.enable_windowed_consolidation = bool(cml_p["enable_windowed_consolidation"])
+        raw_intrinsic_mode = (
+            str(
+                cml_p.get("intrinsic_mode")
+                or os.getenv("CML_INTRINSIC_MODE", DEFAULT_INTRINSIC_MODE)
+            )
+            .strip()
+            .lower()
+        )
+        self.intrinsic_mode = (
+            raw_intrinsic_mode
+            if raw_intrinsic_mode in {"off", "prefix", "logit", "full"}
+            else "off"
+        )
 
         self.controller_model = str(ctrl_p["model"]).strip()
+        self.intrinsic_target_model = str(
+            cml_p.get("target_model")
+            or os.getenv("CML_INTRINSIC_TARGET_MODEL")
+            or self.controller_model
+            or ""
+        ).strip()
         self.controller_base_url = str(ctrl_p["base_url"]).strip()
         self.controller_api_key_env = str(ctrl_p["api_key_env"]).strip()
         self.controller_api_key_file = ctrl_p.get("api_key_file")
@@ -3373,6 +3413,10 @@ class CMLMemory(Memory):
             payload["memory_types"] = list(memory_types)
         if fast_mode:
             payload["fast_mode"] = True
+        if self.intrinsic_mode != "off":
+            target_model = self.intrinsic_target_model or self.controller_model
+            if target_model:
+                payload["target_model"] = target_model
 
         for attempt in range(3):
             try:
@@ -4081,6 +4125,21 @@ class CMLMemory(Memory):
 
         items: list[MemoryContextItem] = []
 
+        # Optional ActiveCML canonical KV prefix prepended at top for APC prefix caching
+        intrinsic_spec: dict[str, Any] = {}
+        if self.intrinsic_mode != "off":
+            for role_key in ("primary", *tuple(cml_retrieval_meta.keys())):
+                role_meta = cml_retrieval_meta.get(role_key)
+                if isinstance(role_meta, dict) and isinstance(
+                    role_meta.get("intrinsic_injection"), dict
+                ):
+                    intrinsic_spec = role_meta["intrinsic_injection"]
+                    break
+            if self.intrinsic_mode in {"prefix", "full"}:
+                canonical_prefix = str(intrinsic_spec.get("canonical_kv_prefix") or "").strip()
+                if canonical_prefix:
+                    items.append({"type": "text", "value": f"{canonical_prefix}\n"})
+
         # Top-of-context Section: Active Environment Constraints, Gotchas & Premise Verification
         verifier_lines: list[str] = [
             "## Active Environment Constraints, Gotchas & Premise Verification\n"
@@ -4387,6 +4446,8 @@ class CMLMemory(Memory):
             "diagnostic_contradictions": diag_contradictions,
             "cml_server_signals": cml_server_signals,
             "cml_retrieval_meta": cml_retrieval_meta,
+            "intrinsic_mode": self.intrinsic_mode,
+            "intrinsic_injection": intrinsic_spec or None,
             "selected_workflow_trajectories": top_workflow_tids,
             "selected_screenshots": selected_screenshots,
             "selected_state_slices": [

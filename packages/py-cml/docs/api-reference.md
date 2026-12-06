@@ -138,7 +138,16 @@ Same methods as sync client, all async. Use `async with AsyncCognitiveMemoryLaye
 
 ## EmbeddedCognitiveMemoryLayer
 
-Same API as async client (including `write_batch`, `consolidate_windowed`, `feedback`, `simulate`, `namespace` isolation on reads/consolidate, and `media=` on `write`). Use `async with EmbeddedCognitiveMemoryLayer()` or pass `db_path` for persistence. Backed by SQLite + `FTS5` BM25 + `SQLiteFactStore` + `SQLiteGraphStore` + Bipartite Cortical Hypergraph PPR, with v3.1 AGM belief revision (`supersedes_id`, `valid_from`/`valid_to`, `:SUPERSEDES`/`:CONTRADICTS` graph lineage, `exclude_expired=True` filtering, and System-1 deterministic entity/relation extraction).
+Same API as async client (including `write_batch`, `consolidate_windowed`, `feedback`, `simulate`, `read(..., response_format=..., target_model=...)`, `namespace` isolation on reads/consolidate, and `media=` on `write`). Use `async with EmbeddedCognitiveMemoryLayer()` or pass `db_path` for persistence. Backed by SQLite + `FTS5` BM25 + `SQLiteFactStore` + `SQLiteGraphStore` + Bipartite Cortical Hypergraph PPR, with AGM belief revision (`supersedes_id`, `valid_from`/`valid_to`, `:SUPERSEDES`/`:CONTRADICTS` graph lineage, `exclude_expired=True` filtering, and System-1 deterministic entity/relation extraction).
+
+## CMLIntrinsicClient & AsyncCMLIntrinsicClient
+
+High-level Multi-Model ActiveCML integration helpers (`from cml import CMLIntrinsicClient, AsyncCMLIntrinsicClient`):
+- **`chat_openai(user_message, *, openai_client, model, session_id=..., auto_turn=...)`** — Injects APC `<synaptic_memory_kv_prefix>`, model-aligned `logit_bias` (automatically retrying without `logit_bias` if a local serving engine rejects it), and vLLM LoRA adapter routing.
+- **`chat_anthropic(user_message, *, anthropic_client, model, ...)`** — Injects Anthropic ephemeral `cache_control` system blocks.
+- **`chat_gemini(user_message, *, gemini_client, model, ...)`** — Injects Gemini `system_instruction` memory blocks.
+- **`register_hf_model(model_id, model, tokenizer)` / `calibrate_hf_model(...)` / `distill_hf_lora(...)` / `chat_hf(...)`** — Full 4-depth white-box HuggingFace execution (`DynamicCache` KV + `CrossSpaceProjector`/`CAA` steering + `kNN-LM` + `MultiTenantLoRALinear`).
+- **`memory.generate(...)` & `memory.calibrate_intrinsic(...)`** — Direct wrappers for `POST /api/v1/memory/generate` and `POST /api/v1/memory/intrinsic/calibrate`.
 
 ## Models & Top-Level Exports
 

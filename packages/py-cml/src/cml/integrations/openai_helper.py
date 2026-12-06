@@ -29,12 +29,16 @@ class CMLOpenAIHelper:
         openai_client: Any,
         *,
         model: str | None = None,
+        enable_intrinsic: bool = False,
+        vllm_lora_routing: bool = False,
     ) -> None:
         self.memory = memory_client
         self.openai = openai_client
         self.model = (
             model or os.environ.get("OPENAI_MODEL") or os.environ.get("LLM_INTERNAL__MODEL") or ""
         )
+        self.enable_intrinsic = enable_intrinsic
+        self.vllm_lora_routing = vllm_lora_routing
 
     def chat(
         self,
@@ -46,8 +50,8 @@ class CMLOpenAIHelper:
     ) -> str:
         """Send a message with automatic memory context.
 
-        1. Retrieves relevant memories via turn().
-        2. Injects them into the system prompt.
+        1. Retrieves relevant memories via read().
+        2. Injects them into the system prompt (plus optional ActiveCML APC prefix / logit_bias).
         3. Calls OpenAI chat completion.
         4. Stores the exchange for future recall.
 
@@ -60,38 +64,57 @@ class CMLOpenAIHelper:
         Returns:
             The assistant's reply text.
         """
-        # Retrieve context only (no store) to avoid duplicating the user message
-        read_result = self.memory.read(
-            query=user_message,
-            max_results=10,
-            response_format="llm_context",
-        )
-        memory_context = read_result.llm_context or read_result.context or ""
-        messages: list[dict[str, str]] = [
-            {
-                "role": "system",
-                "content": f"{system_prompt}\n\n## Relevant Memories\n{memory_context}",
-            }
-        ]
-        if extra_messages:
-            messages.extend(extra_messages)
-        messages.append({"role": "user", "content": user_message})
-
         if not self.model:
             raise ValueError(
                 "Model not set; pass model= to CMLOpenAIHelper() or set OPENAI_MODEL or LLM_INTERNAL__MODEL in .env"
             )
+
+        # Retrieve context only (no store) to avoid duplicating the user message
+        read_kwargs: dict[str, Any] = {
+            "query": user_message,
+            "max_results": 10,
+            "response_format": "llm_context",
+        }
+        if self.enable_intrinsic:
+            read_kwargs["target_model"] = self.model
+        read_result = self.memory.read(**read_kwargs)
+        memory_context = read_result.llm_context or read_result.context or ""
+
+        system_content = f"{system_prompt}\n\n## Relevant Memories\n{memory_context}"
+        create_kwargs: dict[str, Any] = {}
+        effective_model = self.model
+
+        if self.enable_intrinsic:
+            prefix = read_result.synaptic_kv_prefix
+            if prefix and not memory_context.strip().startswith(prefix.strip()):
+                system_content = f"{prefix.strip()}\n\n{system_content}"
+            if read_result.logit_bias:
+                create_kwargs["logit_bias"] = read_result.logit_bias
+            if self.vllm_lora_routing:
+                lora_id = (read_result.intrinsic_injection or {}).get("lora_adapter_id")
+                if lora_id:
+                    effective_model = str(lora_id)
+
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_content}]
+        if extra_messages:
+            messages.extend(extra_messages)
+        messages.append({"role": "user", "content": user_message})
+
         response = self.openai.chat.completions.create(
-            model=self.model,
+            model=effective_model,
             messages=messages,
+            **create_kwargs,
         )
         assistant_message = response.choices[0].message.content or ""
 
         # Store the full exchange once
-        self.memory.turn(
-            user_message=user_message,
-            assistant_response=assistant_message,
-            session_id=session_id,
-        )
+        turn_kwargs: dict[str, Any] = {
+            "user_message": user_message,
+            "assistant_response": assistant_message,
+            "session_id": session_id,
+        }
+        if self.enable_intrinsic:
+            turn_kwargs["target_model"] = self.model
+        self.memory.turn(**turn_kwargs)
 
         return assistant_message

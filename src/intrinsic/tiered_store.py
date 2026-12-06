@@ -1,0 +1,253 @@
+"""Phase I-7: Tiered Latent Hierarchy (Hot VRAM / Warm RAM / Cold Disk Store).
+
+Manages three-tier caching for:
+- Calibrated CrossSpaceProjector instances (with optional .npz cold disk persistence)
+- Per-layer steering vectors
+- Pre-computed DynamicCache / KV-cache objects with VRAM budget & CUDA free-memory demotion
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import re
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .activation_hooks import CrossSpaceProjector
+
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
+
+
+def _safe_filename(model_id: str) -> str:
+    slug = _SAFE_NAME_RE.sub("_", model_id).strip("_") or "model"
+    digest = hashlib.sha256(model_id.encode("utf-8")).hexdigest()[:8]
+    return f"{slug[:64]}_{digest}.npz"
+
+
+def _cuda_low_free_memory(min_free_ratio: float = 0.15) -> bool:
+    """Return True if CUDA is available and free VRAM ratio dropped below threshold."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return False
+        free_b, total_b = torch.cuda.mem_get_info()
+        if total_b <= 0:
+            return False
+        return (free_b / total_b) < min_free_ratio
+    except Exception:
+        return False
+
+
+def _move_kv_cache_to_cpu(cache_obj: Any) -> Any:
+    """Move a DynamicCache or tensor structure to CPU RAM to release VRAM."""
+    if cache_obj is None:
+        return None
+    layers = getattr(cache_obj, "layers", None)
+    if layers is not None:
+        for layer in layers:
+            for attr in ("keys", "values", "_sliding_window_tensor"):
+                tensor = getattr(layer, attr, None)
+                if tensor is not None and hasattr(tensor, "device") and tensor.device.type != "cpu":
+                    setattr(layer, attr, tensor.detach().cpu())
+            if hasattr(layer, "device"):
+                with contextlib.suppress(Exception):
+                    import torch
+
+                    layer.device = torch.device("cpu")
+    return cache_obj
+
+
+@dataclass
+class _KVCacheRecord:
+    key: tuple[str, str]
+    cache_obj: Any
+    byte_size: int
+
+
+class TieredIntrinsicStore:
+    """Thread-safe 3-tier (hot VRAM / warm CPU RAM / cold disk) latent memory store."""
+
+    def __init__(
+        self,
+        *,
+        max_vram_bytes: int = 512 * 1024 * 1024,
+        max_ram_bytes: int = 2 * 1024 * 1024 * 1024,
+        cache_dir: str | Path | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self.max_vram_bytes = max(0, int(max_vram_bytes))
+        self.max_ram_bytes = max(0, int(max_ram_bytes))
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+
+        self._projectors: dict[str, CrossSpaceProjector] = {}
+        self._steering_vectors: OrderedDict[tuple[str, str], dict[int, list[float]]] = OrderedDict()
+        self._max_steering_entries = 1024
+
+        self._hot_kv: OrderedDict[tuple[str, str], _KVCacheRecord] = OrderedDict()
+        self._warm_kv: OrderedDict[tuple[str, str], _KVCacheRecord] = OrderedDict()
+        self._hot_bytes = 0
+        self._warm_bytes = 0
+        self._demotions = 0
+        self._evictions = 0
+
+    def _projector_path(self, model_id: str) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        return self.cache_dir / "projectors" / _safe_filename(model_id)
+
+    def register_projector(
+        self,
+        model_id: str,
+        projector: CrossSpaceProjector,
+        *,
+        persist: bool = True,
+    ) -> None:
+        """Register a calibrated CrossSpaceProjector in memory and optionally cold disk."""
+        with self._lock:
+            self._projectors[model_id] = projector
+            if persist:
+                path = self._projector_path(model_id)
+                if path is not None:
+                    projector.save(path)
+
+    def get_projector(self, model_id: str) -> CrossSpaceProjector | None:
+        """Return a registered projector, lazy-loading from cold disk if available."""
+        with self._lock:
+            proj = self._projectors.get(model_id)
+            if proj is not None:
+                return proj
+            path = self._projector_path(model_id)
+            if path is not None and path.is_file():
+                with contextlib.suppress(Exception):
+                    loaded = CrossSpaceProjector.load(path)
+                    self._projectors[model_id] = loaded
+                    return loaded
+            return None
+
+    def put_steering_vector(
+        self,
+        model_id: str,
+        key: str,
+        vector_by_layer: dict[int, list[float]],
+    ) -> None:
+        """Store per-layer steering vectors in bounded CPU LRU cache."""
+        cache_key = (model_id, key)
+        copied = {int(k): list(v) for k, v in vector_by_layer.items()}
+        with self._lock:
+            if cache_key in self._steering_vectors:
+                self._steering_vectors.pop(cache_key)
+            self._steering_vectors[cache_key] = copied
+            while len(self._steering_vectors) > self._max_steering_entries:
+                self._steering_vectors.popitem(last=False)
+
+    def get_steering_vector(
+        self,
+        model_id: str,
+        key: str,
+    ) -> dict[int, list[float]] | None:
+        """Retrieve cached per-layer steering vectors, updating LRU recency."""
+        cache_key = (model_id, key)
+        with self._lock:
+            vec = self._steering_vectors.get(cache_key)
+            if vec is None:
+                return None
+            self._steering_vectors.move_to_end(cache_key)
+            return {k: list(v) for k, v in vec.items()}
+
+    def _demote_oldest_hot_kv(self) -> bool:
+        if not self._hot_kv:
+            return False
+        key, rec = self._hot_kv.popitem(last=False)
+        self._hot_bytes = max(0, self._hot_bytes - rec.byte_size)
+        rec.cache_obj = _move_kv_cache_to_cpu(rec.cache_obj)
+        self._warm_kv[key] = rec
+        self._warm_bytes += rec.byte_size
+        self._demotions += 1
+
+        while self._warm_kv and self._warm_bytes > self.max_ram_bytes:
+            _, evicted = self._warm_kv.popitem(last=False)
+            self._warm_bytes = max(0, self._warm_bytes - evicted.byte_size)
+            self._evictions += 1
+        return True
+
+    def put_kv_cache(
+        self,
+        model_id: str,
+        prefix_hash: str,
+        cache_obj: Any,
+        byte_size: int,
+    ) -> None:
+        """Insert a KV-cache object into hot tier, demoting oldest entries under pressure."""
+        cache_key = (model_id, prefix_hash)
+        size = max(0, int(byte_size))
+        with self._lock:
+            if cache_key in self._hot_kv:
+                old = self._hot_kv.pop(cache_key)
+                self._hot_bytes = max(0, self._hot_bytes - old.byte_size)
+            if cache_key in self._warm_kv:
+                old_warm = self._warm_kv.pop(cache_key)
+                self._warm_bytes = max(0, self._warm_bytes - old_warm.byte_size)
+
+            while self._hot_kv and (
+                self._hot_bytes + size > self.max_vram_bytes or _cuda_low_free_memory()
+            ):
+                if not self._demote_oldest_hot_kv():
+                    break
+
+            rec = _KVCacheRecord(key=cache_key, cache_obj=cache_obj, byte_size=size)
+            if size <= self.max_vram_bytes and not _cuda_low_free_memory():
+                self._hot_kv[cache_key] = rec
+                self._hot_bytes += size
+            else:
+                rec.cache_obj = _move_kv_cache_to_cpu(rec.cache_obj)
+                self._warm_kv[cache_key] = rec
+                self._warm_bytes += size
+                self._demotions += 1
+                while self._warm_kv and self._warm_bytes > self.max_ram_bytes:
+                    _, evicted = self._warm_kv.popitem(last=False)
+                    self._warm_bytes = max(0, self._warm_bytes - evicted.byte_size)
+                    self._evictions += 1
+
+    def get_kv_cache(self, model_id: str, prefix_hash: str) -> Any | None:
+        """Retrieve a cached KV-cache object from hot or warm tier."""
+        cache_key = (model_id, prefix_hash)
+        with self._lock:
+            rec = self._hot_kv.get(cache_key)
+            if rec is not None:
+                self._hot_kv.move_to_end(cache_key)
+                return rec.cache_obj
+            rec = self._warm_kv.get(cache_key)
+            if rec is not None:
+                self._warm_kv.move_to_end(cache_key)
+                return rec.cache_obj
+            return None
+
+    def stats(self) -> dict[str, Any]:
+        """Return tier counts, byte usage, eviction telemetry, and registered models."""
+        with self._lock:
+            return {
+                "hot_kv_count": len(self._hot_kv),
+                "warm_kv_count": len(self._warm_kv),
+                "hot_bytes": self._hot_bytes,
+                "warm_bytes": self._warm_bytes,
+                "demotions": self._demotions,
+                "evictions": self._evictions,
+                "steering_vector_count": len(self._steering_vectors),
+                "registered_projector_models": sorted(self._projectors.keys()),
+            }
+
+
+_DEFAULT_TIERED_STORE: TieredIntrinsicStore | None = None
+
+
+def get_tiered_intrinsic_store() -> TieredIntrinsicStore:
+    """Return singleton TieredIntrinsicStore instance."""
+    global _DEFAULT_TIERED_STORE
+    if _DEFAULT_TIERED_STORE is None:
+        _DEFAULT_TIERED_STORE = TieredIntrinsicStore()
+    return _DEFAULT_TIERED_STORE

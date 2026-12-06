@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from cml.eval.config import SUMMARY_FILENAME, find_repo_root
+from cml.eval.config import INTRINSIC_MODE_CHOICES, SUMMARY_FILENAME, find_repo_root
 
 
 def _import_eval_module(name: str):
@@ -111,6 +111,13 @@ def _add_run_locomo_parser(subparsers: argparse._SubParsersAction) -> None:
         "--resume",
         action="store_true",
         help="Resume from where a previous run left off (skip ingestion + consolidation)",
+    )
+    parser.add_argument(
+        "--intrinsic-mode",
+        type=str,
+        default="off",
+        choices=list(INTRINSIC_MODE_CHOICES),
+        help="ActiveCML intrinsic injection mode ('off', 'prefix', 'logit', 'full')",
     )
 
 
@@ -226,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
                 *(["--verbose"] if args.verbose else []),
                 "--ingestion-workers",
                 str(args.ingestion_workers),
+                "--intrinsic-mode",
+                str(args.intrinsic_mode),
             ]
         )
 

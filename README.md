@@ -79,6 +79,10 @@ The **Cognitive Memory Layer (CML v3.2)** translates **eight interacting mechani
 4. **All-Time 100%-Local `$0.00` API Cost SOTA (`2026-12-05`):**
    - **LoCoMo-Plus (`2,387` samples, `0` errors):** **`72.16%` Overall** (**`75.60%` Factual**, `79.43%` Single-hop, `55.32%` Multi-hop, `91.26%` Adversarial, `55.00%` Cognitive `goal`).
    - **LongMemEval-V2 (`451` Qs, `0` errors):** **`61.86%` Full-Set** (**`64.84%` Abstention**, **`58.26` LAFS [`+2.50` Pareto Frontier gain]**, **`76.42%` Workflow**, **`65.52%` Gotchas**) at **`12.10s` mean latency**, outperforming Cloud `AgentRunbook-R` (`58.60%` @ `26.90s`) at `2.22x` lower latency.
+5. **Multi-Model 4-Depth ActiveCML Intrinsic Memory (`Phases I-1..I-10`, `2026-12-06`):**
+   - **Universal 3-Tier Model Routing (`target_model=`):** White-box HuggingFace CausalLMs (`Qwen`, `Llama`, `Mistral`, `Gemma`, `Phi`, `GPT-NeoX`, `GPT-2`), local serving engines (`vLLM`, `SGLang`, `basalt` / `llama.cpp`, `Ollama`), and cloud APIs (`OpenAI`, `Anthropic`, `Gemini`, `OpenRouter`) via `CMLIntrinsicClient` / `AsyncCMLIntrinsicClient` and `/api/v1/memory/generate`.
+   - **4 Intrinsic Depths:** Model-aligned first-subword `logit_bias` + white-box `kNN-LM` (`147.6x` target entity lift), calibrated `CrossSpaceProjector` + live `CAA` residual-stream steering, `DynamicCache` KV injection + `float32` delta-RoPE composition (`cos_sim = 0.999999`) + APC/Anthropic/Gemini cache blocks, and `MultiTenantLoRALinear` micro-sleep SFT + PEFT export.
+   - **Zero-PyTorch Routing & Paired A/B Gains:** `<95 MiB` RSS lazy import footprint (`0.13 ms` median routing via Rust `tokenizers`); on live paired `qwen4-35b-a3b` benchmarks, ActiveCML APC Prefix lifted **LoCoMo-Plus `25.0% -> 50.0%` (`+25.0pp`, `6.0x` Cognitive recall, `33.7%` GPU KV hit ratio)**, lifted **LongMemEval-V2 `15.0% -> 20.0%` (`0` losses, `39.4%` GPU KV hit ratio)**, and delivered **`22.6x` `basalt` TTFT speedup (`673.2 ms -> 29.8 ms`)** on cached prefixes.
 
 > Deep-dive neuroscience theory, 4-pathway ecphory, `MemoryType` taxonomy, and `src/` module mappings live in [docs/architecture.md](./docs/architecture.md).
 
@@ -121,6 +125,7 @@ flowchart TB
 | **Hippocampal Time Cells** | Eichenbaum Multi-Scale Time Cells | Granularity-aware anchors (`day`/`month`/`year`) + deterministic `Computed Event Timeline` |
 | **`BA10`, `vlPFC` & `CA1` Control** | Prospective Memory + Reality Monitoring + AGM | `ProspectiveMemoryEngine` (`BA10`), `vlPFC` gating, `CA1RealityMonitor` Recall-to-Reject, `:SUPERSEDES` |
 | **Basal Ganglia & Preplay** | VTA Dopaminergic RPE + Hippocampal Preplay | `DopamineRPEEngine` (`/feedback` skill compilation) + `HippocampalPreplaySimulator` (`/simulate`) |
+| **ActiveCML Intrinsic Memory** | Synaptic Plasticity + Neuromodulatory Steering | 4-depth `IntrinsicController` (`logit_bias`/`kNN-LM`, `CrossSpaceProjector`+`CAA`, `DynamicCache`/APC KV, `MultiTenantLoRALinear`) |
 | **Rac1/Cofilin Active Forgetting** | Active Synaptic Pruning | 6-factor `ForgettingScorer`: Keep / Decay / Silence / Compress / Delete (`_PROTECTED_TYPES` shielded) |
 
 See [docs/architecture.md](./docs/architecture.md) for all 8 theories, the 17 `MemoryType` profiles, ActiveCML intrinsic memory, and full module tables.
@@ -223,6 +228,8 @@ uvicorn src.api.app:app --host 0.0.0.0 --port 8000
 | `POST /api/v1/memory/turn` | Working Memory + Read + Write + AGM | Unified conversational turn handler (`user_message` + `assistant_response`) |
 | `POST /api/v1/memory/simulate` | Hippocampal Forward Preplay | Counterfactual verification against constraints & procedural pitfalls |
 | `POST /api/v1/memory/feedback` | Basal Ganglia + VTA Dopaminergic RPE | Reward `[-1.0, +1.0]` synaptic weight updates & `ProceduralSkill` compilation |
+| `POST /api/v1/memory/generate` | Multi-Model ActiveCML Runtime | Memory-augmented generation via white-box HF 4-depth or OpenAI/Anthropic/Gemini/vLLM |
+| `POST /api/v1/memory/intrinsic/calibrate` | Cross-Space Projector + Micro-Sleep LoRA | Calibrate embedding-to-hidden projectors or distill tenant LoRA adapters |
 | `POST /api/v1/memory/forget` | Rac1/Cofilin Active Pruning | Trigger targeted or policy-based forgetting / archiving |
 
 See [docs/usage.md](./docs/usage.md) for the complete REST endpoint reference, `curl` examples, `.env` configuration, and local `uvicorn` setup, and [packages/py-cml/README.md](./packages/py-cml/README.md) for full SDK documentation.
@@ -241,6 +248,7 @@ See [docs/usage.md](./docs/usage.md) for the complete REST endpoint reference, `
 | **LoCoMo-Plus** (`2,387` samples) | **CML v3.2 Whole-Brain** (`qwen4-35b-a3b`, `$0.00`) | **`72.16%`** Overall (**`75.60%` Factual**) | **`79.43%` Single-hop**, **`55.32%` Multi-hop**, **`91.26%` Adversarial**, **`55.00%` Cognitive `goal`** | [Summary JSON](evaluation/results/locomo_plus/locomo_plus_2026-12-05_cml_v3_2_qwen4_35b_a3b_wholebrain_full_2387_summary.json) |
 | **LongMemEval-V2** (`451` Qs) | **CML v3.2 Neuro-Faithful** (`qwen4-35b-a3b`, `$0.00`) | **`61.86%`** Full (`60.68%` Non-Abst, **`64.84%` Abst**) | **`58.26` LAFS [`+2.50` Pareto Gain]**, **`76.42%` Workflow**, **`65.52%` Gotchas** @ `12.10s` | [Summary JSON](evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-05_cml_qwen435ba3b_small_full_451_v32_neuro_summary.json) |
 | **Retrieval Speed** (`v3.2`) | Server / Embedded (`50,896`-row corpus) | **`211ms` median `fast_mode=True`** | `0.025ms` L1 LRU, **`27.4ms`** 50k-row `pgvector` HNSW `iterative_scan`, `>300 turns/s` `write_batch` | [Benchmarks](docs/evaluations.md#retrieval-latency--throughput-benchmarks-v32) |
+| **ActiveCML A/B/C** (`v3.2`) | Multi-Model 4-Depth + `qwen4-35b-a3b` APC | **`+25.0pp` LoCoMo-Plus (`2.0x`)** | **`6.0x` Cognitive** (`8.3% -> 50.0%`), **`33.7–39.4%` GPU KV hit**, **`22.6x` TTFT**, **`-82.1%` prompt toks** | [Summary JSON](evaluation/results/active_cml/active_cml_2026-12-06_multimodel_ab_summary.json) |
 
 ### Table 1 — LoCoMo-Plus (`2,387` Samples): `CML v3.2` vs. External Systems
 

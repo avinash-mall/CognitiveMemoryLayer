@@ -48,13 +48,15 @@ MEMORY_TYPE_CHOICES = (
     "knowledge",
     "observation",
     "plan",
+    "state_transition",
+    "gotcha",
 )
 
 
 def _resolve_memory_type(value: str | None) -> Any | None:
     if not value:
         return None
-    from cml.models.enums import MemoryType
+    from cml import MemoryType
 
     return MemoryType(value)
 

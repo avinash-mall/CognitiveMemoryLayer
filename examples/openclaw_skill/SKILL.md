@@ -26,7 +26,7 @@ The following environment variables must be set (in your shell or OpenClaw confi
 |----------|----------|---------|-------------|
 | `CML_BASE_URL` | Yes | `http://localhost:8000` | CML API server URL |
 | `CML_API_KEY` | Yes | -- | API key for authentication |
-| `CML_TENANT_ID` | No | `openclaw` | Tenant partition for memories |
+| `CML_NAMESPACE` | No | `openclaw` | Memory partition passed as `"namespace"` in JSON request bodies under standard API keys (`X-Tenant-ID` header override is admin-only via `AUTH__ADMIN_API_KEY`) |
 
 ## Memory Types
 
@@ -39,12 +39,15 @@ Choose the correct type when storing memories. This affects how memories are con
 | `constraint` | Hard rules, restrictions, allergies, must-follow policies | "Allergic to peanuts", "Never schedule before 9am" |
 | `episodic_event` | Specific events, meetings, decisions with a time component | "Had a job interview on Feb 10", "Deployed v2.0 today" |
 | `hypothesis` | Uncertain information that needs confirmation | "Might be moving to NYC", "Seems interested in Python" |
+| `state_transition` | State changes that supersede prior states | "Switched from coffee to green tea" |
+| `gotcha` | Known traps, dead-ends, or verified counter-premises | "Never retry checkout POST without idempotency key" |
+| `procedure` | Reusable multi-step workflows | "Run alembic upgrade head before starting the API server" |
 
 ## API Operations
 
 ### 1. Process Turn (Recommended for Conversations)
 
-The simplest way to use CML. Sends the user's message, retrieves relevant context, and stores the message -- all in one call. **Use this as your default approach.**
+The simplest way to use CML. Sends the user's message, retrieves relevant context, and stores the message -- all in one call. Include `assistant_response` when closing a turn to enable reconsolidation. **Use this as your default approach.**
 
 ```bash
 curl -s -X POST "${CML_BASE_URL:-http://localhost:8000}/api/v1/memory/turn" \
@@ -52,6 +55,7 @@ curl -s -X POST "${CML_BASE_URL:-http://localhost:8000}/api/v1/memory/turn" \
   -H "Content-Type: application/json" \
   -d '{
     "user_message": "I just got promoted to senior engineer at Acme Corp!",
+    "assistant_response": "Congratulations on the promotion! I will remember your new role.",
     "session_id": "openclaw-main",
     "max_context_tokens": 1500
   }'
@@ -78,7 +82,7 @@ curl -s -X POST "${CML_BASE_URL:-http://localhost:8000}/api/v1/memory/write" \
 
 ### 3. Retrieve Memories
 
-Query for relevant memories before answering questions about the user.
+Query for relevant memories before answering questions about the user. Set `"fast_mode": true` for `<250ms` System-1 low-latency retrieval.
 
 ```bash
 curl -s -X POST "${CML_BASE_URL:-http://localhost:8000}/api/v1/memory/read" \
@@ -87,7 +91,8 @@ curl -s -X POST "${CML_BASE_URL:-http://localhost:8000}/api/v1/memory/read" \
   -d '{
     "query": "dietary restrictions and food preferences",
     "max_results": 10,
-    "format": "llm_context"
+    "format": "llm_context",
+    "fast_mode": true
   }'
 ```
 
@@ -101,8 +106,9 @@ curl -s -X POST "${CML_BASE_URL:-http://localhost:8000}/api/v1/memory/read" \
   -H "Content-Type: application/json" \
   -d '{
     "query": "user restrictions",
-    "memory_types": ["constraint", "preference"],
-    "format": "llm_context"
+    "memory_types": ["constraint", "preference", "gotcha"],
+    "format": "llm_context",
+    "fast_mode": true
   }'
 ```
 
@@ -146,6 +152,41 @@ Check what you have stored.
 curl -s "${CML_BASE_URL:-http://localhost:8000}/api/v1/memory/stats" \
   -H "X-API-Key: ${CML_API_KEY}"
 ```
+
+### 7. Pre-Action Simulation (`/api/v1/memory/simulate`)
+
+Run Hippocampal Forward Preplay before taking a consequential action to detect constraint violations, risk score, and recommended adjustments.
+
+```bash
+curl -s -X POST "${CML_BASE_URL:-http://localhost:8000}/api/v1/memory/simulate" \
+  -H "X-API-Key: ${CML_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "scenario": "Book a table at Harbor Crabhouse (shrimp boil) for dinner",
+    "max_results": 12
+  }'
+```
+
+Response contains `compatible`, `risk_score`, `violated_constraints`, `predicted_reaction`, `recommended_adjustment`, `alerts`, and `supporting_memory_ids`.
+
+### 8. Outcome Feedback (`/api/v1/memory/feedback`)
+
+Record Dopaminergic Reward Prediction Error (RPE) feedback after an action completes to reinforce or mark memories labile and compile procedural skills.
+
+```bash
+curl -s -X POST "${CML_BASE_URL:-http://localhost:8000}/api/v1/memory/feedback" \
+  -H "X-API-Key: ${CML_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "outcome_reward": 1.0,
+    "expected_reward": 0.5,
+    "query": "Suggest dinner options for Alice",
+    "preferred_steps": ["Check dietary constraints", "Book vegetarian bistro"],
+    "session_id": "openclaw-main"
+  }'
+```
+
+Response contains `rpe_delta`, `memories_reinforced`, `memories_marked_labile`, `hyperedges_modulated`, `procedural_skill_key`, and `correction_memory_id`.
 
 ## Behavioral Guidelines
 

@@ -30,6 +30,7 @@ class LocomoEvalConfig:
     judge_backend: str = "call_llm"
     skip_judge: bool = False
     allow_degraded: bool = False
+    intrinsic_mode: str = "off"
 
 
 @dataclass(slots=True)
@@ -42,6 +43,7 @@ class FullEvalConfig:
     score_only: bool = False
     skip_judge: bool = False
     allow_degraded: bool = False
+    intrinsic_mode: str = "off"
     health_timeout_sec: int = 180
     health_poll_interval_sec: int = 5
 

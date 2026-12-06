@@ -6,7 +6,7 @@ import asyncio
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from cml import _endpoints as ep
@@ -15,6 +15,8 @@ from cml.embedded_config import EmbeddedConfig
 from cml.exceptions import NotFoundError, ValidationError
 from cml.models import (
     ForgetResponse,
+    IntrinsicCalibrateResponse,
+    IntrinsicGenerateResponse,
     MemoryItem,
     ReadResponse,
     SessionContextResponse,
@@ -416,9 +418,11 @@ class EmbeddedCognitiveMemoryLayer:
         since: datetime | None = None,
         until: datetime | None = None,
         format: str = "packet",
+        response_format: Literal["packet", "list", "llm_context"] | None = None,
         user_timezone: str | None = None,
         namespace: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> ReadResponse:
         """Retrieve memories by query."""
         self._ensure_initialized()
@@ -441,9 +445,19 @@ class EmbeddedCognitiveMemoryLayer:
         }
         if fast_mode:
             read_kwargs["skip_llm_probing"] = True
-        packet = await self._orchestrator.read(**read_kwargs)
+        if target_model is not None:
+            read_kwargs["target_model"] = target_model
+        try:
+            packet = await self._orchestrator.read(**read_kwargs)
+        except TypeError as exc:
+            if "target_model" in str(exc) and "target_model" in read_kwargs:
+                read_kwargs.pop("target_model", None)
+                packet = await self._orchestrator.read(**read_kwargs)
+            else:
+                raise
         elapsed_ms = (time.perf_counter() - t0) * 1000
-        return _packet_to_read_response(query, packet, elapsed_ms, format)
+        effective_format = response_format if response_format is not None else format
+        return _packet_to_read_response(query, packet, elapsed_ms, effective_format)
 
     async def turn(
         self,
@@ -454,6 +468,7 @@ class EmbeddedCognitiveMemoryLayer:
         max_context_tokens: int = 1500,
         timestamp: datetime | None = None,
         user_timezone: str | None = None,
+        target_model: str | None = None,
     ) -> TurnResponse:
         """Process a conversational turn."""
         self._ensure_initialized()
@@ -463,19 +478,24 @@ class EmbeddedCognitiveMemoryLayer:
             self._orchestrator,
             max_context_tokens=max_context_tokens,
         )
-        result = await provider.process_turn(
-            tenant_id=self._config.tenant_id,
-            user_message=user_message,
-            assistant_response=assistant_response,
-            session_id=session_id,
-            timestamp=timestamp,
-            user_timezone=user_timezone,
-        )
+        turn_kwargs: dict[str, Any] = {
+            "tenant_id": self._config.tenant_id,
+            "user_message": user_message,
+            "assistant_response": assistant_response,
+            "session_id": session_id,
+            "timestamp": timestamp,
+            "user_timezone": user_timezone,
+        }
+        if target_model is not None:
+            turn_kwargs["target_model"] = target_model
+        result = await provider.process_turn(**turn_kwargs)
+        raw_intrinsic = getattr(result, "intrinsic_injection", None)
         return TurnResponse(
             memory_context=result.memory_context,
             memories_retrieved=len(result.injected_memories),
             memories_stored=result.stored_count,
             reconsolidation_applied=result.reconsolidation_applied,
+            intrinsic_injection=raw_intrinsic if isinstance(raw_intrinsic, dict) else None,
         )
 
     async def update(
@@ -620,6 +640,7 @@ class EmbeddedCognitiveMemoryLayer:
         user_timezone: str | None = None,
         namespace: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> str:
         """Convenience: return LLM context string."""
         result = await self.read(
@@ -633,6 +654,7 @@ class EmbeddedCognitiveMemoryLayer:
             namespace=namespace,
             format="llm_context",
             fast_mode=fast_mode,
+            target_model=target_model,
         )
         return result.context
 
@@ -645,10 +667,11 @@ class EmbeddedCognitiveMemoryLayer:
         query: str,
         *,
         namespace: str | None = None,
+        target_model: str | None = None,
         **kwargs: Any,
     ) -> ReadResponse:
         """Alias for read()."""
-        return await self.read(query, namespace=namespace, **kwargs)
+        return await self.read(query, namespace=namespace, target_model=target_model, **kwargs)
 
     async def consolidate_windowed(
         self,
@@ -822,9 +845,292 @@ class EmbeddedCognitiveMemoryLayer:
         max_results: int = 10,
         response_format: str = "packet",
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> list[ReadResponse]:
         """Execute multiple read queries sequentially in embedded mode."""
         return [
-            await self.read(q, max_results=max_results, format=response_format, fast_mode=fast_mode)
+            await self.read(
+                q,
+                max_results=max_results,
+                format=response_format,
+                fast_mode=fast_mode,
+                target_model=target_model,
+            )
             for q in queries
         ]
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        query: str | None = None,
+        target_model: str | None = None,
+        provider: Literal[
+            "auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"
+        ] = "auto",
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        session_id: str | None = None,
+        namespace: str | None = None,
+        max_results: int = 10,
+        max_new_tokens: int = 256,
+        temperature: float = 0.2,
+        fast_mode: bool = False,
+        store_turn: bool = False,
+    ) -> IntrinsicGenerateResponse:
+        """Retrieve memories, synthesize ActiveCML intrinsic spec, and generate a grounded response."""
+        self._ensure_initialized()
+        t0 = time.perf_counter()
+        effective_model = target_model or self._config.llm.model or "default"
+        effective_query = query or prompt
+
+        read_kwargs: dict[str, Any] = {
+            "tenant_id": self._config.tenant_id,
+            "query": effective_query,
+            "max_results": max_results,
+            "target_model": effective_model,
+            "skip_llm_probing": fast_mode,
+        }
+        if namespace is not None:
+            read_kwargs["namespace"] = namespace
+        if session_id is not None:
+            read_kwargs["working_memory_scope_id"] = session_id
+
+        try:
+            packet = await self._orchestrator.read(**read_kwargs)
+        except TypeError as exc:
+            err_msg = str(exc)
+            if "target_model" in err_msg:
+                read_kwargs.pop("target_model", None)
+            if "skip_llm_probing" in err_msg:
+                read_kwargs.pop("skip_llm_probing", None)
+            if "working_memory_scope_id" in err_msg:
+                read_kwargs.pop("working_memory_scope_id", None)
+            packet = await self._orchestrator.read(**read_kwargs)
+
+        raw_spec = (getattr(packet, "retrieval_meta", None) or {}).get("intrinsic_injection")
+        spec_dict: dict[str, Any] = dict(raw_spec) if isinstance(raw_spec, dict) else {}
+
+        runtime: Any = None
+        hf_registered = False
+        try:
+            from src.intrinsic.runtime import get_intrinsic_runtime
+
+            runtime = get_intrinsic_runtime()
+            hf_models = getattr(runtime, "_hf_models", None)
+            hf_registered = isinstance(hf_models, dict) and effective_model in hf_models
+        except Exception:
+            runtime = None
+            hf_registered = False
+
+        applied_mechanisms: list[str] = []
+        provider_used = provider
+
+        if provider == "hf_whitebox" or (provider == "auto" and hf_registered):
+            if runtime is None or not callable(getattr(runtime, "generate_hf", None)):
+                raise RuntimeError("White-box HuggingFace intrinsic runtime is unavailable.")
+            if not hf_registered:
+                raise ValidationError(
+                    f"Model '{effective_model}' is not registered in the white-box HF runtime."
+                )
+            hf_result = await asyncio.to_thread(
+                runtime.generate_hf,
+                effective_model,
+                prompt,
+                packet,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                tenant_id=self._config.tenant_id,
+            )
+            if isinstance(hf_result, str):
+                generated_text = hf_result
+                applied_mechanisms = list(spec_dict.get("selected_depths") or [])
+            elif isinstance(hf_result, dict):
+                generated_text = str(hf_result.get("text", "") or "")
+                if isinstance(hf_result.get("spec"), dict):
+                    raw_spec = hf_result["spec"]
+                    spec_dict = dict(raw_spec)
+                applied_mechanisms = list(
+                    hf_result.get("applied_mechanisms")
+                    or hf_result.get("depths_applied")
+                    or spec_dict.get("selected_depths")
+                    or []
+                )
+            else:
+                generated_text = str(getattr(hf_result, "text", "") or "")
+                applied_mechanisms = list(
+                    getattr(hf_result, "applied_mechanisms", None)
+                    or getattr(hf_result, "depths_applied", None)
+                    or spec_dict.get("selected_depths")
+                    or []
+                )
+            provider_used = "hf_whitebox"
+        else:
+            llm_context = ""
+            try:
+                from src.retrieval.packet_builder import MemoryPacketBuilder
+
+                llm_context = MemoryPacketBuilder().to_llm_context(
+                    packet,
+                    prepend_synaptic_prefix=True,
+                )
+            except Exception:
+                if hasattr(packet, "to_context_string"):
+                    llm_context = packet.to_context_string()
+            full_system_prompt = (
+                f"{llm_context}\n\n{system_prompt}" if llm_context else system_prompt
+            )
+
+            llm_client = getattr(getattr(self._orchestrator, "retriever", None), "llm_client", None)
+            if llm_client is None and (self._config.llm.api_key or self._config.llm.base_url):
+                from src.utils.llm import OpenAICompatibleClient
+
+                llm_client = OpenAICompatibleClient(
+                    model=effective_model,
+                    base_url=self._config.llm.base_url,
+                    api_key=self._config.llm.api_key or "dummy",
+                    extra_body=self._config.llm.extra_body,
+                )
+            if llm_client is None:
+                raise RuntimeError(
+                    "No LLM client configured in embedded mode and target_model is not registered in HF runtime."
+                )
+
+            raw_logit_bias = spec_dict.get("logit_bias")
+            if (
+                isinstance(raw_logit_bias, dict)
+                and raw_logit_bias
+                and hasattr(llm_client, "client")
+                and hasattr(llm_client.client, "chat")
+            ):
+                messages: list[dict[str, str]] = []
+                if full_system_prompt:
+                    messages.append({"role": "system", "content": full_system_prompt})
+                messages.append({"role": "user", "content": prompt})
+                resp = await llm_client.client.chat.completions.create(
+                    model=effective_model,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_new_tokens,
+                    logit_bias=raw_logit_bias,
+                )
+                generated_text = str(resp.choices[0].message.content or "")
+                applied_mechanisms.append("logit")
+            else:
+                generated_text = await llm_client.complete(
+                    prompt,
+                    temperature=temperature,
+                    max_tokens=max_new_tokens,
+                    system_prompt=full_system_prompt,
+                )
+            if spec_dict.get("canonical_kv_prefix"):
+                applied_mechanisms.append("synaptic_kv")
+            provider_used = "openai_compatible" if provider == "auto" else provider
+
+        if store_turn:
+            await self._orchestrator.write(
+                tenant_id=self._config.tenant_id,
+                content=f"User: {prompt}\nAssistant: {generated_text}",
+                session_id=session_id,
+                namespace=namespace,
+                context_tags=["conversation", "intrinsic_generate"],
+                metadata={"target_model": effective_model, "provider": provider_used},
+            )
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        return IntrinsicGenerateResponse(
+            text=generated_text,
+            target_model=effective_model,
+            provider_used=provider_used,
+            memories_retrieved=len(getattr(packet, "all_memories", []) or []),
+            selected_depths=list(spec_dict.get("selected_depths") or []),
+            applied_mechanisms=applied_mechanisms,
+            intrinsic_injection=raw_spec if isinstance(raw_spec, dict) else None,
+            elapsed_ms=elapsed_ms,
+        )
+
+    async def calibrate_intrinsic(
+        self,
+        model_id: str,
+        *,
+        embeddings: list[list[float]] | None = None,
+        hidden_by_layer: dict[str, list[list[float]]] | dict[int, list[list[float]]] | None = None,
+        rank: int = 32,
+        reg: float = 1.0,
+    ) -> IntrinsicCalibrateResponse:
+        """Calibrate a CrossSpaceProjector from explicit pairs or a registered HF model."""
+        self._ensure_initialized()
+        from src.intrinsic.activation_hooks import CrossSpaceProjector
+        from src.intrinsic.runtime import get_intrinsic_runtime
+        from src.intrinsic.tiered_store import get_tiered_intrinsic_store
+
+        store = get_tiered_intrinsic_store()
+        if embeddings is not None and hidden_by_layer is not None:
+            hidden_int = {int(k): v for k, v in hidden_by_layer.items()}
+            projector = CrossSpaceProjector.fit_pairs(
+                model_id,
+                embeddings,
+                hidden_int,
+                rank=rank,
+                reg=reg,
+            )
+            store.register_projector(model_id, projector)
+            return IntrinsicCalibrateResponse(
+                success=True,
+                model_id=model_id,
+                embed_dim=int(projector.embed_dim),
+                hidden_dim=int(projector.hidden_dim),
+                layers_calibrated=sorted(int(layer) for layer in projector.layers),
+                rank=rank,
+                message=f"Calibrated CrossSpaceProjector for '{model_id}' from {len(embeddings)} pairs.",
+            )
+
+        runtime = get_intrinsic_runtime()
+        hf_models = getattr(runtime, "_hf_models", None)
+        if not (isinstance(hf_models, dict) and model_id in hf_models):
+            raise ValidationError(
+                f"Model '{model_id}' is not registered as a white-box HF model and "
+                "no calibration pairs (embeddings, hidden_by_layer) were provided."
+            )
+
+        embeddings_client = getattr(
+            getattr(self._orchestrator, "hippocampal", None), "embeddings", None
+        )
+        if embeddings_client is None:
+            raise RuntimeError(
+                "Hippocampal embedding client is unavailable for live HF calibration."
+            )
+
+        loop = asyncio.get_running_loop()
+
+        def _sync_embed_fn(texts: list[str]) -> list[list[float]]:
+            if hasattr(embeddings_client, "embed_batch"):
+                res = asyncio.run_coroutine_threadsafe(
+                    embeddings_client.embed_batch(texts), loop
+                ).result()
+                return [list(getattr(r, "embedding", r)) for r in res]
+
+            async def _embed_all() -> list[list[float]]:
+                out = []
+                for text in texts:
+                    item = await embeddings_client.embed(text)
+                    out.append(list(getattr(item, "embedding", item)))
+                return out
+
+            return asyncio.run_coroutine_threadsafe(_embed_all(), loop).result()
+
+        projector = await asyncio.to_thread(
+            runtime.calibrate_model_projector,
+            model_id,
+            _sync_embed_fn,
+            rank=rank,
+        )
+        store.register_projector(model_id, projector)
+        return IntrinsicCalibrateResponse(
+            success=True,
+            model_id=model_id,
+            embed_dim=int(projector.embed_dim),
+            hidden_dim=int(projector.hidden_dim),
+            layers_calibrated=sorted(int(layer) for layer in projector.layers),
+            rank=rank,
+            message=f"Calibrated CrossSpaceProjector from live HF model '{model_id}'.",
+        )

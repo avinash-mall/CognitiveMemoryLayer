@@ -1,4 +1,8 @@
-"""OpenAI chat loop that uses /memory/turn for retrieval and persistence."""
+"""OpenAI chat loop using memory.read (fast_mode) + OpenAI + memory.turn reconsolidation.
+
+Tip: ``from cml import CMLOpenAIHelper`` wraps this exact retrieve-generate-turn
+pattern in a single ``.chat()`` helper.
+"""
 
 from __future__ import annotations
 
@@ -18,7 +22,7 @@ from cml import CognitiveMemoryLayer
 EXAMPLE_META = {
     "name": "chat_with_memory",
     "kind": "python",
-    "summary": "OpenAI chat loop backed by memory.turn and explicit assistant writes.",
+    "summary": "OpenAI chat loop backed by fast-mode memory.read, LLM generation, and memory.turn reconsolidation.",
     "requires_api": True,
     "requires_api_key": True,
     "requires_base_url": True,
@@ -53,18 +57,28 @@ def main() -> int:
                 if user_input.lower() in {"quit", "exit"}:
                     break
 
-                turn = memory.turn(
-                    user_message=user_input, session_id=session_id, max_context_tokens=800
+                read_result = memory.read(
+                    user_input,
+                    max_results=8,
+                    response_format="llm_context",
+                    fast_mode=True,
                 )
+                constraints_block = read_result.format_invariant_constraints()
+                context_parts = [
+                    part
+                    for part in (constraints_block, read_result.context)
+                    if part and part.strip()
+                ]
+                memory_block = "\n\n".join(context_parts)
+                system_prompt = (
+                    "You are a helpful assistant with persistent memory. "
+                    "Use the provided memory context when it is relevant."
+                )
+                if memory_block:
+                    system_prompt = f"{system_prompt}\n\n{memory_block}"
+
                 messages = [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a helpful assistant with persistent memory. "
-                            "Use the provided memory context when it is relevant.\n\n"
-                            f"{turn.memory_context}"
-                        ),
-                    },
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_input},
                 ]
                 completion = openai_client.chat.completions.create(
@@ -72,13 +86,17 @@ def main() -> int:
                     messages=cast("Any", messages),
                 )
                 assistant_text = completion.choices[0].message.content or ""
-                memory.write(
-                    assistant_text,
+                turn = memory.turn(
+                    user_message=user_input,
+                    assistant_response=assistant_text,
                     session_id=session_id,
-                    context_tags=["assistant", "conversation"],
                 )
                 print(f"Assistant: {assistant_text}")
-                print(f"Retrieved memories: {turn.memories_retrieved}\n")
+                print(
+                    f"Retrieved: {read_result.total_count} | "
+                    f"Stored: {turn.memories_stored} | "
+                    f"Reconsolidation applied: {turn.reconsolidation_applied}\n"
+                )
         return 0
     except Exception as exc:
         print(f"Example failed: {exc}")

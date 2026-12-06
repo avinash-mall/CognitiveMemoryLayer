@@ -640,6 +640,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         working_memory_scope_id: str | None = None,
         namespace: str | None = None,
         skip_llm_probing: bool = False,
+        target_model: str | None = None,
     ) -> MemoryPacket:
         """Retrieve relevant memories. Holistic: tenant-only."""
         retrieve_kwargs: dict[str, Any] = {
@@ -656,14 +657,22 @@ class MemoryOrchestrator(WritePipelineMixin):
             "namespace": namespace,
         }
         if skip_llm_probing:
+            retrieve_kwargs["skip_llm_probing"] = True
+        if target_model is not None:
+            retrieve_kwargs["target_model"] = target_model
+
+        for _ in range(2):
             try:
-                return await self.retriever.retrieve(
-                    **retrieve_kwargs,
-                    skip_llm_probing=True,
-                )
+                return await self.retriever.retrieve(**retrieve_kwargs)
             except TypeError as exc:
-                if "skip_llm_probing" not in str(exc):
-                    raise
+                err_msg = str(exc)
+                if "skip_llm_probing" in err_msg and "skip_llm_probing" in retrieve_kwargs:
+                    retrieve_kwargs.pop("skip_llm_probing", None)
+                    continue
+                if "target_model" in err_msg and "target_model" in retrieve_kwargs:
+                    retrieve_kwargs.pop("target_model", None)
+                    continue
+                raise
         return await self.retriever.retrieve(**retrieve_kwargs)
 
     async def update(

@@ -245,6 +245,25 @@ helper = CMLOpenAIHelper(memory, OpenAI())
 response = helper.chat("What should I eat tonight?", session_id="s1")
 ```
 
+**Multi-Model ActiveCML (`CMLIntrinsicClient` / `AsyncCMLIntrinsicClient`):** Inject memories via APC prefixes, model-aligned `logit_bias`, Anthropic ephemeral `cache_control` blocks, Gemini `system_instruction`, or full 4-depth local HuggingFace execution (`SYNAPTIC_KV`, `ACTIVATION`, `KNN_LM`, `WEIGHT_LORA`):
+
+```python
+from openai import OpenAI
+from cml import CMLIntrinsicClient, CognitiveMemoryLayer
+
+memory = CognitiveMemoryLayer(api_key="...", base_url="...")
+intrinsic = CMLIntrinsicClient(memory)
+
+# Cloud / vLLM providers (APC prefix + model-aligned logit_bias / cache blocks)
+reply = intrinsic.chat_openai("What database do we use?", openai_client=OpenAI(), model="gpt-4o", session_id="s1")
+# Also available: intrinsic.chat_anthropic(..., model="claude-sonnet-4-5")
+#                 intrinsic.chat_gemini(..., model="gemini-2.5-flash")
+
+# White-box HuggingFace model (4-depth KV + CAA/Projector steering + kNN-LM + LoRA)
+intrinsic.register_hf_model("Qwen/Qwen2.5-0.5B-Instruct", hf_model, hf_tokenizer)
+out = intrinsic.chat_hf("Where did I move?", model_id="Qwen/Qwen2.5-0.5B-Instruct", session_id="s1")
+```
+
 **Developer:** `read_safe` (returns empty on connection/timeout), `memory.session(name=...)`, `configure_logging("DEBUG")`, typed models (`py.typed`), top-level `cml` exports (`MemoryType`, `MemoryStatus`, `MemorySource`, `OperationType`, `ReadResponse`, `WriteResponse`, `WriteBatchTurn`, `WriteBatchResponse`, `TurnResponse`, `WindowConsolidateResponse`, `FeedbackResponse`, `SimulateResponse`). Typed exceptions: `AuthenticationError`, `AuthorizationError`, `ValidationError`, `RateLimitError`, `NotFoundError`, `ServerError`, `CMLConnectionError`, `CMLTimeoutError`. See [API Reference](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/packages/py-cml/docs/api-reference.md).
 
 **Temporal fidelity:** Optional `timestamp` in `write()`, `write_batch()` (`WriteBatchTurn`), `turn()`, and `remember()` enables historical data replay for benchmarks, migration, and testing. See [Temporal Fidelity](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/packages/py-cml/docs/temporal-fidelity.md).

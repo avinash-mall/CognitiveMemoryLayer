@@ -15,6 +15,30 @@ LOCOMO_PLUS_DIRNAME = "locomo_plus"
 SUMMARY_FILENAME = "locomo_plus_qa_cml_summary.json"
 LEGACY_JUDGE_SUMMARY_FILENAME = "locomo_plus_qa_cml_judge_summary.json"
 WRITE_GATE_AUDIT_FILENAME = "write_gate_audit.json"
+INTRINSIC_MODE_CHOICES: tuple[str, ...] = ("off", "prefix", "logit", "full")
+
+
+def extract_intrinsic_injection(read_json: dict | None) -> dict:
+    """Extract the ActiveCML ``intrinsic_injection`` payload from a /memory/read JSON response."""
+    if not isinstance(read_json, dict):
+        return {}
+    meta = read_json.get("retrieval_meta")
+    if isinstance(meta, dict) and isinstance(meta.get("intrinsic_injection"), dict):
+        return dict(meta["intrinsic_injection"])
+    direct = read_json.get("intrinsic_injection")
+    if isinstance(direct, dict):
+        return dict(direct)
+    return {}
+
+
+def apply_intrinsic_prompt_prefix(prompt: str, spec: dict, intrinsic_mode: str) -> str:
+    """Prepend ``canonical_kv_prefix`` when ``intrinsic_mode`` enables prefix injection."""
+    if intrinsic_mode not in ("prefix", "full"):
+        return prompt
+    prefix = str(spec.get("canonical_kv_prefix") or "").strip()
+    if not prefix:
+        return prompt
+    return f"{prefix}\n\n{prompt}" if prompt else prefix
 
 
 def resolve_summary_path(summary_path: Path) -> Path:

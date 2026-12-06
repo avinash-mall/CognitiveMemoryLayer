@@ -1,30 +1,91 @@
 """ActiveCML Intrinsic Memory Subsystem (Phases I-1..I-10).
 
-Provides model-internal and HTTP-portable intrinsic memory injection:
-- I-1: Model Access Layer & Forward-Hook Concurrency Isolation
-- I-2: Logit Interface (Logit-Bias Synthesis & False-Premise/Superseded Suppression)
-- I-3: Activation Interface (Residual-Stream Steering Vectors)
-- I-4: Synaptic Interface (KV-Cache & Deterministic APC Prefix Framing)
+Provides model-internal and multi-provider intrinsic memory injection:
+- I-1: Model Access Layer, Model Profiles & Forward-Hook Concurrency Isolation
+- I-2: Logit Interface (Model-Aware Logit-Bias & kNN-LM Logit Interpolation)
+- I-3: Activation Interface (Cross-Space Projector, CAA & Residual-Stream Hooks)
+- I-4: Synaptic Interface (DynamicCache KV Injection, Delta-RoPE & Provider Cache Formats)
 - I-5: Controller & Gating Unit
-- I-8: Weight Adaptation Interface (Dynamic LoRA Routing)
+- I-7: Tiered Latent Hierarchy (Hot VRAM / Warm RAM / Cold Disk Store)
+- I-8: Weight Adaptation Interface (Multi-Tenant LoRA Routing, Micro-Sleep SFT & PEFT I/O)
 """
 
-from .activation_hooks import ActivationSteeringEngine, ActiveSteeringState
+from typing import TYPE_CHECKING, Any
+
+from .activation_hooks import (
+    ActivationSteeringEngine,
+    ActiveSteeringState,
+    ContrastiveSteeringExtractor,
+    CrossSpaceProjector,
+)
 from .controller import IntrinsicController, get_intrinsic_controller
-from .logit_interface import LogitBiasSynthesizer
+from .logit_interface import (
+    KNNMemoryDatastore,
+    KNNMemoryLogitsProcessor,
+    LogitBiasSynthesizer,
+)
 from .lora_router import DynamicLoRARouter
-from .prefix_synaptic import SynapticKVEntry, SynapticKVManager
+from .model_profiles import (
+    BackendKind,
+    ModelCapabilities,
+    ModelFamily,
+    ModelProfile,
+    ModelProfileRegistry,
+    TokenizerAdapter,
+    TokenizerRegistry,
+    get_model_profile_registry,
+    get_tokenizer_registry,
+)
+from .prefix_synaptic import SynapticKVEntry, SynapticKVInjector, SynapticKVManager
 from .schemas import IntrinsicDepth, IntrinsicInjectionSpec
+from .tiered_store import TieredIntrinsicStore, get_tiered_intrinsic_store
+
+if TYPE_CHECKING:
+    from .lora_trainer import IntrinsicLoRAManager, MultiTenantLoRALinear
+    from .runtime import IntrinsicModelRuntime, get_intrinsic_runtime
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("IntrinsicLoRAManager", "MultiTenantLoRALinear"):
+        from . import lora_trainer
+
+        return getattr(lora_trainer, name)
+    if name in ("IntrinsicModelRuntime", "get_intrinsic_runtime"):
+        from . import runtime
+
+        return getattr(runtime, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "ActivationSteeringEngine",
     "ActiveSteeringState",
+    "BackendKind",
+    "ContrastiveSteeringExtractor",
+    "CrossSpaceProjector",
     "DynamicLoRARouter",
     "IntrinsicController",
     "IntrinsicDepth",
     "IntrinsicInjectionSpec",
+    "IntrinsicLoRAManager",
+    "IntrinsicModelRuntime",
+    "KNNMemoryDatastore",
+    "KNNMemoryLogitsProcessor",
     "LogitBiasSynthesizer",
+    "ModelCapabilities",
+    "ModelFamily",
+    "ModelProfile",
+    "ModelProfileRegistry",
+    "MultiTenantLoRALinear",
     "SynapticKVEntry",
+    "SynapticKVInjector",
     "SynapticKVManager",
+    "TieredIntrinsicStore",
+    "TokenizerAdapter",
+    "TokenizerRegistry",
     "get_intrinsic_controller",
+    "get_intrinsic_runtime",
+    "get_model_profile_registry",
+    "get_tiered_intrinsic_store",
+    "get_tokenizer_registry",
 ]

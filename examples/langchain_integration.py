@@ -11,15 +11,19 @@ from _shared import (
     openai_settings,
     print_header,
 )
-from langchain_classic.base_memory import BaseMemory
-from langchain_classic.chains import ConversationChain
 from langchain_core.messages import AIMessage
 from langchain_core.prompts import PromptTemplate
 from langchain_openai import ChatOpenAI
-from pydantic import ConfigDict, SecretStr
+from pydantic import BaseModel, ConfigDict, SecretStr
 
-from cml import CognitiveMemoryLayer
-from cml.models import MemoryType
+from cml import CognitiveMemoryLayer, MemoryType
+
+try:
+    from langchain_classic.base_memory import BaseMemory
+    from langchain_classic.chains import ConversationChain
+except ImportError:
+    BaseMemory = BaseModel  # type: ignore[assignment,misc]
+    ConversationChain = None  # type: ignore[assignment,misc]
 
 EXAMPLE_META = {
     "name": "langchain_integration",
@@ -64,6 +68,7 @@ class CognitiveMemory(BaseMemory):
             query,
             max_results=5,
             response_format=cast("Literal['packet', 'list', 'llm_context']", "llm_context"),
+            fast_mode=True,
         )
         if self.return_messages:
             return {
@@ -77,20 +82,21 @@ class CognitiveMemory(BaseMemory):
         if self.memory_client is None:
             return
         user_text = str(inputs.get(self.input_key, "")).strip()
-        if user_text:
-            self.memory_client.write(
-                f"User said: {user_text}",
-                session_id=self.session_id,
-                context_tags=["conversation"],
-                memory_type=MemoryType.EPISODIC_EVENT,
-            )
         assistant_text = str(outputs.get(self.output_key, "")).strip()
-        if assistant_text:
+        if user_text and assistant_text:
+            self.memory_client.turn(
+                user_message=user_text,
+                assistant_response=assistant_text,
+                session_id=self.session_id,
+            )
+            return
+        single_text = user_text or assistant_text
+        if single_text:
             self.memory_client.write(
-                f"Assistant replied: {assistant_text[:240]}",
+                single_text,
                 session_id=self.session_id,
                 context_tags=["conversation"],
-                memory_type=MemoryType.EPISODIC_EVENT,
+                memory_type=MemoryType.CONVERSATION,
             )
 
     def clear(self) -> None:
@@ -108,7 +114,24 @@ PROMPT = PromptTemplate(
 )
 
 
-def create_chain() -> ConversationChain:
+class SimpleConversationChain:
+    """Modern langchain-core fallback when langchain_classic is not installed."""
+
+    def __init__(self, *, llm: ChatOpenAI, memory: CognitiveMemory, prompt: PromptTemplate) -> None:
+        self.llm = llm
+        self.memory = memory
+        self.prompt = prompt
+        self._runnable = prompt | llm
+
+    def invoke(self, inputs: dict[str, Any]) -> dict[str, Any]:
+        mem_vars = self.memory.load_memory_variables(inputs)
+        result = self._runnable.invoke({**mem_vars, **inputs})
+        text = str(result.content) if hasattr(result, "content") else str(result)
+        self.memory.save_context(inputs, {self.memory.output_key: text})
+        return {self.memory.output_key: text}
+
+
+def create_chain() -> Any:
     settings = openai_settings()
     llm_kwargs: dict[str, Any] = {
         "model": str(settings["model"]),
@@ -122,7 +145,9 @@ def create_chain() -> ConversationChain:
         session_id="examples-langchain",
         memory_client=CognitiveMemoryLayer(config=build_cml_config(timeout=60.0)),
     )
-    return ConversationChain(llm=llm, memory=memory, prompt=PROMPT, verbose=False)
+    if ConversationChain is not None:
+        return ConversationChain(llm=llm, memory=memory, prompt=PROMPT, verbose=False)
+    return SimpleConversationChain(llm=llm, memory=memory, prompt=PROMPT)
 
 
 def main() -> int:

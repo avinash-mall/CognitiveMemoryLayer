@@ -15,7 +15,7 @@ from _shared import (
 EXAMPLE_META = {
     "name": "standalone_demo",
     "kind": "python",
-    "summary": "Broader direct HTTP walkthrough for health, write, read, turn, sessions, stats, and forget.",
+    "summary": "Complete v3.2 direct HTTP walkthrough: write, write_batch, consolidate_windowed, read, simulate, feedback, turn, sessions, stats, and forget.",
     "requires_api": True,
     "requires_api_key": True,
     "requires_base_url": True,
@@ -71,6 +71,48 @@ def main() -> int:
                 response.raise_for_status()
                 print(f"Wrote memory: {payload['content']}")
 
+            maybe_pause("Press Enter to run batch write with X-Eval-Mode...")
+            batch = client.post(
+                f"{base_url}/memory/write_batch",
+                headers={**headers, "X-Eval-Mode": "true"},
+                json={
+                    "turns": [
+                        {
+                            "content": "Medication check transitioned from intake to allergy verification.",
+                            "session_id": session_id,
+                            "memory_type": "state_transition",
+                            "context_tags": ["medical", "workflow"],
+                        },
+                        {
+                            "content": "Gotcha: beta-lactam antibiotics such as amoxicillin cross-react with penicillin allergies.",
+                            "session_id": session_id,
+                            "memory_type": "gotcha",
+                            "context_tags": ["medical", "gotcha"],
+                        },
+                    ]
+                },
+            )
+            batch.raise_for_status()
+            batch_data = batch.json()
+            print(
+                f"Write batch: turns={batch_data.get('turns_processed')} "
+                f"chunks={batch_data.get('chunks_created')} "
+                f"eval_outcomes={batch_data.get('eval_outcomes')}"
+            )
+
+            maybe_pause("Press Enter to run windowed consolidation...")
+            consolidated = client.post(
+                f"{base_url}/memory/consolidate_windowed",
+                headers=headers,
+                json={"session_id": session_id},
+            )
+            consolidated.raise_for_status()
+            consolidated_data = consolidated.json()
+            print(
+                f"Consolidate windowed: episodes={consolidated_data.get('episodes_consolidated')} "
+                f"procedural_skills={consolidated_data.get('procedural_skills')}"
+            )
+
             maybe_pause("Press Enter to run retrieval...")
             read = client.post(
                 f"{base_url}/memory/read",
@@ -78,6 +120,7 @@ def main() -> int:
                 json={
                     "query": "What preferences and constraints should I know about?",
                     "format": "packet",
+                    "fast_mode": True,
                 },
             )
             read.raise_for_status()
@@ -94,12 +137,45 @@ def main() -> int:
             llm_context.raise_for_status()
             print(f"\nLLM context snippet: {llm_context.json().get('llm_context', '')[:220]}")
 
+            maybe_pause("Press Enter to run /memory/simulate (Forward Preplay)...")
+            sim = client.post(
+                f"{base_url}/memory/simulate",
+                headers=headers,
+                json={"scenario": "Prescribe amoxicillin to the user"},
+            )
+            sim.raise_for_status()
+            sim_data = sim.json()
+            print(
+                f"Simulate: compatible={sim_data.get('compatible')} "
+                f"risk_score={sim_data.get('risk_score')} "
+                f"violated_constraints={sim_data.get('violated_constraints')}"
+            )
+
+            maybe_pause("Press Enter to send /memory/feedback (Dopaminergic RPE)...")
+            feedback = client.post(
+                f"{base_url}/memory/feedback",
+                headers=headers,
+                json={
+                    "outcome_reward": 1.0,
+                    "query": "medication check",
+                    "preferred_steps": ["Verify allergies first"],
+                    "session_id": session_id,
+                },
+            )
+            feedback.raise_for_status()
+            feedback_data = feedback.json()
+            print(
+                f"Feedback: rpe_delta={feedback_data.get('rpe_delta')} "
+                f"procedural_skill_key={feedback_data.get('procedural_skill_key')}"
+            )
+
             maybe_pause("Press Enter to run a /memory/turn request...")
             turn = client.post(
                 f"{base_url}/memory/turn",
                 headers=headers,
                 json={
                     "user_message": "What do you know about my preferences?",
+                    "assistant_response": "You prefer dark mode in all applications and are allergic to penicillin.",
                     "session_id": session_id,
                     "max_context_tokens": 500,
                 },
@@ -107,7 +183,9 @@ def main() -> int:
             turn.raise_for_status()
             turn_data = turn.json()
             print(
-                f"Turn: retrieved={turn_data.get('memories_retrieved')} stored={turn_data.get('memories_stored')}"
+                f"Turn: retrieved={turn_data.get('memories_retrieved')} "
+                f"stored={turn_data.get('memories_stored')} "
+                f"reconsolidated={turn_data.get('reconsolidation_applied')}"
             )
 
             maybe_pause("Press Enter to inspect session context...")

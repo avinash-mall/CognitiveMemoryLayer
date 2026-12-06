@@ -12,6 +12,7 @@ This document preserves the complete **cross-version benchmark history** (`v2.1`
 - [LoCoMo-Plus 4-Axis Implicit Cognitive Breakdown (`401` Samples)](#locomo-plus-4-axis-implicit-cognitive-breakdown-401-samples)
 - [LongMemEval-V2 Benchmark History (`451` Questions)](#longmemeval-v2-benchmark-history-451-questions)
 - [LongMemEval-V2 Ability Pillar Breakdown (`451` Questions)](#longmemeval-v2-ability-pillar-breakdown-451-questions)
+- [Multi-Model ActiveCML Empirical A/B/C Evaluation (`2026-12-06`)](#multi-model-activecml-empirical-abc-evaluation-2026-12-06)
 - [Retrieval Latency & Throughput Benchmarks (`v3.2`)](#retrieval-latency--throughput-benchmarks-v32)
 - [CLI Reproduction Commands](#cli-reproduction-commands)
 
@@ -90,6 +91,44 @@ Evaluated across **all `451` questions (`0` errors)** of **LongMemEval-V2** (`LM
 | **Premise Abstention (`128` `-abs`)** | **`64.84%`** Overall (**`71.88%`** `procedure-abs`, **`63.41%`** `dynamic-abs`, **`61.82%`** `static-abs`; `2.37x` over `v3.1`) | **Prefrontal Diagnostic Recall-to-Reject** + strict query-privacy scoping + CA1 `unsupported_premise` alerts |
 | **Dynamic State Transitions (`127`)** | **`56.69%`** Dynamic Pillar (**`57.14%`** Enterprise Non-Abst; `51.43%` Ent. `27B`) | **Bi-Temporal State Supersession** + cross-trajectory mutation retrieval across `pgvector` + BM25 + PPR |
 | **Static UI & Forms (`189`)** | **`56.61%`** Static Pillar (**`61.67%`** Web Non-Abst; `60.00%` Web `9B` + `gpt-5.2`) | **All-Sessions Canonical Ecphory** + `2,200`-char AXTree indexing + `max_images=2` screenshots + Cross-Encoder |
+
+---
+
+## Multi-Model ActiveCML Empirical A/B/C Evaluation (`2026-12-06`)
+
+Evaluates the 4-depth Multi-Model **ActiveCML** subsystem (`src/intrinsic/` + `CMLIntrinsicClient`) across three empirical tiers ([Summary JSON](../evaluation/results/active_cml/active_cml_2026-12-06_multimodel_ab_summary.json)):
+
+### 1. Live Corpus Paired A/B/C (`qwen4-35b-a3b` `basalt`, Zero-PyTorch `212.6 MiB` RSS)
+
+Paired comparison over pre-ingested PostgreSQL `tsvector` BM25 + `semantic_facts` + `MemoryPacketBuilder` + `CA1RealityMonitor` + `IntrinsicController`:
+
+| Benchmark & Arm | Overall (%) | Standout Category / Pillar Gains | Mean Prompt Toks | Mean `cache_n` | GPU KV Hit Ratio | Paired W / T / L vs. Extrinsic |
+| :--- | :---: | :--- | :---: | :---: | :---: | :--- |
+| **LoCoMo-Plus (`N=30`) — `extrinsic_rag`** | `25.0%` | Single-Hop `25.0%`, Multi-Hop `25.0%`, Cognitive `8.3%`, Adversarial `100.0%` | `548.6` | `0.0` | `0.0%` | Baseline |
+| **LoCoMo-Plus (`N=30`) — `activecml_apc_prefix`** | **`50.0%`** | Single-Hop **`50.0%`**, Multi-Hop **`62.5%`**, Cognitive **`50.0%` (`6.0x`; Causal & Value `100%`)**, Adversarial **`100.0%`** | `4123.8` | **`1391.5`** | **`33.7%`** | **`9W / 20T / 1L` (`+25.00%`)** |
+| **LoCoMo-Plus (`N=30`) — `activecml_compact_engrams`** | **`38.3%`** | Single-Hop **`50.0%`**, Multi-Hop **`62.5%`**, Common-Sense **`100.0%`**, Adversarial **`100.0%`** | `1518.5` | `0.0` | `0.0%` | **`7W / 22T / 1L` (`+13.33%`)** |
+| **LongMemEval-V2 (`N=20`) — `extrinsic_rag`** | `15.0%` | Static `25.0%`, Procedure `25.0%`, Gotchas `25.0%` | `2465.8` | `0.0` | `0.0%` | Baseline |
+| **LongMemEval-V2 (`N=20`) — `activecml_apc_prefix`** | **`20.0%`** | Static **`50.0%` (`2.0x`)**, Procedure `25.0%`, Gotchas `25.0%` | `6447.5` | **`2538.0`** | **`39.4%`** | **`1W / 19T / 0L` (`+5.00%`)** |
+
+### 2. Controlled 4-Depth Multi-Architecture & Pretrained White-Box Parity
+
+| Evaluation Test | Measured Result | Mechanism Verified |
+| :--- | :---: | :--- |
+| **Prompt Token Footprint** (`scripts/benchmark_active_cml.py`) | **`-82.1%`** (`39 -> 7` query tokens + `34` KV) | Memory offloaded from prompt tokens into KV / `logit_bias` / steering |
+| **KV Prefix Hash Reuse (`3` Paraphrases)** | **`0.0% -> 100.0%`** | Deterministic key-sorted `<synaptic_memory_kv_prefix>` |
+| **Equal-Token Serving TTFT (`basalt` `qwen4-35b-a3b`)** | **`673.2 ms -> 29.8 ms` (`22.6x` speedup, `cache_n=120`)** | Prefix-first slot 0 KV caching ahead of dynamic user context |
+| **White-Box `kNN-LM` Target Lift (`P(Rome)`)** | **`0.00185 -> 0.27337` (`147.6x`)** | `KNNMemoryDatastore` + `KNNMemoryLogitsProcessor` interpolation |
+| **CA1 False-Premise Suppression (`Madrid`)** | **`-4.08` logit bias** | Automatic presupposition foil suppression in `LogitBiasSynthesizer` |
+| **Pretrained `DynamicCache` & Delta-RoPE Parity (`SmolLM2-135M`)** | **`cos_sim = 0.999999`** (`max_diff = 3.4e-5`); RoPE **`0.999843`** | `SynapticKVInjector.encode_prefix_cache` & `compose_chunk_caches_with_rope` |
+| **Micro-Sleep LoRA Plasticity (`SmolLM2` / `Qwen2` / `Llama` / `GPT-2`)** | **`4.8043 -> 2.7368`** (`SmolLM2`, `9.27s`); **`6.3202 -> 5.8696`** (`Qwen2`) | Per-sequence gradient accumulation in `IntrinsicLoRAManager.distill_memories` |
+| **Controller Routing Overhead** | **`0.13 ms` median** (`<95 MiB` RSS, `torch_imported=false`) | Zero-PyTorch lazy imports + Rust `tokenizers` fast-path |
+
+```bash
+# Reproduce ActiveCML A/B benchmarks
+python scripts/eval_active_cml_live_benchmarks_ab.py --locomo-n 30 --lme-per-domain-pillar 2
+EMBEDDING_INTERNAL__PROVIDER=mock FEATURES__USE_LLM_ENABLED=false python scripts/benchmark_active_cml.py
+EMBEDDING_INTERNAL__PROVIDER=mock FEATURES__USE_LLM_ENABLED=false python scripts/eval_active_cml_whitebox_ab.py --model-filter SmolLM2
+```
 
 ---
 

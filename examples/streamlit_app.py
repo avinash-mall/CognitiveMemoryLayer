@@ -77,9 +77,13 @@ def _chat_model_info() -> str:
         return "Chat model: unavailable (server LLM utilities not importable)"
     try:
         settings = _get_settings()
-        provider = settings.llm_eval.provider or settings.llm_internal.provider
-        model = settings.llm_eval.model or settings.llm_internal.model
-        return f"Chat model: {provider}:{model} (from LLM_EVAL__* fallback)"
+        ev = settings.llm_eval
+        cfg = settings.llm_internal
+        uses_eval = bool(ev.provider or ev.model or ev.base_url or ev.api_key)
+        provider = ev.provider if ev.provider is not None else cfg.provider
+        model = ev.model if ev.model is not None else cfg.model
+        source = "LLM_EVAL__*" if uses_eval else "LLM_INTERNAL__*"
+        return f"Chat model: {provider}:{model} (active: {source})"
     except Exception as exc:
         return f"Chat model: unavailable ({exc})"
 
@@ -225,14 +229,15 @@ with st.sidebar:
             st.error(str(exc))
 
 
-chat_tab, browse_tab, session_tab, admin_tab = st.tabs(
-    ["Chat", "Write & Read", "Sessions", "Optional Admin"]
+chat_tab, browse_tab, whole_brain_tab, session_tab, admin_tab = st.tabs(
+    ["Chat", "Write & Read", "Whole-Brain v3.2", "Sessions", "Optional Admin"]
 )
 
 with chat_tab:
-    st.subheader("/memory/turn")
+    st.subheader("Memory-Augmented Chat (/memory/read + /memory/turn)")
     st.caption(
-        "This tab retrieves context via /memory/turn, then generates assistant replies using LLM_EVAL."
+        "Retrieves context via fast-mode /memory/read, generates a reply, "
+        "and persists + reconsolidates the full exchange via /memory/turn."
     )
     for item in st.session_state.chat_history:
         with st.chat_message(item["role"]):
@@ -242,63 +247,81 @@ with chat_tab:
 
     if prompt := st.chat_input("Ask the memory layer something"):
         st.session_state.chat_history.append({"role": "user", "content": prompt})
+        read_payload: dict[str, Any] = {}
         try:
-            response = client().post(
-                "/memory/turn",
+            read_response = client().post(
+                "/memory/read",
                 {
-                    "user_message": prompt,
-                    "session_id": st.session_state.session_id,
-                    "max_context_tokens": 1200,
+                    "query": prompt,
+                    "max_results": 8,
+                    "format": "llm_context",
+                    "fast_mode": True,
                 },
             )
-            response.raise_for_status()
-            payload = response.json()
-            memory_context = str(payload.get("memory_context") or "")
+            read_response.raise_for_status()
+            read_payload = read_response.json()
+            memory_context = str(read_payload.get("llm_context") or "")
             assistant_text = _generate_assistant_reply(
                 user_message=prompt,
                 memory_context=memory_context,
                 chat_history=st.session_state.chat_history,
             )
-            # Store assistant response so later turns can reference it.
-            client().post(
-                "/memory/write",
+            turn_response = client().post(
+                "/memory/turn",
                 {
-                    "content": assistant_text,
+                    "user_message": prompt,
+                    "assistant_response": assistant_text,
                     "session_id": st.session_state.session_id,
-                    "context_tags": ["assistant", "conversation", "streamlit"],
+                    "max_context_tokens": 1200,
                 },
             )
+            turn_response.raise_for_status()
+            turn_payload = turn_response.json()
             st.session_state.chat_history.append(
                 {
                     "role": "assistant",
                     "content": assistant_text,
                     "caption": (
-                        f"retrieved={payload.get('memories_retrieved')} "
-                        f"stored={payload.get('memories_stored')}"
+                        f"retrieved={read_payload.get('total_count')} "
+                        f"stored={turn_payload.get('memories_stored')} "
+                        f"reconsolidated={turn_payload.get('reconsolidation_applied')}"
                     ),
                 }
             )
             st.rerun()
         except Exception as exc:
             st.error(str(exc))
-            st.info(_turn_context_message(payload if "payload" in locals() else {}))
+            st.info(_turn_context_message(read_payload))
 
 with browse_tab:
     st.subheader("/memory/write")
     write_text = st.text_area("Memory content", "User prefers concise project updates.")
     write_type = st.selectbox(
         "Memory type",
-        ["auto", "semantic_fact", "preference", "constraint", "episodic_event", "hypothesis"],
+        [
+            "auto",
+            "semantic_fact",
+            "preference",
+            "constraint",
+            "episodic_event",
+            "state_transition",
+            "gotcha",
+            "procedure",
+            "hypothesis",
+        ],
     )
     write_tags = st.text_input("Context tags", value="examples,streamlit")
+    namespace_input = st.text_input("Namespace (optional)", value="")
     if st.button("Write memory"):
-        payload = {
+        payload: dict[str, Any] = {
             "content": write_text,
             "session_id": st.session_state.session_id,
             "context_tags": [tag.strip() for tag in write_tags.split(",") if tag.strip()],
         }
         if write_type != "auto":
             payload["memory_type"] = write_type
+        if namespace_input.strip():
+            payload["namespace"] = namespace_input.strip()
         try:
             response = client().post("/memory/write", payload)
             response.raise_for_status()
@@ -309,12 +332,77 @@ with browse_tab:
     st.subheader("/memory/read")
     read_query = st.text_input("Read query", value="What does the user prefer?")
     read_format = st.selectbox("Format", ["packet", "list", "llm_context"])
+    fast_mode = st.checkbox("Fast mode (~211ms)", value=True)
     if st.button("Read memory"):
+        read_body: dict[str, Any] = {
+            "query": read_query,
+            "max_results": 10,
+            "format": read_format,
+            "fast_mode": fast_mode,
+        }
+        if namespace_input.strip():
+            read_body["namespace"] = namespace_input.strip()
+        try:
+            response = client().post("/memory/read", read_body)
+            response.raise_for_status()
+            st.json(response.json())
+        except Exception as exc:
+            st.error(str(exc))
+
+with whole_brain_tab:
+    st.subheader("Windowed Micro-Sleep Consolidation (/memory/consolidate_windowed)")
+    consolidate_max_episodes = st.number_input(
+        "Max episodes",
+        min_value=1,
+        max_value=500,
+        value=50,
+    )
+    if st.button("Run windowed consolidation"):
         try:
             response = client().post(
-                "/memory/read",
-                {"query": read_query, "max_results": 10, "format": read_format},
+                "/memory/consolidate_windowed",
+                {
+                    "session_id": st.session_state.session_id,
+                    "max_episodes": int(consolidate_max_episodes),
+                },
             )
+            response.raise_for_status()
+            st.json(response.json())
+        except Exception as exc:
+            st.error(str(exc))
+
+    st.subheader("Hippocampal Forward Preplay (/memory/simulate)")
+    sim_scenario = st.text_input(
+        "Forward Preplay scenario",
+        value="Deploy directly to production without running migrations",
+    )
+    if st.button("Simulate scenario"):
+        try:
+            response = client().post(
+                "/memory/simulate",
+                {"scenario": sim_scenario, "max_results": 12},
+            )
+            response.raise_for_status()
+            st.json(response.json())
+        except Exception as exc:
+            st.error(str(exc))
+
+    st.subheader("Dopaminergic RPE Feedback (/memory/feedback)")
+    feedback_reward = st.slider(
+        "Outcome reward", min_value=-1.0, max_value=1.0, value=0.8, step=0.1
+    )
+    feedback_query = st.text_input("Feedback query", value="project status workflow")
+    feedback_correction = st.text_input("Correction text (optional)", value="")
+    if st.button("Submit feedback"):
+        feedback_body: dict[str, Any] = {
+            "outcome_reward": float(feedback_reward),
+            "query": feedback_query,
+            "session_id": st.session_state.session_id,
+        }
+        if feedback_correction.strip():
+            feedback_body["correction_text"] = feedback_correction.strip()
+        try:
+            response = client().post("/memory/feedback", feedback_body)
             response.raise_for_status()
             st.json(response.json())
         except Exception as exc:
@@ -361,11 +449,36 @@ with admin_tab:
             except Exception as exc:
                 st.error(str(exc))
 
+        if st.button("Dashboard quality overview"):
+            try:
+                response = client().get("/dashboard/quality/overview", use_admin=True)
+                response.raise_for_status()
+                st.json(response.json())
+            except Exception as exc:
+                st.error(str(exc))
+
         admin_query = st.text_input("Admin retrieval query", value="user preferences")
         if st.button("Dashboard retrieval test"):
             try:
                 response = client().post(
                     "/dashboard/retrieval",
+                    {
+                        "tenant_id": get_env("CML_TENANT_ID") or "default",
+                        "query": admin_query,
+                        "max_results": 5,
+                        "format": "list",
+                    },
+                    use_admin=True,
+                )
+                response.raise_for_status()
+                st.json(response.json())
+            except Exception as exc:
+                st.error(str(exc))
+
+        if st.button("Dashboard retrieval explain"):
+            try:
+                response = client().post(
+                    "/dashboard/retrieval/explain",
                     {
                         "tenant_id": get_env("CML_TENANT_ID") or "default",
                         "query": admin_query,

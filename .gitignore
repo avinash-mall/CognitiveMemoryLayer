@@ -45,6 +45,7 @@ cml_memory.db
 .cursor/
 .claude/
 .agents/
+.opencode/
 
 # Testing
 .pytest_cache/

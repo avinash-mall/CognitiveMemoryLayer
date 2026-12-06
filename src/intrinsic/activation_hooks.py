@@ -3,8 +3,9 @@
 Solves ActiveCML Risk #1 (Request concurrency and hook-state isolation):
 PyTorch forward hooks are global to a model instance, so storing per-request
 steering state on `self` or the module would contaminate concurrent requests.
-Here, active steering vectors live in a `contextvars.ContextVar`, guaranteeing
-strict per-coroutine/per-request isolation across concurrent async inferences.
+Here, hooks are registered at most once per `(model, layer_idx)` and read
+active per-request steering state from a `contextvars.ContextVar`, guaranteeing
+strict per-coroutine isolation and zero hook-stacking (`N x`) amplification.
 """
 
 from __future__ import annotations
@@ -12,41 +13,442 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import math
-from collections.abc import Iterator
-from dataclasses import dataclass
-from typing import Any
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal, overload
+from weakref import WeakKeyDictionary
+
+import numpy as np
+
+_DEFAULT_ANCHOR_TEXTS: tuple[str, ...] = (
+    "The user lives in Seattle and works as a structural engineer.",
+    "Always respond concisely in bullet points without markdown tables.",
+    "The user is strictly vegetarian and allergic to peanuts.",
+    "Meeting scheduled for 2026-05-14 at 09:30 UTC in Zurich.",
+    "Prefer Python 3.12 with asyncio and strict type annotations.",
+    "The user moved from Boston to Denver in October 2024.",
+    "Never use external network calls inside unit test suites.",
+    "Favorite composer is Claude Debussy, especially Clair de Lune.",
+    "Budget ceiling for cloud infrastructure is 450 USD per month.",
+    "The primary database uses PostgreSQL 16 with pgvector HNSW.",
+    "Do not recommend caffeinated beverages after 14:00 local time.",
+    "The user speaks fluent Japanese and intermediate German.",
+    "Project codename is Helios and target launch is Q3 2026.",
+    "Use metric units such as kilometers and Celsius in all answers.",
+    "The user adopted a rescue greyhound named Pepper last spring.",
+    "Avoid verbose apologies and go straight to technical root causes.",
+    "Primary IDE is Neovim with ruff and mypy enabled on save.",
+    "The user commutes by bicycle along the Burke-Gilman Trail.",
+    "Reject solutions requiring root privileges on production hosts.",
+    "Flight departs from San Francisco International Airport Terminal 3.",
+    "The user prefers dark mode interfaces with high-contrast text.",
+    "Quarterly audit requires SHA-256 checksums for all artifacts.",
+    "Sister lives in Melbourne and works in pediatric cardiology.",
+    "Never store plaintext API keys inside repository configuration files.",
+    "The user runs half-marathons on coastal trails every November.",
+    "Deployments must pass integration tests before tagging a release.",
+    "Favorite tea is roasted hojicha brewed at 85 degrees Celsius.",
+    "The legacy monolith was retired in favor of event-driven workers.",
+    "Always cite exact file paths and line numbers when reporting bugs.",
+    "The user collects vintage mechanical keyboards with tactile switches.",
+    "Contract renewal deadline falls on the fifteenth of December.",
+    "Prefer deterministic seeds for reproducible benchmark evaluations.",
+)
 
 
-@dataclass(frozen=True)
+def _resolve_base_model(model: Any) -> Any:
+    """Return the inner transformer backbone (avoiding lm_head logits allocation)."""
+    base_prefix = str(getattr(model, "base_model_prefix", "") or "")
+    if base_prefix:
+        inner = getattr(model, base_prefix, None)
+        if inner is not None:
+            return inner
+    for attr in ("model", "transformer", "gpt_neox"):
+        inner = getattr(model, attr, None)
+        if inner is not None:
+            return inner
+    return model
+
+
+def _tokenize_single(tokenizer: Any, text: str) -> list[int]:
+    """Extract token IDs from a HuggingFace tokenizer, TokenizerAdapter, or mock."""
+    if hasattr(tokenizer, "encode"):
+        try:
+            ids = tokenizer.encode(text, add_special_tokens=True)
+        except TypeError:
+            ids = tokenizer.encode(text)
+        return [int(x) for x in ids]
+    out = tokenizer(text, return_tensors=None)
+    raw = out["input_ids"]
+    if raw and isinstance(raw[0], list):
+        return [int(x) for x in raw[0]]
+    return [int(x) for x in raw]
+
+
+def _model_device(model: Any) -> Any:
+    import torch
+
+    try:
+        return next(model.parameters()).device
+    except StopIteration:
+        return torch.device("cpu")
+
+
+class CrossSpaceProjector:
+    """Ridge + truncated-SVD projector mapping memory embeddings into model hidden space."""
+
+    def __init__(
+        self,
+        model_id: str,
+        embed_dim: int,
+        hidden_dim: int,
+        mu_e: np.ndarray,
+        layers: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float]],
+    ) -> None:
+        self.model_id = model_id
+        self.embed_dim = int(embed_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.mu_e = np.asarray(mu_e, dtype=np.float32)
+        self.layers: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float]] = {
+            int(k): (
+                np.asarray(v[0], dtype=np.float32),
+                np.asarray(v[1], dtype=np.float32),
+                np.asarray(v[2], dtype=np.float32),
+                float(v[3]),
+            )
+            for k, v in layers.items()
+        }
+
+    @classmethod
+    def fit_pairs(
+        cls,
+        model_id: str,
+        embeddings: np.ndarray | list[list[float]],
+        hidden_by_layer: Mapping[int, np.ndarray | list[list[float]]],
+        *,
+        rank: int = 64,
+        reg: float = 1.0,
+    ) -> CrossSpaceProjector:
+        """Fit per-layer low-rank ridge projectors from aligned (embedding, hidden) pairs."""
+        e_mat = np.asarray(embeddings, dtype=np.float32)
+        if e_mat.ndim != 2 or e_mat.shape[0] == 0:
+            raise ValueError("embeddings must be a non-empty 2D array [N, embed_dim].")
+
+        n_samples, d_e = e_mat.shape
+        mu_e = e_mat.mean(axis=0)
+        e_c = e_mat - mu_e
+
+        fitted_layers: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float]] = {}
+        d_h_out = 0
+
+        for layer_idx, h_raw in hidden_by_layer.items():
+            h_mat = np.asarray(h_raw, dtype=np.float32)
+            if h_mat.ndim != 2 or h_mat.shape[0] != n_samples:
+                raise ValueError(
+                    f"hidden_by_layer[{layer_idx}] shape {h_mat.shape} incompatible with N={n_samples}."
+                )
+            d_h = h_mat.shape[1]
+            d_h_out = d_h
+            mu_h = h_mat.mean(axis=0)
+            h_c = h_mat - mu_h
+            rms = float(np.sqrt(np.mean(np.sum(h_mat**2, axis=-1))))
+            target_rms = rms if rms > 1e-8 else 1.0
+
+            if n_samples <= d_e:
+                gram = e_c @ e_c.T + float(reg) * np.eye(n_samples, dtype=np.float32)
+                alpha = np.linalg.solve(gram, h_c)
+                weight = e_c.T @ alpha
+            else:
+                cov = e_c.T @ e_c + float(reg) * np.eye(d_e, dtype=np.float32)
+                weight = np.linalg.solve(cov, e_c.T @ h_c)
+
+            u, s, vt = np.linalg.svd(weight, full_matrices=False)
+            max_r = max(1, min(rank, max(1, n_samples - 1), d_e, d_h, len(s)))
+            sqrt_s = np.sqrt(np.maximum(s[:max_r], 0.0))
+            proj_a = (u[:, :max_r] * sqrt_s[None, :]).astype(np.float32)
+            proj_b = (sqrt_s[:, None] * vt[:max_r, :]).astype(np.float32)
+            fitted_layers[int(layer_idx)] = (mu_h.astype(np.float32), proj_a, proj_b, target_rms)
+
+        return cls(
+            model_id=model_id,
+            embed_dim=d_e,
+            hidden_dim=d_h_out,
+            mu_e=mu_e.astype(np.float32),
+            layers=fitted_layers,
+        )
+
+    @classmethod
+    def fit_from_model(
+        cls,
+        model: Any,
+        tokenizer: Any,
+        embed_fn: Callable[[list[str]], list[list[float]]],
+        *,
+        model_id: str,
+        anchor_texts: list[str] | None = None,
+        layer_indices: list[int] | None = None,
+        rank: int = 32,
+        reg: float = 1.0,
+    ) -> CrossSpaceProjector:
+        """Calibrate a CrossSpaceProjector directly from a live HuggingFace model."""
+        import torch
+
+        texts = list(anchor_texts) if anchor_texts else list(_DEFAULT_ANCHOR_TEXTS)
+        if not texts:
+            raise ValueError("anchor_texts must not be empty.")
+
+        base = _resolve_base_model(model)
+        device = _model_device(model)
+        decoder_layers = ActivationSteeringEngine._resolve_model_layers(model)
+        n_layers = len(decoder_layers) or int(
+            getattr(getattr(model, "config", None), "num_hidden_layers", 0)
+            or getattr(getattr(model, "config", None), "n_layer", 0)
+            or 0
+        )
+        target_layers = list(layer_indices) if layer_indices is not None else list(range(n_layers))
+
+        hidden_collect: dict[int, list[np.ndarray]] = {idx: [] for idx in target_layers}
+        was_training = bool(getattr(model, "training", False))
+        model.eval()
+        try:
+            with torch.no_grad():
+                for text in texts:
+                    ids = _tokenize_single(tokenizer, text)
+                    if not ids:
+                        ids = [1]
+                    input_ids = torch.tensor([ids], dtype=torch.long, device=device)
+                    outputs = base(input_ids=input_ids, output_hidden_states=True, use_cache=False)
+                    hs = getattr(outputs, "hidden_states", None)
+                    if hs is None:
+                        full_out = model(
+                            input_ids=input_ids, output_hidden_states=True, use_cache=False
+                        )
+                        hs = getattr(full_out, "hidden_states", None)
+                    if not hs:
+                        raise RuntimeError("Model did not return hidden_states for calibration.")
+                    for idx in target_layers:
+                        hs_idx = idx + 1
+                        if 0 <= hs_idx < len(hs):
+                            vec = hs[hs_idx][0, -1].detach().float().cpu().numpy()
+                            hidden_collect[idx].append(vec)
+        finally:
+            if was_training:
+                model.train()
+
+        hidden_by_layer = {
+            idx: np.stack(vecs, axis=0) for idx, vecs in hidden_collect.items() if vecs
+        }
+        embeddings = embed_fn(texts)
+        return cls.fit_pairs(
+            model_id=model_id,
+            embeddings=embeddings,
+            hidden_by_layer=hidden_by_layer,
+            rank=rank,
+            reg=reg,
+        )
+
+    def project(
+        self,
+        centroid_embed: list[float] | np.ndarray,
+        layer_idx: int,
+    ) -> tuple[np.ndarray, float]:
+        """Project a memory embedding centroid into unit-normalized hidden-space direction."""
+        if not self.layers:
+            raise KeyError(f"CrossSpaceProjector for {self.model_id} has no fitted layers.")
+
+        resolved_idx = int(layer_idx)
+        if resolved_idx not in self.layers:
+            resolved_idx = min(self.layers.keys(), key=lambda k: abs(k - resolved_idx))
+
+        _mu_h, proj_a, proj_b, target_rms = self.layers[resolved_idx]
+        e = np.asarray(centroid_embed, dtype=np.float32)
+        if e.shape[0] != self.embed_dim:
+            raise ValueError(f"Expected embedding dim {self.embed_dim}, got {e.shape[0]}.")
+        e_c = e - self.mu_e
+        v = (e_c @ proj_a) @ proj_b
+        norm = float(np.linalg.norm(v))
+        if norm > 1e-8:
+            v = v / norm
+        return v.astype(np.float32), target_rms
+
+    def save(self, path: str | Path) -> Path:
+        """Persist projector weights cleanly using compressed NumPy archive (.npz)."""
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        layer_keys = np.array(sorted(self.layers.keys()), dtype=np.int64)
+        payload: dict[str, Any] = {
+            "model_id": np.array(self.model_id),
+            "embed_dim": np.array(self.embed_dim, dtype=np.int64),
+            "hidden_dim": np.array(self.hidden_dim, dtype=np.int64),
+            "mu_e": self.mu_e,
+            "layer_keys": layer_keys,
+        }
+        for k in layer_keys:
+            mu_h, proj_a, proj_b, rms = self.layers[int(k)]
+            payload[f"layer_{int(k)}_mu_h"] = mu_h
+            payload[f"layer_{int(k)}_proj_a"] = proj_a
+            payload[f"layer_{int(k)}_proj_b"] = proj_b
+            payload[f"layer_{int(k)}_rms"] = np.array(rms, dtype=np.float32)
+        np.savez_compressed(out_path, **payload)
+        return out_path
+
+    @classmethod
+    def load(cls, path: str | Path) -> CrossSpaceProjector:
+        """Load a persisted CrossSpaceProjector from an .npz archive."""
+        with np.load(Path(path), allow_pickle=False) as data:
+            model_id = str(data["model_id"].item())
+            embed_dim = int(data["embed_dim"].item())
+            hidden_dim = int(data["hidden_dim"].item())
+            mu_e = np.asarray(data["mu_e"], dtype=np.float32)
+            layer_keys = [int(k) for k in data["layer_keys"].tolist()]
+            layers: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float]] = {}
+            for k in layer_keys:
+                layers[k] = (
+                    np.asarray(data[f"layer_{k}_mu_h"], dtype=np.float32),
+                    np.asarray(data[f"layer_{k}_proj_a"], dtype=np.float32),
+                    np.asarray(data[f"layer_{k}_proj_b"], dtype=np.float32),
+                    float(data[f"layer_{k}_rms"].item()),
+                )
+        return cls(
+            model_id=model_id,
+            embed_dim=embed_dim,
+            hidden_dim=hidden_dim,
+            mu_e=mu_e,
+            layers=layers,
+        )
+
+
+class ContrastiveSteeringExtractor:
+    """Extracts live Contrastive Activation Addition (CAA) vectors from positive/negative prompts."""
+
+    @staticmethod
+    def extract(
+        model: Any,
+        tokenizer: Any,
+        query: str,
+        memory_summary: str,
+        layer_indices: list[int],
+    ) -> dict[int, tuple[list[float], float]]:
+        """Run base model on memory-conditioned vs bare query and return unit diff vectors + RMS."""
+        if not memory_summary.strip() or not layer_indices:
+            return {}
+
+        import torch
+
+        base = _resolve_base_model(model)
+        device = _model_device(model)
+        pos_text = f"Context: {memory_summary}\nQuery: {query}"
+        neg_text = f"Query: {query}"
+
+        pos_ids = _tokenize_single(tokenizer, pos_text) or [1]
+        neg_ids = _tokenize_single(tokenizer, neg_text) or [1]
+        pos_t = torch.tensor([pos_ids], dtype=torch.long, device=device)
+        neg_t = torch.tensor([neg_ids], dtype=torch.long, device=device)
+
+        was_training = bool(getattr(model, "training", False))
+        model.eval()
+        try:
+            with torch.no_grad():
+                pos_out = base(input_ids=pos_t, output_hidden_states=True, use_cache=False)
+                neg_out = base(input_ids=neg_t, output_hidden_states=True, use_cache=False)
+                pos_hs = getattr(pos_out, "hidden_states", None)
+                neg_hs = getattr(neg_out, "hidden_states", None)
+                if not pos_hs or not neg_hs:
+                    pos_full = model(input_ids=pos_t, output_hidden_states=True, use_cache=False)
+                    neg_full = model(input_ids=neg_t, output_hidden_states=True, use_cache=False)
+                    pos_hs = getattr(pos_full, "hidden_states", None)
+                    neg_hs = getattr(neg_full, "hidden_states", None)
+        finally:
+            if was_training:
+                model.train()
+
+        if not pos_hs or not neg_hs:
+            return {}
+
+        result: dict[int, tuple[list[float], float]] = {}
+        for l_idx in layer_indices:
+            hs_idx = l_idx + 1
+            if 0 <= hs_idx < min(len(pos_hs), len(neg_hs)):
+                h_pos = pos_hs[hs_idx][0, -1].detach().float()
+                h_neg = neg_hs[hs_idx][0, -1].detach().float()
+                diff = h_pos - h_neg
+                norm = float(diff.norm().item())
+                if norm > 1e-8:
+                    unit_vec = (diff / norm).cpu().tolist()
+                else:
+                    unit_vec = [0.0] * int(diff.shape[0])
+                layer_rms = float(h_pos.norm().item()) or 1.0
+                result[int(l_idx)] = (unit_vec, layer_rms)
+        return result
+
+
+@dataclass
 class ActiveSteeringState:
-    """Coroutine-local activation steering state read by PyTorch forward hooks."""
+    """Coroutine-local activation steering state read by persistent PyTorch forward hooks."""
 
-    steering_vector: list[float]
     scale: float
     target_layers: frozenset[int]
+    vectors_by_layer: dict[int, list[float]] = field(default_factory=dict)
+    steering_vector: list[float] = field(default_factory=list)
+    max_layer: int = 0
+    decay_gamma: float = 0.85
+    last_token_only_prefill: bool = False
+    step_idx: int = 0
+    _tensor_cache: dict[tuple[int, str, str], Any] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.vectors_by_layer and self.steering_vector:
+            self.vectors_by_layer = {idx: self.steering_vector for idx in self.target_layers}
+        if self.target_layers and self.max_layer == 0:
+            self.max_layer = max(self.target_layers)
 
 
 _ACTIVE_STEERING_VAR: contextvars.ContextVar[ActiveSteeringState | None] = contextvars.ContextVar(
     "cml_active_steering_state", default=None
 )
 
+_HOOK_LOCK = threading.Lock()
+_INSTALLED_HOOKS: WeakKeyDictionary[Any, set[int]] = WeakKeyDictionary()
+
+
+def _get_or_build_steer_tensor(
+    active: ActiveSteeringState,
+    layer_idx: int,
+    d_model: int,
+    dtype: Any,
+    device: Any,
+) -> Any | None:
+    import torch
+
+    cache_key = (layer_idx, str(device), str(dtype))
+    cached = active._tensor_cache.get(cache_key)
+    if cached is not None and cached.shape[-1] == d_model:
+        return cached
+
+    raw_vec = active.vectors_by_layer.get(layer_idx) or active.steering_vector
+    if not raw_vec:
+        return None
+    if len(raw_vec) != d_model:
+        raw_vec = [raw_vec[i % len(raw_vec)] for i in range(d_model)]
+
+    t = torch.tensor(raw_vec, dtype=dtype, device=device)
+    norm = t.norm()
+    if float(norm.item()) <= 1e-8:
+        return None
+    t = t / (norm + 1e-8)
+    active._tensor_cache[cache_key] = t
+    return t
+
 
 class ActivationSteeringEngine:
     """Synthesizes steering vectors from retrieved memories and attaches isolated hooks."""
 
     def __init__(self, default_layers: list[int] | None = None) -> None:
-        # Mid-to-upper transformer layers (e.g. layers 12, 16, 20) where semantic/factual
-        # representations concentrate under the Linear Representation Hypothesis.
         self.default_layers = default_layers or [12, 16, 20]
 
-    def synthesize_steering_vector(
-        self,
-        packet: Any,
-        *,
-        gate_strength: float = 0.7,
-        target_dim: int | None = None,
-    ) -> tuple[list[float], float, list[int]]:
-        """Compute a confidence/relevance-weighted latent steering vector from memory embeddings."""
+    def _compute_packet_centroid(self, packet: Any) -> list[float]:
         weighted_vecs: list[tuple[float, list[float]]] = []
         for mem in getattr(packet, "all_memories", [])[:10]:
             rec = getattr(mem, "record", None)
@@ -65,7 +467,7 @@ class ActivationSteeringEngine:
                 weighted_vecs.append((w, emb))
 
         if not weighted_vecs:
-            return [], 0.0, list(self.default_layers)
+            return []
 
         dim = len(weighted_vecs[0][1])
         accum = [0.0] * dim
@@ -78,14 +480,168 @@ class ActivationSteeringEngine:
                 accum[i] += w * float(val)
 
         if total_w <= 0:
-            return [], 0.0, list(self.default_layers)
+            return []
 
         centroid = [v / total_w for v in accum]
         norm = math.sqrt(sum(v * v for v in centroid))
         if norm > 1e-8:
             centroid = [v / norm for v in centroid]
+        return centroid
 
-        # Optional deterministic cyclic/orthogonal projection when target_dim != embedding dim
+    def synthesize_steering_vectors_by_layer(
+        self,
+        packet: Any,
+        *,
+        gate_strength: float = 0.7,
+        target_model: str | None = None,
+        tiered_store: Any = None,
+        caa_vectors: dict[int, tuple[list[float], float]] | None = None,
+        layer_indices: list[int] | None = None,
+    ) -> tuple[dict[int, list[float]], float, list[int], str]:
+        """Synthesize per-layer steering vectors via calibrated projector and/or live CAA."""
+        layers = list(layer_indices) if layer_indices is not None else list(self.default_layers)
+        if not layers:
+            return {}, 0.0, [], "none"
+
+        projector: CrossSpaceProjector | None = None
+        if target_model and tiered_store is not None:
+            projector = tiered_store.get_projector(target_model)
+
+        centroid = self._compute_packet_centroid(packet) if projector is not None else []
+        vectors_by_layer: dict[int, list[float]] = {}
+        rms_samples: list[float] = []
+        used_proj = False
+        used_caa = False
+
+        for l_idx in layers:
+            v_proj: np.ndarray | None = None
+            proj_rms = 1.0
+            if projector is not None and centroid and len(centroid) == projector.embed_dim:
+                with contextlib.suppress(Exception):
+                    v_proj, proj_rms = projector.project(centroid, l_idx)
+
+            v_caa_arr: np.ndarray | None = None
+            caa_rms = 1.0
+            if caa_vectors and l_idx in caa_vectors:
+                raw_caa, caa_rms = caa_vectors[l_idx]
+                if raw_caa:
+                    v_caa_arr = np.asarray(raw_caa, dtype=np.float32)
+
+            if v_caa_arr is not None and v_proj is not None and v_caa_arr.shape == v_proj.shape:
+                blended = 0.65 * v_caa_arr + 0.35 * v_proj
+                b_norm = float(np.linalg.norm(blended))
+                if b_norm > 1e-8:
+                    blended = blended / b_norm
+                vectors_by_layer[l_idx] = blended.tolist()
+                rms_samples.append(caa_rms or proj_rms)
+                used_proj = True
+                used_caa = True
+            elif v_caa_arr is not None:
+                c_norm = float(np.linalg.norm(v_caa_arr))
+                if c_norm > 1e-8:
+                    v_caa_arr = v_caa_arr / c_norm
+                vectors_by_layer[l_idx] = v_caa_arr.tolist()
+                rms_samples.append(caa_rms)
+                used_caa = True
+            elif v_proj is not None:
+                vectors_by_layer[l_idx] = v_proj.tolist()
+                rms_samples.append(proj_rms)
+                used_proj = True
+
+        if not vectors_by_layer:
+            return {}, 0.0, layers, "none"
+
+        if used_caa and used_proj:
+            source = "hybrid_caa_projector"
+        elif used_caa:
+            source = "caa"
+        else:
+            source = "projector"
+
+        mean_rms = sum(rms_samples) / len(rms_samples) if rms_samples else 1.0
+        scale = round(
+            min(1.5, max(0.08, 0.45 * gate_strength * min(2.0, max(0.5, mean_rms / 8.0)))),
+            4,
+        )
+        return vectors_by_layer, scale, layers, source
+
+    @overload
+    def synthesize_steering_vector(
+        self,
+        packet: Any,
+        *,
+        gate_strength: float = 0.7,
+        target_dim: int | None = None,
+        target_model: None = None,
+        tiered_store: Any = None,
+        caa_vectors: dict[int, tuple[list[float], float]] | None = None,
+        layer_indices: list[int] | None = None,
+        return_source: Literal[False] = False,
+    ) -> tuple[list[float], float, list[int]]: ...
+
+    @overload
+    def synthesize_steering_vector(
+        self,
+        packet: Any,
+        *,
+        gate_strength: float = 0.7,
+        target_dim: int | None = None,
+        target_model: str,
+        tiered_store: Any = None,
+        caa_vectors: dict[int, tuple[list[float], float]] | None = None,
+        layer_indices: list[int] | None = None,
+        return_source: bool = False,
+    ) -> tuple[list[float], float, list[int], str]: ...
+
+    @overload
+    def synthesize_steering_vector(
+        self,
+        packet: Any,
+        *,
+        gate_strength: float = 0.7,
+        target_dim: int | None = None,
+        target_model: str | None = None,
+        tiered_store: Any = None,
+        caa_vectors: dict[int, tuple[list[float], float]] | None = None,
+        layer_indices: list[int] | None = None,
+        return_source: Literal[True],
+    ) -> tuple[list[float], float, list[int], str]: ...
+
+    def synthesize_steering_vector(
+        self,
+        packet: Any,
+        *,
+        gate_strength: float = 0.7,
+        target_dim: int | None = None,
+        target_model: str | None = None,
+        tiered_store: Any = None,
+        caa_vectors: dict[int, tuple[list[float], float]] | None = None,
+        layer_indices: list[int] | None = None,
+        return_source: bool = False,
+    ) -> tuple[list[float], float, list[int]] | tuple[list[float], float, list[int], str]:
+        """Compute steering vector using calibrated projector/CAA (or legacy centroid fallback)."""
+        if target_model is not None:
+            by_layer, scale, layers, source = self.synthesize_steering_vectors_by_layer(
+                packet,
+                gate_strength=gate_strength,
+                target_model=target_model,
+                tiered_store=tiered_store,
+                caa_vectors=caa_vectors,
+                layer_indices=layer_indices,
+            )
+            if not by_layer:
+                return [], 0.0, layers, "none"
+            first_vec = next(iter(by_layer.values()))
+            return first_vec, scale, layers, source
+
+        # Legacy path (target_model is None)
+        layers = list(layer_indices) if layer_indices is not None else list(self.default_layers)
+        centroid = self._compute_packet_centroid(packet)
+        if not centroid:
+            if return_source:
+                return [], 0.0, layers, "none"
+            return [], 0.0, layers
+
         if target_dim is not None and target_dim > 0 and target_dim != len(centroid):
             projected = [0.0] * target_dim
             src_len = len(centroid)
@@ -98,7 +654,9 @@ class ActivationSteeringEngine:
             centroid = projected
 
         scale = round(min(1.5, 0.45 * gate_strength), 4)
-        return centroid, scale, list(self.default_layers)
+        if return_source:
+            return centroid, scale, layers, "legacy_centroid"
+        return centroid, scale, layers
 
     @staticmethod
     def _resolve_model_layers(model: Any) -> list[Any]:
@@ -118,70 +676,121 @@ class ActivationSteeringEngine:
                 return list(curr)
         return []
 
+    @staticmethod
+    def _ensure_persistent_hooks(model: Any, target_indices: frozenset[int]) -> None:
+        """Install persistent ContextVar-driven hooks at most once per (model, layer_idx)."""
+        layers = ActivationSteeringEngine._resolve_model_layers(model)
+        if not layers:
+            return
+
+        with _HOOK_LOCK:
+            installed = _INSTALLED_HOOKS.get(model)
+            if installed is None:
+                installed = set()
+                _INSTALLED_HOOKS[model] = installed
+
+            for idx in sorted(target_indices):
+                if idx in installed or not (0 <= idx < len(layers)):
+                    continue
+                layer_mod = layers[idx]
+                if not hasattr(layer_mod, "register_forward_hook"):
+                    continue
+
+                def _make_hook(l_idx: int) -> Any:
+                    def _hook(_module: Any, _inputs: Any, output: Any) -> Any:
+                        active = _ACTIVE_STEERING_VAR.get()
+                        if active is None or l_idx not in active.target_layers:
+                            return output
+                        try:
+                            import torch
+
+                            hidden = output[0] if isinstance(output, tuple) else output
+                            if not isinstance(hidden, torch.Tensor) or hidden.ndim < 2:
+                                return output
+
+                            d_model = int(hidden.shape[-1])
+                            steer_t = _get_or_build_steer_tensor(
+                                active, l_idx, d_model, hidden.dtype, hidden.device
+                            )
+                            if steer_t is None:
+                                return output
+
+                            if hidden.ndim == 3 and hidden.shape[1] > 1:
+                                if active.last_token_only_prefill:
+                                    delta = active.scale * steer_t
+                                    last_tok = hidden[:, -1:, :] + delta
+                                    steered = torch.cat([hidden[:, :-1, :], last_tok], dim=1)
+                                else:
+                                    steered = hidden + (active.scale * steer_t)
+                            else:
+                                if active.step_idx >= 24:
+                                    eff_scale = 0.0
+                                else:
+                                    eff_scale = active.scale * (active.decay_gamma**active.step_idx)
+                                steered = hidden + (eff_scale * steer_t)
+                                if l_idx == active.max_layer:
+                                    active.step_idx += 1
+
+                            if isinstance(output, tuple):
+                                return (steered, *output[1:])
+                            return steered
+                        except Exception:
+                            return output
+
+                    return _hook
+
+                layer_mod.register_forward_hook(_make_hook(idx))
+                installed.add(idx)
+
     @contextlib.contextmanager
     def steer_model(
         self,
         model: Any,
-        steering_vector: list[float],
+        steering_vector: list[float] | dict[int, list[float]],
         *,
         scale: float = 0.3,
         layer_indices: list[int] | None = None,
+        decay_gamma: float = 0.85,
+        last_token_only_prefill: bool = False,
     ) -> Iterator[None]:
-        """Context manager attaching concurrency-safe residual-stream forward hooks to a PyTorch model."""
+        """Context manager activating coroutine-local steering over persistent model hooks."""
         if not steering_vector or scale <= 0.0 or model is None:
             yield
             return
 
-        target_indices = frozenset(layer_indices or self.default_layers)
+        if isinstance(steering_vector, dict):
+            if not steering_vector:
+                yield
+                return
+            target_indices = frozenset(
+                int(k) for k in (layer_indices if layer_indices is not None else steering_vector)
+            )
+            vectors_by_layer = {int(k): list(v) for k, v in steering_vector.items() if v}
+            if not vectors_by_layer:
+                yield
+                return
+        else:
+            target_indices = frozenset(
+                int(i)
+                for i in (layer_indices if layer_indices is not None else self.default_layers)
+            )
+            vectors_by_layer = {idx: list(steering_vector) for idx in target_indices}
+
+        if not target_indices:
+            yield
+            return
+
+        self._ensure_persistent_hooks(model, target_indices)
         state = ActiveSteeringState(
-            steering_vector=steering_vector,
             scale=scale,
             target_layers=target_indices,
+            vectors_by_layer=vectors_by_layer,
+            max_layer=max(target_indices),
+            decay_gamma=decay_gamma,
+            last_token_only_prefill=last_token_only_prefill,
         )
         token = _ACTIVE_STEERING_VAR.set(state)
-        handles: list[Any] = []
-
         try:
-            layers = self._resolve_model_layers(model)
-            for idx in target_indices:
-                if 0 <= idx < len(layers) and hasattr(layers[idx], "register_forward_hook"):
-                    layer_idx = idx
-
-                    def _make_hook(l_idx: int):
-                        def _hook(_module: Any, _inputs: Any, output: Any) -> Any:
-                            active = _ACTIVE_STEERING_VAR.get()
-                            if active is None or l_idx not in active.target_layers:
-                                return output
-                            try:
-                                import torch
-
-                                hidden = output[0] if isinstance(output, tuple) else output
-                                if not isinstance(hidden, torch.Tensor):
-                                    return output
-                                d_model = hidden.shape[-1]
-                                raw_vec = active.steering_vector
-                                if len(raw_vec) != d_model:
-                                    # Deterministic tile/truncate to match model hidden size
-                                    tiled = [raw_vec[i % len(raw_vec)] for i in range(d_model)]
-                                else:
-                                    tiled = raw_vec
-                                steer_t = torch.tensor(
-                                    tiled, dtype=hidden.dtype, device=hidden.device
-                                )
-                                steer_t = steer_t / (steer_t.norm() + 1e-8)
-                                steered = hidden + (active.scale * steer_t)
-                                if isinstance(output, tuple):
-                                    return (steered, *output[1:])
-                                return steered
-                            except Exception:
-                                return output
-
-                        return _hook
-
-                    handles.append(layers[idx].register_forward_hook(_make_hook(layer_idx)))
             yield
         finally:
-            for h in handles:
-                with contextlib.suppress(Exception):
-                    h.remove()
             _ACTIVE_STEERING_VAR.reset(token)

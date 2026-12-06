@@ -49,6 +49,9 @@ MEMORY_TOOLS = [
                             "preference",
                             "constraint",
                             "hypothesis",
+                            "state_transition",
+                            "gotcha",
+                            "procedure",
                         ],
                     },
                 },
@@ -65,6 +68,18 @@ MEMORY_TOOLS = [
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_simulate",
+            "description": "Run forward preplay / counterfactual simulation against stored constraints.",
+            "parameters": {
+                "type": "object",
+                "properties": {"scenario": {"type": "string"}},
+                "required": ["scenario"],
             },
         },
     },
@@ -106,8 +121,25 @@ class MemoryEnabledAssistant:
             return json.dumps({"success": response.success, "memory_id": str(response.memory_id)})
 
         if name == "memory_read":
-            read_resp = self.memory.read(payload["query"], response_format="llm_context")
-            return read_resp.context or "No relevant memory found."
+            read_resp = self.memory.read(
+                payload["query"],
+                response_format="llm_context",
+                fast_mode=True,
+            )
+            constraints = read_resp.format_invariant_constraints()
+            parts = [part for part in (constraints, read_resp.context) if part and part.strip()]
+            return "\n\n".join(parts) if parts else "No relevant memory found."
+
+        if name == "memory_simulate":
+            sim = self.memory.simulate(payload["scenario"])
+            return json.dumps(
+                {
+                    "compatible": sim.compatible,
+                    "risk_score": sim.risk_score,
+                    "violated_constraints": sim.violated_constraints,
+                    "recommended_adjustment": sim.recommended_adjustment,
+                }
+            )
 
         return json.dumps({"error": f"Unknown tool: {name}"})
 

@@ -19,7 +19,7 @@ from cml.exceptions import (
     TimeoutError,
     ValidationError,
 )
-from cml.integrations import CMLOpenAIHelper
+from cml.integrations import AsyncCMLIntrinsicClient, CMLIntrinsicClient, CMLOpenAIHelper
 from cml.models import (
     FeedbackResponse,
     HealthResponse,
@@ -38,6 +38,7 @@ from cml.models import (
 from cml.utils.logging import configure_logging
 
 __all__ = [
+    "AsyncCMLIntrinsicClient",
     "AsyncCognitiveMemoryLayer",
     "AsyncNamespacedClient",
     "AuthenticationError",
@@ -45,6 +46,7 @@ __all__ = [
     "CMLConfig",
     "CMLConnectionError",
     "CMLError",
+    "CMLIntrinsicClient",
     "CMLOpenAIHelper",
     "CMLTimeoutError",
     "CognitiveMemoryLayer",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import sys
 from pathlib import Path
@@ -244,3 +245,53 @@ def test_repo_examples_have_metadata_and_unique_names() -> None:
         example.name for example in discovered
     }
     assert all(example.summary is not None for example in discovered)
+
+
+def test_repo_discovers_all_expected_examples() -> None:
+    expected_names = {
+        "quickstart",
+        "basic_usage",
+        "async_example",
+        "embedded_mode",
+        "agent_integration",
+        "bulk_ingestion",
+        "session_scope",
+        "admin_dashboard",
+        "chat_with_memory",
+        "openai_tool_calling",
+        "anthropic_tool_calling",
+        "langchain_integration",
+        "api_direct_minimal",
+        "standalone_demo",
+        "streamlit_app",
+        "api_curl_examples",
+        "temporal_fidelity",
+        "active_cml_multimodel",
+    }
+    discovered = RUN_EXAMPLES.discover_examples()
+    discovered_names = {example.name for example in discovered}
+    assert discovered_names == expected_names
+
+
+def test_all_python_examples_parse_and_define_main() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    example_dirs = (
+        repo_root / "examples",
+        repo_root / "packages" / "py-cml" / "examples",
+    )
+    python_files = [
+        path
+        for example_dir in example_dirs
+        for path in sorted(example_dir.glob("*.py"))
+        if not path.name.startswith("_")
+    ]
+    assert python_files
+    for path in python_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        if path.name == "streamlit_app.py":
+            continue
+        has_main = any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "main"
+            for node in tree.body
+        )
+        assert has_main, f"{path} must define a top-level main() function"

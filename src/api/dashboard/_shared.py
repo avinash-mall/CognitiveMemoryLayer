@@ -5,7 +5,7 @@ import os
 import structlog
 from fastapi import Request
 
-from ...core.config import FeatureFlags
+from ...core.config import FeatureFlags, IntrinsicSettings
 from ...storage.connection import DatabaseManager
 from ..schemas import (
     BulkActionRequest,
@@ -22,6 +22,7 @@ from ..schemas import (
     DashboardForgettingPreviewItem,
     DashboardForgettingPreviewRequest,
     DashboardForgettingPreviewResponse,
+    DashboardIntrinsicOverviewResponse,
     DashboardJobItem,
     DashboardJobsResponse,
     DashboardLabileResponse,
@@ -92,6 +93,7 @@ __all__ = [
     "DashboardForgettingPreviewItem",
     "DashboardForgettingPreviewRequest",
     "DashboardForgettingPreviewResponse",
+    "DashboardIntrinsicOverviewResponse",
     "DashboardJobItem",
     "DashboardJobsResponse",
     "DashboardLabileResponse",
@@ -196,6 +198,7 @@ _EDITABLE_SETTINGS = frozenset(
         "performance.gate_executor_workers",
         "perirhinal_media_root",
         *(f"features.{fk}" for fk in FeatureFlags.model_fields),
+        *(f"intrinsic.{ik}" for ik in IntrinsicSettings.model_fields),
     }
 )
 
@@ -255,6 +258,8 @@ _CONFIG_KEY_TO_ENV: dict[str, str] = {
 }
 for _fk in FeatureFlags.model_fields:
     _CONFIG_KEY_TO_ENV[f"features.{_fk}"] = f"FEATURES__{_fk.upper()}"
+for _ik in IntrinsicSettings.model_fields:
+    _CONFIG_KEY_TO_ENV[f"intrinsic.{_ik}"] = f"INTRINSIC__{_ik.upper()}"
 _CONFIG_KEY_TO_ENV["perirhinal_media_root"] = "FEATURES__PERIRHINAL_MEDIA_ROOT"
 
 # Fields whose values must be masked in the config output.

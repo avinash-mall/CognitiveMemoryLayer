@@ -6,14 +6,15 @@ An [OpenClaw](https://openclaw.ai/) skill that gives your personal AI assistant 
 
 OpenClaw has built-in memory, but CML adds a richer layer:
 
-| Feature | OpenClaw Built-in | CML |
-|---------|------------------|-----|
-| Memory types | General notes | Typed: facts, preferences, constraints, episodes, hypotheses |
-| Knowledge graph | No | Yes -- entities and relationships in Neo4j |
-| Consolidation | No | Automatic: merges, deduplicates, and strengthens memories |
+| Feature | OpenClaw Built-in | CML v3.2 |
+|---------|------------------|----------|
+| Memory types | General notes | 17 typed memory profiles including `semantic_fact`, `preference`, `constraint`, `episodic_event`, `hypothesis`, `state_transition`, `gotcha`, and `procedure` |
+| Knowledge graph | No | Yes -- entities, relations, and Cortical Hypergraph in Neo4j |
+| Consolidation | No | Automatic + Windowed Micro-Sleep consolidation (`/consolidate_windowed`): merges, deduplicates, and strengthens memories |
+| Pre-action & learning | No | Forward Preplay (`/simulate`) and Dopaminergic RPE outcome feedback (`/feedback`) |
 | Forgetting | Manual only | Biologically-inspired decay with configurable policies |
-| Multi-agent | Per-agent | Shared across agents via tenant partitioning |
-| Search | Keyword | Semantic (embedding-based) + knowledge graph |
+| Multi-agent | Per-agent | Partitioned across agents via `namespace` (or admin-only `X-Tenant-ID`) |
+| Search | Keyword | 4-pathway hybrid retrieval (Dense + BM25 + Cortical Hypergraph PPR + `<250ms` `fast_mode`) |
 
 CML acts as a structured memory backend that any OpenClaw agent can use alongside or instead of the default memory system.
 
@@ -26,12 +27,12 @@ CML acts as a structured memory backend that any OpenClaw agent can use alongsid
    git clone https://github.com/avinash-mall/CognitiveMemoryLayer.git
    cd CognitiveMemoryLayer
 
-   # Copy and configure environment
-   cp .env.example .env
-   # Edit .env -- set AUTH__API_KEY, LLM_INTERNAL__MODEL, EMBEDDING_INTERNAL__MODEL, etc.
+   # Copy and configure environment (local nomic-embed-text-v2-moe embeddings by default)
+   cp .env.minimal .env
+   # Edit .env as needed -- set AUTH__API_KEY, LLM_INTERNAL__MODEL, etc.
 
-   # Start all services
-   docker compose -f docker/docker-compose.yml up -d
+   # Start API and backing services
+   ./docker/up.sh up -d api
    ```
 3. **CML API key** -- the `AUTH__API_KEY` value from your `.env` file
 

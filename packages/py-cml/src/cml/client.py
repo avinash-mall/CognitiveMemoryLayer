@@ -17,6 +17,7 @@ from cml.models import (
     DashboardComponentsResponse,
     DashboardConfigResponse,
     DashboardFactListResponse,
+    DashboardIntrinsicOverviewResponse,
     DashboardJobsResponse,
     DashboardLabileResponse,
     DashboardMemoryDetail,
@@ -34,6 +35,8 @@ from cml.models import (
     GraphSearchResponse,
     GraphStatsResponse,
     HealthResponse,
+    IntrinsicCalibrateResponse,
+    IntrinsicGenerateResponse,
     MemoryItem,
     MemoryType,
     ReadResponse,
@@ -183,6 +186,7 @@ class CognitiveMemoryLayer:
         user_timezone: str | None = None,
         namespace: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> ReadResponse:
         """Retrieve memories by query."""
         body = ep.build_read_body(
@@ -196,6 +200,7 @@ class CognitiveMemoryLayer:
             user_timezone=user_timezone,
             namespace=namespace,
             fast_mode=fast_mode,
+            target_model=target_model,
         )
         return ReadResponse(**self._transport.request("POST", "/memory/read", json=body))
 
@@ -212,6 +217,7 @@ class CognitiveMemoryLayer:
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> ReadResponse:
         """Retrieve memories scoped to a specific session id."""
         body = ep.build_read_body(
@@ -224,6 +230,7 @@ class CognitiveMemoryLayer:
             response_format=response_format,
             user_timezone=user_timezone,
             fast_mode=fast_mode,
+            target_model=target_model,
         )
         return ReadResponse(
             **self._transport.request("POST", f"/session/{session_id}/read", json=body)
@@ -241,6 +248,7 @@ class CognitiveMemoryLayer:
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> ReadResponse:
         """Read with graceful degradation on connection/timeout failure."""
         try:
@@ -254,6 +262,7 @@ class CognitiveMemoryLayer:
                 response_format=response_format,
                 user_timezone=user_timezone,
                 fast_mode=fast_mode,
+                target_model=target_model,
             )
         except ConnectionError:
             logger.warning("CML server unreachable, returning empty context", exc_info=False)
@@ -273,6 +282,7 @@ class CognitiveMemoryLayer:
         until: datetime | None = None,
         user_timezone: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> Iterator[MemoryItem]:
         """Stream memories incrementally via Server-Sent Events (SSE)."""
         body = ep.build_read_stream_body(
@@ -284,6 +294,7 @@ class CognitiveMemoryLayer:
             until=until,
             user_timezone=user_timezone,
             fast_mode=fast_mode,
+            target_model=target_model,
         )
         for data in self._transport.stream_sse("/memory/read/stream", json_body=body):
             yield MemoryItem(**data)
@@ -297,6 +308,7 @@ class CognitiveMemoryLayer:
         max_context_tokens: int = 1500,
         timestamp: datetime | None = None,
         user_timezone: str | None = None,
+        target_model: str | None = None,
     ) -> TurnResponse:
         """Process a conversational turn (retrieve + store in one call)."""
         body = ep.build_turn_body(
@@ -306,6 +318,7 @@ class CognitiveMemoryLayer:
             max_context_tokens=max_context_tokens,
             timestamp=timestamp,
             user_timezone=user_timezone,
+            target_model=target_model,
         )
         return TurnResponse(**self._transport.request("POST", "/memory/turn", json=body))
 
@@ -395,6 +408,7 @@ class CognitiveMemoryLayer:
         user_timezone: str | None = None,
         namespace: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> str:
         """Retrieve memories formatted as an LLM context string."""
         return self.read(
@@ -408,6 +422,7 @@ class CognitiveMemoryLayer:
             namespace=namespace,
             response_format="llm_context",
             fast_mode=fast_mode,
+            target_model=target_model,
         ).context
 
     def remember(
@@ -451,6 +466,7 @@ class CognitiveMemoryLayer:
         user_timezone: str | None = None,
         namespace: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> ReadResponse:
         """Alias for read(): retrieve memories by query."""
         return self.read(
@@ -464,6 +480,7 @@ class CognitiveMemoryLayer:
             user_timezone=user_timezone,
             namespace=namespace,
             fast_mode=fast_mode,
+            target_model=target_model,
         )
 
     # ---- Whole-Brain v3.0 operations ----
@@ -522,6 +539,64 @@ class CognitiveMemoryLayer:
             scenario, max_results=max_results, context_filter=context_filter
         )
         return SimulateResponse(**self._transport.request("POST", "/memory/simulate", json=body))
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        query: str | None = None,
+        target_model: str | None = None,
+        provider: Literal[
+            "auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"
+        ] = "auto",
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        session_id: str | None = None,
+        namespace: str | None = None,
+        max_results: int = 10,
+        max_new_tokens: int = 256,
+        temperature: float = 0.2,
+        fast_mode: bool = False,
+        store_turn: bool = False,
+    ) -> IntrinsicGenerateResponse:
+        """Retrieve memories, synthesize ActiveCML intrinsic spec, and generate a grounded response."""
+        body = ep.build_intrinsic_generate_body(
+            prompt,
+            query=query,
+            target_model=target_model,
+            provider=provider,
+            system_prompt=system_prompt,
+            session_id=session_id,
+            namespace=namespace,
+            max_results=max_results,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            fast_mode=fast_mode,
+            store_turn=store_turn,
+        )
+        return IntrinsicGenerateResponse(
+            **self._transport.request("POST", "/memory/generate", json=body)
+        )
+
+    def calibrate_intrinsic(
+        self,
+        model_id: str,
+        *,
+        embeddings: list[list[float]] | None = None,
+        hidden_by_layer: dict[str, list[list[float]]] | dict[int, list[list[float]]] | None = None,
+        rank: int = 32,
+        reg: float = 1.0,
+    ) -> IntrinsicCalibrateResponse:
+        """Calibrate a CrossSpaceProjector for a target model."""
+        body = ep.build_intrinsic_calibrate_body(
+            model_id,
+            embeddings=embeddings,
+            hidden_by_layer=hidden_by_layer,
+            rank=rank,
+            reg=reg,
+        )
+        return IntrinsicCalibrateResponse(
+            **self._transport.request("POST", "/memory/intrinsic/calibrate", json=body)
+        )
 
     # ---- Admin & Dashboard operations ----
 
@@ -640,11 +715,16 @@ class CognitiveMemoryLayer:
         max_results: int = 10,
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> list[ReadResponse]:
         """Execute multiple read queries sequentially."""
         return [
             self.read(
-                q, max_results=max_results, response_format=response_format, fast_mode=fast_mode
+                q,
+                max_results=max_results,
+                response_format=response_format,
+                fast_mode=fast_mode,
+                target_model=target_model,
             )
             for q in queries
         ]
@@ -675,6 +755,12 @@ class CognitiveMemoryLayer:
             use_admin_key=True,
         )
         return DashboardOverview(**data)
+
+    def dashboard_intrinsic_overview(self) -> DashboardIntrinsicOverviewResponse:
+        """Get admin overview of Multi-Model ActiveCML intrinsic runtime, projectors, and caches."""
+        return DashboardIntrinsicOverviewResponse(
+            **self._transport.request("GET", "/dashboard/intrinsic/overview", use_admin_key=True)
+        )
 
     def dashboard_memories(
         self,
@@ -1023,6 +1109,7 @@ class SessionScope:
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> ReadResponse:
         return self._parent._read_session(
             self.session_id,
@@ -1035,6 +1122,7 @@ class SessionScope:
             response_format=response_format,
             user_timezone=user_timezone,
             fast_mode=fast_mode,
+            target_model=target_model,
         )
 
     def turn(
@@ -1045,6 +1133,7 @@ class SessionScope:
         max_context_tokens: int = 1500,
         timestamp: datetime | None = None,
         user_timezone: str | None = None,
+        target_model: str | None = None,
     ) -> TurnResponse:
         return self._parent.turn(
             user_message,
@@ -1053,6 +1142,7 @@ class SessionScope:
             max_context_tokens=max_context_tokens,
             timestamp=timestamp,
             user_timezone=user_timezone,
+            target_model=target_model,
         )
 
     def remember(
@@ -1228,6 +1318,14 @@ class NamespacedClient:
     def simulate(self, scenario: str, **kwargs: Any) -> SimulateResponse:
         return self._parent.simulate(scenario, **kwargs)
 
+    def generate(self, prompt: str, **kwargs: Any) -> IntrinsicGenerateResponse:
+        if kwargs.get("namespace") is None:
+            kwargs["namespace"] = self._namespace
+        return self._parent.generate(prompt, **kwargs)
+
+    def calibrate_intrinsic(self, model_id: str, **kwargs: Any) -> IntrinsicCalibrateResponse:
+        return self._parent.calibrate_intrinsic(model_id, **kwargs)
+
     def consolidate(self, **kwargs: Any) -> dict[str, Any]:
         return self._parent.consolidate(**kwargs)
 
@@ -1252,6 +1350,9 @@ class NamespacedClient:
 
     def dashboard_overview(self, *, tenant_id: str | None = None) -> DashboardOverview:
         return self._parent.dashboard_overview(tenant_id=tenant_id)
+
+    def dashboard_intrinsic_overview(self) -> DashboardIntrinsicOverviewResponse:
+        return self._parent.dashboard_intrinsic_overview()
 
     def dashboard_memories(self, **kwargs: Any) -> DashboardMemoryListResponse:
         return self._parent.dashboard_memories(**kwargs)

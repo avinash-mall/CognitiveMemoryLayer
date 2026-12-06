@@ -502,6 +502,10 @@ class ProcessTurnRequest(BaseModel):
     user_timezone: str | None = (
         None  # IANA timezone for retrieval "today"/"yesterday" (e.g. "America/New_York")
     )
+    target_model: str | None = Field(
+        default=None,
+        description="Optional target LLM model ID for ActiveCML intrinsic memory synthesis.",
+    )
 
 
 class ProcessTurnResponse(BaseModel):
@@ -511,6 +515,7 @@ class ProcessTurnResponse(BaseModel):
     memories_retrieved: int
     memories_stored: int
     reconsolidation_applied: bool = False
+    intrinsic_injection: dict[str, Any] | None = None
 
 
 class UpdateMemoryRequest(BaseModel):
@@ -595,6 +600,10 @@ class ReadMemoryRequest(BaseModel):
     )
     namespace: str | None = None
     fast_mode: bool = False
+    target_model: str | None = Field(
+        default=None,
+        description="Optional target LLM model ID (e.g. 'Qwen/Qwen3.5-9B', 'gpt-4o', 'claude-sonnet-4-5') for model-specific ActiveCML intrinsic memory synthesis.",
+    )
 
 
 class FactItem(BaseModel):
@@ -725,3 +734,71 @@ class WriteBatchResponse(BaseModel):
     message: str = ""
     eval_outcomes: dict[str, int] | None = None
     eval_details: list[dict[str, Any]] | None = None
+
+
+# --- CML v3.2 Multi-Model ActiveCML Contracts ---
+
+
+class IntrinsicGenerateRequest(BaseModel):
+    """Request for ActiveCML intrinsic memory-augmented LLM generation."""
+
+    prompt: str = Field(..., min_length=1, max_length=100_000)
+    query: str | None = None
+    target_model: str | None = None
+    provider: Literal["auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"] = "auto"
+    system_prompt: str = "You are a helpful assistant with persistent memory."
+    session_id: str | None = None
+    namespace: str | None = None
+    max_results: int = Field(default=10, ge=1, le=50)
+    max_new_tokens: int = Field(default=256, ge=1, le=4096)
+    temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    fast_mode: bool = False
+    store_turn: bool = False
+
+
+class IntrinsicGenerateResponse(BaseModel):
+    """Response from ActiveCML intrinsic memory-augmented generation."""
+
+    text: str
+    target_model: str
+    provider_used: str
+    memories_retrieved: int = 0
+    selected_depths: list[str] = Field(default_factory=list)
+    applied_mechanisms: list[str] = Field(default_factory=list)
+    intrinsic_injection: dict[str, Any] | None = None
+    elapsed_ms: float = 0.0
+
+
+class IntrinsicCalibrateRequest(BaseModel):
+    """Request to calibrate a CrossSpaceProjector for a target LLM."""
+
+    model_id: str = Field(..., min_length=1)
+    embeddings: list[list[float]] | None = None
+    hidden_by_layer: dict[str, list[list[float]]] | None = None
+    rank: int = Field(default=32, ge=1, le=256)
+    reg: float = Field(default=1.0, gt=0.0)
+
+
+class IntrinsicCalibrateResponse(BaseModel):
+    """Response from CrossSpaceProjector calibration."""
+
+    success: bool
+    model_id: str
+    embed_dim: int
+    hidden_dim: int
+    layers_calibrated: list[int] = Field(default_factory=list)
+    rank: int
+    message: str = ""
+
+
+class DashboardIntrinsicOverviewResponse(BaseModel):
+    """Admin dashboard overview of Multi-Model ActiveCML subsystem state."""
+
+    enabled: bool
+    default_target_model: str | None = None
+    vram_guardrail_allow_hf_load: bool = False
+    registered_hf_models: list[str] = Field(default_factory=list)
+    calibrated_projectors: list[str] = Field(default_factory=list)
+    domain_lora_adapters: dict[str, str] = Field(default_factory=dict)
+    cache_stats: dict[str, Any] = Field(default_factory=dict)
+    supported_families: list[str] = Field(default_factory=list)

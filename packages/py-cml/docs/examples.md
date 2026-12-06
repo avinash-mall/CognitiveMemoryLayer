@@ -20,14 +20,14 @@ Interactive examples support unattended runs through `CML_EXAMPLE_NON_INTERACTIV
 
 | File | What it demonstrates |
 |------|----------------------|
-| [examples/quickstart.py](../../../examples/quickstart.py) | Minimal sync write/read/stream/context example |
-| [examples/basic_usage.py](../../../examples/basic_usage.py) | Typed writes plus update, stats, and forget |
-| [examples/async_example.py](../../../examples/async_example.py) | `AsyncCognitiveMemoryLayer`, `batch_read`, and SSE streaming |
-| [examples/embedded_mode.py](../../../examples/embedded_mode.py) | In-process embedded mode with in-memory and file-backed storage |
-| [examples/agent_integration.py](../../../examples/agent_integration.py) | Agent loop with graceful `read_safe()` retrieval |
-| [examples/bulk_ingestion.py](../../../examples/bulk_ingestion.py) | Semaphore-limited concurrent ingestion |
-| [examples/session_scope.py](../../../examples/session_scope.py) | SessionScope write/read/turn plus `get_session_context()` |
-| [packages/py-cml/examples/temporal_fidelity.py](../examples/temporal_fidelity.py) | Historical timestamps and temporal replay |
+| [examples/quickstart.py](../../../examples/quickstart.py) | Minimal sync write, `fast_mode=True` read, stream, and context example |
+| [examples/basic_usage.py](../../../examples/basic_usage.py) | Typed writes (`MemoryType.STATE_TRANSITION`, `MemoryType.GOTCHA`), `format_invariant_constraints()`, update, stats, and forget |
+| [examples/async_example.py](../../../examples/async_example.py) | `AsyncCognitiveMemoryLayer`, `write_batch` with `WriteBatchTurn`, `batch_read`, `fast_mode=True`, and SSE streaming |
+| [examples/embedded_mode.py](../../../examples/embedded_mode.py) | Zero-server SQLite embedded parity (`write_batch`, `consolidate_windowed`, `simulate`, `feedback`) |
+| [examples/agent_integration.py](../../../examples/agent_integration.py) | Agent loop with `read_safe()`, Whole-Brain `simulate()` / `feedback()` / `consolidate_windowed()` |
+| [examples/bulk_ingestion.py](../../../examples/bulk_ingestion.py) | High-throughput `write_batch` with `WriteBatchTurn` and semaphore-limited concurrent ingestion |
+| [examples/session_scope.py](../../../examples/session_scope.py) | `SessionScope` write/read/turn plus `get_session_context()` |
+| [packages/py-cml/examples/temporal_fidelity.py](../examples/temporal_fidelity.py) | Historical timestamps (`write_batch` + `WriteBatchTurn`), `since`/`until` filtering, and temporal replay |
 
 ## Admin, Direct API, and UI Examples
 
@@ -35,9 +35,9 @@ Interactive examples support unattended runs through `CML_EXAMPLE_NON_INTERACTIV
 |------|----------------------|
 | [examples/admin_dashboard.py](../../../examples/admin_dashboard.py) | Read-only dashboard/admin helpers such as overview, facts, retrieval test, and jobs |
 | [examples/api_direct_minimal.py](../../../examples/api_direct_minimal.py) | Minimal `httpx` usage without the SDK |
-| [examples/standalone_demo.py](../../../examples/standalone_demo.py) | Broader direct HTTP walkthrough |
-| [examples/api_curl_examples.sh](../../../examples/api_curl_examples.sh) | Shell `curl` equivalents for core routes |
-| [examples/streamlit_app.py](../../../examples/streamlit_app.py) | Streamlit UI for chat, retrieval, sessions, and optional admin inspection |
+| [examples/standalone_demo.py](../../../examples/standalone_demo.py) | Broader direct HTTP walkthrough including v3.2 Whole-Brain routes |
+| [examples/api_curl_examples.sh](../../../examples/api_curl_examples.sh) | Shell `curl` equivalents for core and Whole-Brain routes |
+| [examples/streamlit_app.py](../../../examples/streamlit_app.py) | Streamlit UI for chat, retrieval, sessions, Whole-Brain (`simulate`/`feedback`/`consolidate_windowed`), and Admin tabs |
 
 ## LLM Integration Examples
 
@@ -61,6 +61,8 @@ python scripts/run_examples.py --kind streamlit --all
 
 ## Notes
 
+- `read(..., fast_mode=True)` runs low-latency System-1 retrieval across both server and embedded clients.
 - `read(..., user_timezone="America/New_York")` and `turn(..., user_timezone="America/New_York")` are demonstrated in the session-scoped example.
-- `timestamp=` for historical replay is demonstrated in the temporal fidelity example.
+- `timestamp=` on `write()`, `turn()`, and `WriteBatchTurn` plus `since=`/`until=` read filters are demonstrated in `temporal_fidelity.py`.
+- Whole-Brain v3.2 methods (`consolidate_windowed()`, `simulate()`, `feedback()`) work identically in server mode and `EmbeddedCognitiveMemoryLayer`.
 - Admin helpers require `CML_ADMIN_API_KEY`.

@@ -5,7 +5,7 @@ Makes memory recall unconscious, like human association.
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..core.schemas import MemoryPacket, RetrievedMemory
 
@@ -21,6 +21,7 @@ class SeamlessTurnResult:
     injected_memories: list[RetrievedMemory]
     stored_count: int
     reconsolidation_applied: bool
+    intrinsic_injection: dict[str, Any] | None = None
 
 
 class SeamlessMemoryProvider:
@@ -50,6 +51,7 @@ class SeamlessMemoryProvider:
         turn_id: str | None = None,
         timestamp: datetime | None = None,
         user_timezone: str | None = None,
+        target_model: str | None = None,
     ) -> SeamlessTurnResult:
         """
         Process a conversation turn:
@@ -58,12 +60,22 @@ class SeamlessMemoryProvider:
         3. Run reconsolidation if assistant responded
         """
         # Step 1: Retrieve relevant context BEFORE response (always sync)
-        memory_context, injected_memories = await self._retrieve_context(
+        retrieve_kwargs: dict[str, Any] = {
+            "user_timezone": user_timezone,
+            "session_id": session_id,
+        }
+        if target_model is not None:
+            retrieve_kwargs["target_model"] = target_model
+        retrieve_res = await self._retrieve_context(
             tenant_id,
             user_message,
-            user_timezone=user_timezone,
-            session_id=session_id,
+            **retrieve_kwargs,
         )
+        if len(retrieve_res) == 3:
+            memory_context, injected_memories, intrinsic_injection = retrieve_res
+        else:
+            memory_context, injected_memories = retrieve_res
+            intrinsic_injection = None
 
         stored_count = 0
         reconsolidation_applied = False
@@ -104,6 +116,7 @@ class SeamlessMemoryProvider:
             injected_memories=injected_memories,
             stored_count=stored_count,
             reconsolidation_applied=reconsolidation_applied,
+            intrinsic_injection=intrinsic_injection,
         )
 
     async def _retrieve_context(
@@ -112,9 +125,10 @@ class SeamlessMemoryProvider:
         message: str,
         user_timezone: str | None = None,
         session_id: str | None = None,
-    ) -> tuple[str, list[RetrievedMemory]]:
+        target_model: str | None = None,
+    ) -> tuple[str, list[RetrievedMemory], dict[str, Any] | None]:
         """Retrieve and format memories for injection."""
-        read_kwargs: dict = {
+        read_kwargs: dict[str, Any] = {
             "tenant_id": tenant_id,
             "query": message,
             "max_results": 10,
@@ -122,11 +136,16 @@ class SeamlessMemoryProvider:
         }
         if session_id is not None:
             read_kwargs["working_memory_scope_id"] = session_id
+        if target_model is not None:
+            read_kwargs["target_model"] = target_model
         packet = await self.orchestrator.read(**read_kwargs)
         # Filter by relevance and format for LLM
         filtered = [m for m in packet.all_memories if m.relevance_score >= self.relevance_threshold]
         context_str = self._format_for_injection(packet, filtered)
-        return context_str, filtered
+        intrinsic_injection = (getattr(packet, "retrieval_meta", None) or {}).get(
+            "intrinsic_injection"
+        )
+        return context_str, filtered, intrinsic_injection
 
     def _format_for_injection(
         self,

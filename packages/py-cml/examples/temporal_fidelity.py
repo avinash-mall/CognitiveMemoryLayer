@@ -1,4 +1,4 @@
-"""Historical timestamp example for the py-cml client."""
+"""Historical timestamp and bi-temporal state-shift example for the py-cml client."""
 
 from __future__ import annotations
 
@@ -13,12 +13,12 @@ if str(EXAMPLES_ROOT) not in sys.path:
 
 from _shared import build_cml_config, explain_connection_failure, print_header  # noqa: E402
 
-from cml import CognitiveMemoryLayer  # noqa: E402
+from cml import CognitiveMemoryLayer, MemoryType, WriteBatchTurn  # noqa: E402
 
 EXAMPLE_META = {
     "name": "temporal_fidelity",
     "kind": "python",
-    "summary": "Historical timestamp example for replay and temporal reasoning.",
+    "summary": "Historical timestamps, bi-temporal STATE_TRANSITION batching, and date-bounded reads.",
     "requires_api": True,
     "requires_api_key": True,
     "requires_base_url": True,
@@ -35,9 +35,11 @@ def main() -> int:
     print_header("CML Temporal Fidelity")
     try:
         with CognitiveMemoryLayer(config=build_cml_config(timeout=120.0)) as memory:
-            six_months_ago = datetime.now(UTC) - timedelta(days=180)
-            three_months_ago = datetime.now(UTC) - timedelta(days=90)
-            one_month_ago = datetime.now(UTC) - timedelta(days=30)
+            now = datetime.now(UTC)
+            six_months_ago = now - timedelta(days=180)
+            four_months_ago = now - timedelta(days=120)
+            three_months_ago = now - timedelta(days=90)
+            one_month_ago = now - timedelta(days=30)
 
             memory.write(
                 "User used to prefer dark mode in all applications.",
@@ -45,17 +47,25 @@ def main() -> int:
                 session_id="historical-theme",
                 context_tags=["preference", "theme"],
             )
-            memory.write(
-                "User switched to light mode because of eye strain.",
-                timestamp=three_months_ago,
+            batch = memory.write_batch(
+                [
+                    WriteBatchTurn(
+                        content="User switched to light mode because of eye strain.",
+                        memory_type=MemoryType.STATE_TRANSITION,
+                        timestamp=three_months_ago,
+                        context_tags=["preference", "theme", "health"],
+                    )
+                ],
                 session_id="historical-theme",
-                context_tags=["preference", "theme", "health"],
             )
+            print(f"Bi-temporal state shift stored: chunks={batch.chunks_created}")
+
             turn = memory.turn(
                 user_message="What is my preferred theme setting?",
                 assistant_response="You recently prefer light mode because it reduces eye strain.",
                 timestamp=one_month_ago,
                 session_id="historical-theme",
+                user_timezone="America/New_York",
             )
             print(f"Turn stored {turn.memories_stored} memories")
 
@@ -66,10 +76,25 @@ def main() -> int:
             )
             print(f"Current write success={current.success}")
 
-            result = memory.read("theme preference", max_results=5)
-            print(f"\nRetrieved {result.total_count} memories")
-            for item in result.memories:
-                print(f"  - [{item.timestamp.date()}] {item.text}")
+            bounded = memory.read(
+                "theme preference",
+                max_results=5,
+                since=four_months_ago,
+                until=datetime.now(UTC),
+                user_timezone="America/New_York",
+                fast_mode=True,
+            )
+            print(f"\nDate-bounded read retrieved {bounded.total_count} memories")
+            for item in bounded.memories:
+                print(f"  - [{item.timestamp.date()}] ({item.type}) {item.text}")
+
+            full_timeline = memory.read("theme preference", max_results=10, fast_mode=True)
+            print(
+                f"\nFull timeline: {full_timeline.total_count} memories | "
+                f"state_transitions={len(full_timeline.state_transitions)}"
+            )
+            for item in full_timeline.memories:
+                print(f"  - [{item.timestamp.date()}] ({item.type}) {item.text}")
         return 0
     except Exception as exc:
         print(f"Example failed: {exc}")

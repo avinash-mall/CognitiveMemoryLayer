@@ -1,0 +1,457 @@
+{
+  "generated_at_utc": "2026-12-06T15:09:52.662691+00:00",
+  "version": "3.2.0",
+  "subsystem": "Multi-Model ActiveCML (Phases I-1..I-10)",
+  "live_execution": {
+    "mode": "ultra_light_zero_pytorch_postgres_bm25_facts",
+    "torch_imported": false,
+    "peak_rss_mb": 212.6,
+    "basalt_server": {
+      "base_url": "http://127.0.0.1:8000/v1",
+      "model": "qwen4-35b-a3b"
+    },
+    "gpu_vram_mb": {
+      "before_boot": {
+        "used_mb": 15025,
+        "total_mb": 16303
+      },
+      "after_boot": {
+        "used_mb": 15025,
+        "total_mb": 16303
+      },
+      "after_benchmark_run": {
+        "used_mb": 15019,
+        "total_mb": 16303
+      }
+    }
+  },
+  "controlled_4depth_ab": {
+    "prompt_token_reduction_pct": 82.1,
+    "kv_prefix_reuse_3_paraphrases_pct": {
+      "extrinsic_rag": 0.0,
+      "activecml": 100.0
+    },
+    "ca1_false_premise_logit_bias_madrid": -4.08,
+    "knn_lm_target_prob_lift_x": 147.6,
+    "knn_lm_p_rome": {
+      "baseline": 0.00185,
+      "activecml": 0.27337
+    },
+    "controller_median_latency_ms": 0.13,
+    "multi_arch_whitebox_lora_loss": {
+      "Qwen/tiny-qwen2": {
+        "initial": 6.3202,
+        "final": 5.8696
+      },
+      "meta-llama/tiny-llama": {
+        "initial": 6.2843,
+        "final": 5.8925
+      },
+      "openai-community/tiny-gpt2": {
+        "initial": 6.0829,
+        "final": 5.8601
+      }
+    },
+    "cloud_profiles_verified": [
+      "gpt-4o",
+      "claude-sonnet-4-5",
+      "gemini-2.5-flash"
+    ]
+  },
+  "pretrained_whitebox_parity": {
+    "model_id": "HuggingFaceTB/SmolLM2-135M-Instruct",
+    "family": "llama",
+    "layers": 30,
+    "hidden_size": 576,
+    "single_prefix_len": 63,
+    "single_prefix_max_abs_diff": 3.4e-05,
+    "single_prefix_cosine_sim": 0.999999,
+    "multi_chunk_rope_composed_cosine_sim": 0.999843,
+    "multi_chunk_keys_rotated": true,
+    "projector_calibration_s": 3.35,
+    "micro_sleep_lora_loss": {
+      "initial": 4.8043,
+      "final": 2.7368,
+      "steps": 8,
+      "duration_s": 9.27
+    },
+    "basalt_equal_token_ttft_probe": {
+      "cache_n": 120,
+      "cold_prompt_ms": 673.2,
+      "cached_prompt_ms": 29.8,
+      "ttft_speedup_x": 22.6
+    }
+  },
+  "locomo_plus": {
+    "benchmark": "LoCoMo-Plus",
+    "n_samples": 30,
+    "n_conversations": 16,
+    "tenant_prefix": "lp_v31_qwen38",
+    "arms": {
+      "extrinsic_rag": {
+        "total_samples": 30,
+        "valid_samples": 30,
+        "overall_score": 7.5,
+        "overall_accuracy_pct": 25.0,
+        "by_category": {
+          "single-hop": {
+            "count": 4,
+            "score": 1.0,
+            "accuracy_pct": 25.0
+          },
+          "multi-hop": {
+            "count": 4,
+            "score": 1.0,
+            "accuracy_pct": 25.0
+          },
+          "temporal": {
+            "count": 4,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          },
+          "common-sense": {
+            "count": 3,
+            "score": 1.5,
+            "accuracy_pct": 50.0
+          },
+          "adversarial": {
+            "count": 3,
+            "score": 3.0,
+            "accuracy_pct": 100.0
+          },
+          "Cognitive": {
+            "count": 12,
+            "score": 1.0,
+            "accuracy_pct": 8.33
+          }
+        },
+        "cognitive_axes": {
+          "causal": {
+            "count": 3,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          },
+          "state": {
+            "count": 3,
+            "score": 1.0,
+            "accuracy_pct": 33.33
+          },
+          "goal": {
+            "count": 3,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          },
+          "value": {
+            "count": 3,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          }
+        },
+        "telemetry": {
+          "mean_prompt_tokens": 548.6,
+          "total_prompt_tokens": 16459,
+          "mean_completion_tokens": 73.3,
+          "mean_cache_n": 0,
+          "total_cache_n": 0,
+          "kv_cache_hit_ratio": 0.0,
+          "cache_hit_calls": 0,
+          "mean_prompt_ms": 201.7,
+          "median_prompt_ms": 205.9,
+          "mean_wall_ms": 477.4,
+          "ttft_speedup_vs_extrinsic_x": 1.0,
+          "prompt_token_savings_vs_extrinsic_pct": 0.0
+        }
+      },
+      "activecml_apc_prefix": {
+        "total_samples": 30,
+        "valid_samples": 30,
+        "overall_score": 15.0,
+        "overall_accuracy_pct": 50.0,
+        "by_category": {
+          "single-hop": {
+            "count": 4,
+            "score": 2.0,
+            "accuracy_pct": 50.0
+          },
+          "multi-hop": {
+            "count": 4,
+            "score": 2.5,
+            "accuracy_pct": 62.5
+          },
+          "temporal": {
+            "count": 4,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          },
+          "common-sense": {
+            "count": 3,
+            "score": 1.5,
+            "accuracy_pct": 50.0
+          },
+          "adversarial": {
+            "count": 3,
+            "score": 3.0,
+            "accuracy_pct": 100.0
+          },
+          "Cognitive": {
+            "count": 12,
+            "score": 6.0,
+            "accuracy_pct": 50.0
+          }
+        },
+        "cognitive_axes": {
+          "causal": {
+            "count": 3,
+            "score": 3.0,
+            "accuracy_pct": 100.0
+          },
+          "state": {
+            "count": 3,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          },
+          "goal": {
+            "count": 3,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          },
+          "value": {
+            "count": 3,
+            "score": 3.0,
+            "accuracy_pct": 100.0
+          }
+        },
+        "telemetry": {
+          "mean_prompt_tokens": 4123.8,
+          "total_prompt_tokens": 123715,
+          "mean_completion_tokens": 83.6,
+          "mean_cache_n": 1391.5,
+          "total_cache_n": 41746,
+          "kv_cache_hit_ratio": 0.3374,
+          "cache_hit_calls": 14,
+          "mean_prompt_ms": 502.0,
+          "median_prompt_ms": 618.1,
+          "mean_wall_ms": 829.5,
+          "ttft_speedup_vs_extrinsic_x": 0.4,
+          "prompt_token_savings_vs_extrinsic_pct": -651.7
+        }
+      },
+      "activecml_compact_engrams": {
+        "total_samples": 30,
+        "valid_samples": 30,
+        "overall_score": 11.5,
+        "overall_accuracy_pct": 38.33,
+        "by_category": {
+          "single-hop": {
+            "count": 4,
+            "score": 2.0,
+            "accuracy_pct": 50.0
+          },
+          "multi-hop": {
+            "count": 4,
+            "score": 2.5,
+            "accuracy_pct": 62.5
+          },
+          "temporal": {
+            "count": 4,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          },
+          "common-sense": {
+            "count": 3,
+            "score": 3.0,
+            "accuracy_pct": 100.0
+          },
+          "adversarial": {
+            "count": 3,
+            "score": 3.0,
+            "accuracy_pct": 100.0
+          },
+          "Cognitive": {
+            "count": 12,
+            "score": 1.0,
+            "accuracy_pct": 8.33
+          }
+        },
+        "cognitive_axes": {
+          "causal": {
+            "count": 3,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          },
+          "state": {
+            "count": 3,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          },
+          "goal": {
+            "count": 3,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          },
+          "value": {
+            "count": 3,
+            "score": 1.0,
+            "accuracy_pct": 33.33
+          }
+        },
+        "telemetry": {
+          "mean_prompt_tokens": 1518.5,
+          "total_prompt_tokens": 45555,
+          "mean_completion_tokens": 80.7,
+          "mean_cache_n": 0,
+          "total_cache_n": 0,
+          "kv_cache_hit_ratio": 0.0,
+          "cache_hit_calls": 0,
+          "mean_prompt_ms": 299.7,
+          "median_prompt_ms": 303.9,
+          "mean_wall_ms": 609.4,
+          "ttft_speedup_vs_extrinsic_x": 0.67,
+          "prompt_token_savings_vs_extrinsic_pct": -176.8
+        }
+      }
+    },
+    "paired_comparisons": {
+      "activecml_apc_prefix_vs_extrinsic_rag": {
+        "n_paired": 30,
+        "skipped": 0,
+        "wins": 9,
+        "ties": 20,
+        "losses": 1,
+        "net_score_delta": 7.5,
+        "mean_score_delta_pct": 25.0
+      },
+      "activecml_compact_engrams_vs_extrinsic_rag": {
+        "n_paired": 30,
+        "skipped": 0,
+        "wins": 7,
+        "ties": 22,
+        "losses": 1,
+        "net_score_delta": 4.0,
+        "mean_score_delta_pct": 13.33
+      },
+      "activecml_apc_prefix_vs_activecml_compact_engrams": {
+        "n_paired": 30,
+        "skipped": 0,
+        "wins": 6,
+        "ties": 21,
+        "losses": 3,
+        "net_score_delta": 3.5,
+        "mean_score_delta_pct": 11.67
+      }
+    }
+  },
+  "longmemeval_v2": {
+    "benchmark": "LongMemEval-V2",
+    "n_questions": 20,
+    "namespaces": {
+      "web": "lme_hs_8f2a02fa52f4",
+      "enterprise": "lme_hs_c36ee4800007"
+    },
+    "arms": {
+      "extrinsic_rag": {
+        "total_questions": 20,
+        "overall_score": 3.0,
+        "overall_accuracy_pct": 15.0,
+        "abstention_accuracy_pct": 0.0,
+        "by_pillar": {
+          "static": {
+            "count": 4,
+            "score": 1.0,
+            "accuracy_pct": 25.0
+          },
+          "dynamic": {
+            "count": 4,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          },
+          "procedure": {
+            "count": 4,
+            "score": 1.0,
+            "accuracy_pct": 25.0
+          },
+          "gotchas": {
+            "count": 4,
+            "score": 1.0,
+            "accuracy_pct": 25.0
+          },
+          "abstention": {
+            "count": 4,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          }
+        },
+        "telemetry": {
+          "mean_prompt_tokens": 2465.8,
+          "total_prompt_tokens": 49315,
+          "mean_completion_tokens": 110.3,
+          "mean_cache_n": 0,
+          "total_cache_n": 0,
+          "kv_cache_hit_ratio": 0.0,
+          "cache_hit_calls": 0,
+          "mean_prompt_ms": 437.7,
+          "median_prompt_ms": 403.1,
+          "mean_wall_ms": 896.7,
+          "ttft_speedup_vs_extrinsic_x": 1.0
+        }
+      },
+      "activecml_apc_prefix": {
+        "total_questions": 20,
+        "overall_score": 4.0,
+        "overall_accuracy_pct": 20.0,
+        "abstention_accuracy_pct": 0.0,
+        "by_pillar": {
+          "static": {
+            "count": 4,
+            "score": 2.0,
+            "accuracy_pct": 50.0
+          },
+          "dynamic": {
+            "count": 4,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          },
+          "procedure": {
+            "count": 4,
+            "score": 1.0,
+            "accuracy_pct": 25.0
+          },
+          "gotchas": {
+            "count": 4,
+            "score": 1.0,
+            "accuracy_pct": 25.0
+          },
+          "abstention": {
+            "count": 4,
+            "score": 0.0,
+            "accuracy_pct": 0.0
+          }
+        },
+        "telemetry": {
+          "mean_prompt_tokens": 6447.5,
+          "total_prompt_tokens": 128950,
+          "mean_completion_tokens": 113.5,
+          "mean_cache_n": 2538,
+          "total_cache_n": 50760,
+          "kv_cache_hit_ratio": 0.3936,
+          "cache_hit_calls": 18,
+          "mean_prompt_ms": 590.2,
+          "median_prompt_ms": 532.8,
+          "mean_wall_ms": 998.8,
+          "ttft_speedup_vs_extrinsic_x": 0.74
+        }
+      }
+    },
+    "paired_comparisons": {
+      "activecml_apc_prefix_vs_extrinsic_rag": {
+        "n_paired": 20,
+        "skipped": 0,
+        "wins": 1,
+        "ties": 19,
+        "losses": 0,
+        "net_score_delta": 1.0,
+        "mean_score_delta_pct": 5.0
+      }
+    }
+  }
+}

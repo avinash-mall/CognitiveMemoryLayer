@@ -147,8 +147,10 @@ Important tenancy rule:
 | `POST /memory/write` | Hippocampus + Dentate Gyrus + Perirhinal + Time Cells | Store text & optional `media` descriptors with dense + `tsvector` indexing |
 | `POST /memory/write_batch` | System-1 Batch Encoder + CREB WriteGate | High-throughput (`>300 turns/s`) batch ingestion with optional `X-Eval-Mode: true` auditing |
 | `POST /memory/turn` | Working Memory + Read + Write + Reconsolidation | Seamless conversational turn handler (`user_message` + `assistant_response`) |
-| `POST /memory/read` | 4-Pathway Ecphory + Cross-Encoder + ACC + CA1 | Reconstruct `MemoryPacket` with timeline deltas, reality-monitor alerts & ActiveCML payload |
+| `POST /memory/read` | 4-Pathway Ecphory + Cross-Encoder + ACC + CA1 | Reconstruct `MemoryPacket` with timeline deltas, reality-monitor alerts & model-targeted ActiveCML payload (`target_model`) |
 | `POST /memory/read/stream` | Streaming Ecphory | Server-Sent Events (SSE) stream of read items and final metadata |
+| `POST /memory/generate` | ActiveCML Multi-Provider Intrinsic Generation | Retrieve memories, synthesize model-aware `IntrinsicInjectionSpec`, and generate via white-box HF or OpenAI/Anthropic/Gemini |
+| `POST /memory/intrinsic/calibrate` | ActiveCML Cross-Space Calibration | Fit and persist a `CrossSpaceProjector` from `(embeddings, hidden_by_layer)` pairs or a registered HF model |
 | `POST /memory/update` | Reconsolidation & Lineage | Update existing memory fields or validity bounds |
 | `POST /memory/forget` | Rac1/Cofilin Active Pruning | Trigger targeted or policy-based forgetting / archiving |
 | `POST /memory/consolidate_windowed` | Micro-Sleep + Cortical Hypergraph + Conway SMS | Distill dialogue windows into facts, N-ary hyperedges, Proustian cues, gists & DMN profiles |
@@ -207,7 +209,10 @@ Security behavior:
   `sweeps_run`, `tasks_enqueued`, `consolidations_run` and `pending_tasks`. Counts rather
   than config, because the scheduler previously had no caller and reading the
   configuration would have said it was enabled.
-- `ReadMemoryRequest.max_results` max is `50`; optional `namespace` strictly isolates retrieval across episodic vectors, BM25, graph, and semantic facts (`read()`, `read_stream()`, `get_context()`, `search()`, and `NamespacedClient` forward `namespace`). Optional `fast_mode=True` bypasses heavy LLM expansion/reranking for sub-`250ms` median reads (`211ms` median).
+- `ReadMemoryRequest.max_results` max is `50`; optional `namespace` strictly isolates retrieval across episodic vectors, BM25, graph, and semantic facts (`read()`, `read_stream()`, `get_context()`, `search()`, and `NamespacedClient` forward `namespace`). Optional `fast_mode=True` bypasses heavy LLM expansion/reranking for sub-`250ms` median reads (`211ms` median). Optional `target_model` (also accepted on `ProcessTurnRequest` / `POST /memory/turn`) tailors ActiveCML `retrieval_meta.intrinsic_injection` (model-aligned `logit_bias`, APC XML / Anthropic ephemeral `cache_control` / Gemini `system_instruction`, steering layers, and LoRA routing) to the caller's target LLM.
+- `POST /memory/generate` (`IntrinsicGenerateRequest`) retrieves memories and executes ActiveCML intrinsic generation (`provider="auto"|"hf_whitebox"|"openai_compatible"|"anthropic"|"gemini"`).
+- `POST /memory/intrinsic/calibrate` (`IntrinsicCalibrateRequest`) calibrates a `CrossSpaceProjector` (`rank`, `reg`) for `model_id` from explicit `(embeddings, hidden_by_layer)` pairs or a registered white-box HF model.
+- `GET /api/v1/dashboard/intrinsic/overview` (`DashboardIntrinsicOverviewResponse`, admin auth) reports `enabled`, `default_target_model`, `vram_guardrail_allow_hf_load`, `registered_hf_models`, `calibrated_projectors`, `domain_lora_adapters`, `cache_stats`, and `supported_families`.
 - `ReadMemoryRequest.format` supports `packet`, `list`, and `llm_context`.
 - `ReadMemoryResponse` includes optional `retrieval_meta` (including `working_memory`, `associative_adapter`, `neuromodulation`, and `llm_grounding`). In `py-cml` `3.2.0`, `ReadResponse` exposes `result.working_memory`, `result.state_transitions` (`MemoryType.STATE_TRANSITION`), `result.gotchas` (`MemoryType.GOTCHA`), and `result.format_invariant_constraints(header=...)` (rendering `[Causal]`, `[State]`, `[Goal]`, `[Value]`, `[Policy]`, `[Gotcha]`).
 - `WriteBatchTurn` (`POST /memory/write_batch` / `memory.write_batch()`) accepts optional `namespace`, `memory_type` (including `state_transition` and `gotcha`), and `context_tags`; when `X-Eval-Mode: true` (`eval_mode=True`) is sent on `POST /memory/write_batch`, `WriteBatchResponse` includes `eval_outcomes` and per-turn `eval_details`. Client `write_batch()` automatically chunks requests at `500` turns and aggregates counts/details.
@@ -269,6 +274,41 @@ Source of truth: `src/core/config.py`.
 - `CHUNKER__*`
 - `FEATURES__*`
 - `RETRIEVAL__*`
+- `INTRINSIC__*`
+
+### ActiveCML Multi-Model Intrinsic Settings (`INTRINSIC__*`)
+
+Source of truth: `IntrinsicSettings` in `src/core/config.py`:
+
+| Env Var | Default | Purpose |
+| :--- | :---: | :--- |
+| `INTRINSIC__DEFAULT_TARGET_MODEL` | `null` | Default target model ID for ActiveCML spec synthesis when `target_model` is omitted |
+| `INTRINSIC__CACHE_DIR` | `.cache/cml_intrinsic` | Cold-tier directory for calibrated `CrossSpaceProjector` `.npz` files and distilled LoRA adapters |
+| `INTRINSIC__MAX_VRAM_MB` | `1024` | Hot-tier GPU VRAM budget (MB) before demoting cached KV tensors to CPU RAM |
+| `INTRINSIC__MAX_RAM_MB` | `2048` | Warm-tier CPU RAM budget (MB) for evicted KV/steering caches |
+| `INTRINSIC__ENABLE_KNN_LM` | `true` | Enable non-parametric kNN-LM logit interpolation on white-box HF models |
+| `INTRINSIC__KNN_LAMBDA` | `0.22` | Base kNN-LM interpolation weight |
+| `INTRINSIC__STEERING_SCALE_FACTOR` | `0.45` | Base residual-stream activation steering multiplier |
+| `INTRINSIC__STEERING_DECAY_GAMMA` | `0.85` | Exponential per-step decode decay for activation steering |
+| `INTRINSIC__VLLM_LORA_ROUTING` | `false` | Route vLLM OpenAI-compatible requests to `lora_adapter_id` via the `model` field |
+| `INTRINSIC__LOCAL_HF_MODEL_ID` | `null` | Optional HF CausalLM ID/path for opt-in server-side `/memory/generate` |
+| `INTRINSIC__ALLOW_IN_SERVER_HF_LOAD` | `false` | VRAM guardrail allowing in-process HF model loading inside the API server |
+
+### ActiveCML CLI Tools & Eval Modes
+
+- **Calibrate Cross-Space Projector (and optional LoRA):**
+  ```bash
+  # Offline synthetic verification
+  EMBEDDING_INTERNAL__PROVIDER=mock FEATURES__USE_LLM_ENABLED=false python scripts/calibrate_active_cml.py --synthetic-demo
+
+  # Live HuggingFace model calibration
+  python scripts/calibrate_active_cml.py --model Qwen/Qwen2.5-0.5B-Instruct --output-dir .cache/cml_intrinsic --rank 32 --distill-lora
+  ```
+- **Run Extrinsic-RAG vs. ActiveCML A/B Benchmark:**
+  ```bash
+  EMBEDDING_INTERNAL__PROVIDER=mock FEATURES__USE_LLM_ENABLED=false python scripts/benchmark_active_cml.py
+  ```
+- **Enable ActiveCML in Eval Runners:** Pass `--intrinsic-mode {off,prefix,logit,full}` (default `off`) to `cml-eval run-locomo`, `evaluation/scripts/run_locomo_openrouter_batch.py`, or `evaluation/scripts/run_longmemeval_v2_local.py`.
 
 ### Important feature flags
 
@@ -515,18 +555,24 @@ async def main():
 
         sim = await memory.simulate(
             scenario="Book a table at Harbor Crabhouse (famous for shrimp boils) for Alice",
-            domain="dining",
         )
-        print(sim.alignment_score, sim.constraint_violations, sim.safer_alternative)
+        print(
+            sim.compatible,
+            sim.risk_score,
+            sim.violated_constraints,
+            sim.recommended_adjustment,
+        )
 
         fb = await memory.feedback(
+            outcome_reward=1.0,
             query="Where should we book dinner for Alice tonight?",
-            outcome="Booked vegetarian-friendly Mediterranean bistro; Alice loved it.",
-            reward=1.0,
-            domain="dining",
-            memory_ids=[m.id for m in read_res.memories],
+            preferred_steps=[
+                "Check dietary constraints",
+                "Book vegetarian-friendly Mediterranean bistro",
+            ],
+            memory_ids=[str(m.id) for m in read_res.memories],
         )
-        print(fb.rpe_delta, fb.compiled_skill)
+        print(fb.rpe_delta, fb.procedural_skill_key)
 
 asyncio.run(main())
 ```
@@ -558,10 +604,9 @@ curl -X POST "http://localhost:8000/api/v1/memory/write_batch" \
   -H "X-API-Key: ${AUTH__API_KEY}" \
   -H "X-Eval-Mode: true" \
   -d '{
-    "namespace": "demo-ns",
     "turns": [
-      {"content": "User switched to vegetarian meals.", "memory_type": "state_transition"},
-      {"content": "GOTCHA: Never retry checkout POST without an idempotency key.", "memory_type": "gotcha"}
+      {"content": "User switched to vegetarian meals.", "memory_type": "state_transition", "namespace": "demo-ns"},
+      {"content": "GOTCHA: Never retry checkout POST without an idempotency key.", "memory_type": "gotcha", "namespace": "demo-ns"}
     ]
   }'
 ```
@@ -585,7 +630,8 @@ curl -X POST "http://localhost:8000/api/v1/memory/read" \
     "query": "suggest dinner options",
     "max_results": 10,
     "format": "packet",
-    "user_timezone": "America/New_York"
+    "user_timezone": "America/New_York",
+    "fast_mode": true
   }'
 ```
 
@@ -595,7 +641,7 @@ curl -X POST "http://localhost:8000/api/v1/memory/read" \
 curl -X POST "http://localhost:8000/api/v1/memory/simulate" \
   -H "Content-Type: application/json" \
   -H "X-API-Key: ${AUTH__API_KEY}" \
-  -d '{"scenario": "Order the shrimp platter for the table", "domain": "dining"}'
+  -d '{"scenario": "Order the shrimp platter for the table"}'
 ```
 
 ### Feedback (Dopaminergic RPE & Procedural Skills)
@@ -605,10 +651,9 @@ curl -X POST "http://localhost:8000/api/v1/memory/feedback" \
   -H "Content-Type: application/json" \
   -H "X-API-Key: ${AUTH__API_KEY}" \
   -d '{
+    "outcome_reward": 1.0,
     "query": "suggest dinner options",
-    "outcome": "Booked Mediterranean vegetarian bistro; user loved it.",
-    "reward": 1.0,
-    "domain": "dining"
+    "preferred_steps": ["Check allergy constraints", "Book vegetarian bistro"]
   }'
 ```
 

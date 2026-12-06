@@ -16,10 +16,13 @@ from pathlib import Path
 from typing import Any, cast
 
 from cml.eval.config import (
+    INTRINSIC_MODE_CHOICES,
     LEGACY_JUDGE_SUMMARY_FILENAME,
     SUMMARY_FILENAME,
     WRITE_GATE_AUDIT_FILENAME,
+    apply_intrinsic_prompt_prefix,
     ensure_unified_eval_data,
+    extract_intrinsic_injection,
     find_repo_root,
     load_repo_dotenv,
 )
@@ -726,6 +729,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "'call_vllm' runs inference in-process on GPU."
         ),
     )
+    p.add_argument(
+        "--intrinsic-mode",
+        type=str,
+        default="off",
+        choices=list(INTRINSIC_MODE_CHOICES),
+        help="ActiveCML intrinsic injection mode ('off', 'prefix', 'logit', 'full')",
+    )
     return p.parse_args(argv)
 
 
@@ -1215,11 +1225,14 @@ def _cml_read(
     query: str,
     max_results: int,
     return_full: bool = False,
+    target_model: str | None = None,
 ) -> str | tuple[str, dict]:
     """Read memories from CML. If *return_full*, also return the raw JSON response."""
     requests_lib = cast("Any", requests)
     url = f"{base_url.rstrip('/')}/api/v1/memory/read"
-    payload = {"query": query, "format": "llm_context", "max_results": max_results}
+    payload: dict[str, Any] = {"query": query, "format": "llm_context", "max_results": max_results}
+    if target_model:
+        payload["target_model"] = target_model
     headers = {"X-API-Key": api_key, "X-Tenant-ID": tenant_id}
     read_retries = 5
     last_exc: Exception | None = None
@@ -1313,7 +1326,19 @@ def _get_llm_qa_config() -> tuple[str, str, str]:
     return base_url, model, api_key
 
 
-def _llm_chat(user_content: str, max_tokens: int = 512, backend: str = "openai_compatible") -> str:
+def _is_logit_bias_rejection(exc: Exception) -> bool:
+    """Return True when a remote OpenAI-compatible provider rejects ``logit_bias``."""
+    status = getattr(exc, "status_code", None)
+    msg = str(exc).lower()
+    return status in (400, 422) or "logit_bias" in msg
+
+
+def _llm_chat(
+    user_content: str,
+    max_tokens: int = 512,
+    backend: str = "openai_compatible",
+    logit_bias: dict[str, float] | None = None,
+) -> str:
     """Call LLM for QA. backend='openai_compatible' uses HTTP API; backend='vllm' uses in-process GPU."""
     if backend == "vllm":
         _, model, _ = _get_llm_qa_config()
@@ -1374,9 +1399,18 @@ def _llm_chat(user_content: str, max_tokens: int = 512, backend: str = "openai_c
             "max_tokens": max_tokens,
             "temperature": 0,
         }
+        if logit_bias:
+            create_kwargs["logit_bias"] = dict(logit_bias)
         if _extra_body:
             create_kwargs["extra_body"] = _extra_body
-        resp = client.chat.completions.create(**create_kwargs)
+        try:
+            resp = client.chat.completions.create(**create_kwargs)
+        except Exception as exc:
+            if "logit_bias" in create_kwargs and _is_logit_bias_rejection(exc):
+                create_kwargs.pop("logit_bias", None)
+                resp = client.chat.completions.create(**create_kwargs)
+            else:
+                raise
         choices = getattr(resp, "choices", None) or []
         if not choices:
             return ""
@@ -2356,6 +2390,7 @@ def phase_b_qa(
     backend: str = "openai_compatible",
     tenant_prefix: str = "lp",
     skip_ingestion: bool = False,
+    intrinsic_mode: str = "off",
 ) -> list[dict]:
     _, qa_model, _ = _get_llm_qa_config()
     samples_qa = samples[:limit] if limit else samples
@@ -2459,13 +2494,25 @@ def phase_b_qa(
                 if category == "Cognitive"
                 else trigger
             )
-            read_result = _cml_read(
-                cml_url, cml_api_key, tenant_id, read_query, max_results, return_full=True
-            )
+            if intrinsic_mode != "off":
+                read_result = _cml_read(
+                    cml_url,
+                    cml_api_key,
+                    tenant_id,
+                    read_query,
+                    max_results,
+                    return_full=True,
+                    target_model=qa_model,
+                )
+            else:
+                read_result = _cml_read(
+                    cml_url, cml_api_key, tenant_id, read_query, max_results, return_full=True
+                )
             if isinstance(read_result, tuple):
                 llm_context, raw_response = read_result
             else:
                 llm_context, raw_response = read_result, {}
+            spec = extract_intrinsic_injection(raw_response) if intrinsic_mode != "off" else {}
             if verbose:
                 _progress_write(
                     f"  [{category}] sample={i} types={_count_memory_types(raw_response)} "
@@ -2484,6 +2531,7 @@ def phase_b_qa(
                 _, user_content = format_cognitive_trigger_and_prompt(sample, effective_context)
             else:
                 user_content = effective_context + "\n\n" + QA_PROMPT.format(trigger)
+            user_content = apply_intrinsic_prompt_prefix(user_content, spec, intrinsic_mode)
             user_contents.append(user_content)
             meta.append(
                 {
@@ -2550,13 +2598,25 @@ def phase_b_qa(
                 else trigger
             )
             try:
-                read_result = _cml_read(
-                    cml_url, cml_api_key, tenant_id, read_query, max_results, return_full=True
-                )
+                if intrinsic_mode != "off":
+                    read_result = _cml_read(
+                        cml_url,
+                        cml_api_key,
+                        tenant_id,
+                        read_query,
+                        max_results,
+                        return_full=True,
+                        target_model=qa_model,
+                    )
+                else:
+                    read_result = _cml_read(
+                        cml_url, cml_api_key, tenant_id, read_query, max_results, return_full=True
+                    )
                 if isinstance(read_result, tuple):
                     llm_context, raw_response = read_result
                 else:
                     llm_context, raw_response = read_result, {}
+                spec = extract_intrinsic_injection(raw_response) if intrinsic_mode != "off" else {}
                 if verbose:
                     type_counts = _count_memory_types(raw_response)
                     _progress_write(
@@ -2577,8 +2637,16 @@ def phase_b_qa(
                     _, user_content = format_cognitive_trigger_and_prompt(sample, effective_context)
                 else:
                     user_content = effective_context + "\n\n" + QA_PROMPT.format(trigger)
+                user_content = apply_intrinsic_prompt_prefix(user_content, spec, intrinsic_mode)
+                raw_bias = spec.get("logit_bias") if intrinsic_mode in ("logit", "full") else None
+                logit_bias = raw_bias if isinstance(raw_bias, dict) and raw_bias else None
 
-                prediction = _extract_answer(_llm_chat(user_content, backend=backend))
+                if logit_bias:
+                    prediction = _extract_answer(
+                        _llm_chat(user_content, backend=backend, logit_bias=logit_bias)
+                    )
+                else:
+                    prediction = _extract_answer(_llm_chat(user_content, backend=backend))
             except Exception as exc:
                 sample_error_count += 1
                 prediction = f"[Error: {exc}]"
@@ -2829,6 +2897,7 @@ def run_locomo_plus(config: LocomoEvalConfig) -> list[dict]:
         backend=config.qa_backend,
         tenant_prefix=config.tenant_prefix,
         skip_ingestion=config.skip_ingestion,
+        intrinsic_mode=config.intrinsic_mode,
     )
 
     if config.skip_judge:
@@ -2869,6 +2938,7 @@ def main(argv: list[str] | None = None) -> int:
         ingestion_workers=int(args.ingestion_workers),
         qa_backend=str(args.qa_backend),
         judge_backend=str(args.judge_backend),
+        intrinsic_mode=str(args.intrinsic_mode),
     )
     try:
         run_locomo_plus(cfg)

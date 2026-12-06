@@ -17,6 +17,7 @@ from cml.models import (
     DashboardComponentsResponse,
     DashboardConfigResponse,
     DashboardFactListResponse,
+    DashboardIntrinsicOverviewResponse,
     DashboardJobsResponse,
     DashboardLabileResponse,
     DashboardMemoryDetail,
@@ -34,6 +35,8 @@ from cml.models import (
     GraphSearchResponse,
     GraphStatsResponse,
     HealthResponse,
+    IntrinsicCalibrateResponse,
+    IntrinsicGenerateResponse,
     MemoryItem,
     MemoryType,
     ReadResponse,
@@ -198,6 +201,7 @@ class AsyncCognitiveMemoryLayer:
         user_timezone: str | None = None,
         namespace: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> ReadResponse:
         """Retrieve memories by query."""
         self._ensure_same_loop()
@@ -212,6 +216,7 @@ class AsyncCognitiveMemoryLayer:
             user_timezone=user_timezone,
             namespace=namespace,
             fast_mode=fast_mode,
+            target_model=target_model,
         )
         return ReadResponse(**(await self._transport.request("POST", "/memory/read", json=body)))
 
@@ -228,6 +233,7 @@ class AsyncCognitiveMemoryLayer:
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> ReadResponse:
         """Retrieve memories scoped to a specific session id."""
         self._ensure_same_loop()
@@ -241,6 +247,7 @@ class AsyncCognitiveMemoryLayer:
             response_format=response_format,
             user_timezone=user_timezone,
             fast_mode=fast_mode,
+            target_model=target_model,
         )
         return ReadResponse(
             **(await self._transport.request("POST", f"/session/{session_id}/read", json=body))
@@ -258,6 +265,7 @@ class AsyncCognitiveMemoryLayer:
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> ReadResponse:
         """Read with graceful degradation on connection/timeout failure."""
         self._ensure_same_loop()
@@ -272,6 +280,7 @@ class AsyncCognitiveMemoryLayer:
                 response_format=response_format,
                 user_timezone=user_timezone,
                 fast_mode=fast_mode,
+                target_model=target_model,
             )
         except ConnectionError:
             logger.warning("CML server unreachable, returning empty context", exc_info=False)
@@ -291,6 +300,7 @@ class AsyncCognitiveMemoryLayer:
         until: datetime | None = None,
         user_timezone: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> AsyncIterator[MemoryItem]:
         """Stream memories incrementally via Server-Sent Events (SSE)."""
         self._ensure_same_loop()
@@ -303,6 +313,7 @@ class AsyncCognitiveMemoryLayer:
             until=until,
             user_timezone=user_timezone,
             fast_mode=fast_mode,
+            target_model=target_model,
         )
         async for data in self._transport.stream_sse("/memory/read/stream", json_body=body):
             yield MemoryItem(**data)
@@ -316,6 +327,7 @@ class AsyncCognitiveMemoryLayer:
         max_context_tokens: int = 1500,
         timestamp: datetime | None = None,
         user_timezone: str | None = None,
+        target_model: str | None = None,
     ) -> TurnResponse:
         """Process a conversational turn (retrieve + store in one call)."""
         self._ensure_same_loop()
@@ -326,6 +338,7 @@ class AsyncCognitiveMemoryLayer:
             max_context_tokens=max_context_tokens,
             timestamp=timestamp,
             user_timezone=user_timezone,
+            target_model=target_model,
         )
         return TurnResponse(**(await self._transport.request("POST", "/memory/turn", json=body)))
 
@@ -430,6 +443,7 @@ class AsyncCognitiveMemoryLayer:
         user_timezone: str | None = None,
         namespace: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> str:
         """Retrieve memories formatted as an LLM context string."""
         self._ensure_same_loop()
@@ -444,6 +458,7 @@ class AsyncCognitiveMemoryLayer:
             namespace=namespace,
             response_format="llm_context",
             fast_mode=fast_mode,
+            target_model=target_model,
         )
         return result.context
 
@@ -489,6 +504,7 @@ class AsyncCognitiveMemoryLayer:
         user_timezone: str | None = None,
         namespace: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> ReadResponse:
         """Alias for read(): retrieve memories by query."""
         self._ensure_same_loop()
@@ -503,6 +519,7 @@ class AsyncCognitiveMemoryLayer:
             user_timezone=user_timezone,
             namespace=namespace,
             fast_mode=fast_mode,
+            target_model=target_model,
         )
 
     # ---- Whole-Brain v3.0 operations ----
@@ -567,6 +584,66 @@ class AsyncCognitiveMemoryLayer:
         )
         return SimulateResponse(
             **(await self._transport.request("POST", "/memory/simulate", json=body))
+        )
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        query: str | None = None,
+        target_model: str | None = None,
+        provider: Literal[
+            "auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"
+        ] = "auto",
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        session_id: str | None = None,
+        namespace: str | None = None,
+        max_results: int = 10,
+        max_new_tokens: int = 256,
+        temperature: float = 0.2,
+        fast_mode: bool = False,
+        store_turn: bool = False,
+    ) -> IntrinsicGenerateResponse:
+        """Retrieve memories, synthesize ActiveCML intrinsic spec, and generate a grounded response."""
+        self._ensure_same_loop()
+        body = ep.build_intrinsic_generate_body(
+            prompt,
+            query=query,
+            target_model=target_model,
+            provider=provider,
+            system_prompt=system_prompt,
+            session_id=session_id,
+            namespace=namespace,
+            max_results=max_results,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            fast_mode=fast_mode,
+            store_turn=store_turn,
+        )
+        return IntrinsicGenerateResponse(
+            **(await self._transport.request("POST", "/memory/generate", json=body))
+        )
+
+    async def calibrate_intrinsic(
+        self,
+        model_id: str,
+        *,
+        embeddings: list[list[float]] | None = None,
+        hidden_by_layer: dict[str, list[list[float]]] | dict[int, list[list[float]]] | None = None,
+        rank: int = 32,
+        reg: float = 1.0,
+    ) -> IntrinsicCalibrateResponse:
+        """Calibrate a CrossSpaceProjector for a target model."""
+        self._ensure_same_loop()
+        body = ep.build_intrinsic_calibrate_body(
+            model_id,
+            embeddings=embeddings,
+            hidden_by_layer=hidden_by_layer,
+            rank=rank,
+            reg=reg,
+        )
+        return IntrinsicCalibrateResponse(
+            **(await self._transport.request("POST", "/memory/intrinsic/calibrate", json=body))
         )
 
     # ---- Admin & Dashboard operations ----
@@ -697,12 +774,17 @@ class AsyncCognitiveMemoryLayer:
         max_results: int = 10,
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> list[ReadResponse]:
         """Execute multiple read queries concurrently."""
         self._ensure_same_loop()
         tasks = [
             self.read(
-                q, max_results=max_results, response_format=response_format, fast_mode=fast_mode
+                q,
+                max_results=max_results,
+                response_format=response_format,
+                fast_mode=fast_mode,
+                target_model=target_model,
             )
             for q in queries
         ]
@@ -736,6 +818,17 @@ class AsyncCognitiveMemoryLayer:
             use_admin_key=True,
         )
         return DashboardOverview(**data)
+
+    async def dashboard_intrinsic_overview(self) -> DashboardIntrinsicOverviewResponse:
+        """Get admin overview of Multi-Model ActiveCML intrinsic runtime, projectors, and caches."""
+        self._ensure_same_loop()
+        return DashboardIntrinsicOverviewResponse(
+            **(
+                await self._transport.request(
+                    "GET", "/dashboard/intrinsic/overview", use_admin_key=True
+                )
+            )
+        )
 
     async def dashboard_memories(
         self,
@@ -1143,6 +1236,7 @@ class AsyncSessionScope:
         response_format: Literal["packet", "list", "llm_context"] = "packet",
         user_timezone: str | None = None,
         fast_mode: bool = False,
+        target_model: str | None = None,
     ) -> ReadResponse:
         return await self._parent._read_session(
             self.session_id,
@@ -1155,6 +1249,7 @@ class AsyncSessionScope:
             response_format=response_format,
             user_timezone=user_timezone,
             fast_mode=fast_mode,
+            target_model=target_model,
         )
 
     async def turn(
@@ -1165,6 +1260,7 @@ class AsyncSessionScope:
         max_context_tokens: int = 1500,
         timestamp: datetime | None = None,
         user_timezone: str | None = None,
+        target_model: str | None = None,
     ) -> TurnResponse:
         return await self._parent.turn(
             user_message,
@@ -1173,6 +1269,7 @@ class AsyncSessionScope:
             max_context_tokens=max_context_tokens,
             timestamp=timestamp,
             user_timezone=user_timezone,
+            target_model=target_model,
         )
 
     async def remember(
@@ -1348,6 +1445,14 @@ class AsyncNamespacedClient:
     async def simulate(self, scenario: str, **kwargs: Any) -> SimulateResponse:
         return await self._parent.simulate(scenario, **kwargs)
 
+    async def generate(self, prompt: str, **kwargs: Any) -> IntrinsicGenerateResponse:
+        if kwargs.get("namespace") is None:
+            kwargs["namespace"] = self._namespace
+        return await self._parent.generate(prompt, **kwargs)
+
+    async def calibrate_intrinsic(self, model_id: str, **kwargs: Any) -> IntrinsicCalibrateResponse:
+        return await self._parent.calibrate_intrinsic(model_id, **kwargs)
+
     async def consolidate(self, **kwargs: Any) -> dict[str, Any]:
         return await self._parent.consolidate(**kwargs)
 
@@ -1372,6 +1477,9 @@ class AsyncNamespacedClient:
 
     async def dashboard_overview(self, *, tenant_id: str | None = None) -> DashboardOverview:
         return await self._parent.dashboard_overview(tenant_id=tenant_id)
+
+    async def dashboard_intrinsic_overview(self) -> DashboardIntrinsicOverviewResponse:
+        return await self._parent.dashboard_intrinsic_overview()
 
     async def dashboard_memories(self, **kwargs: Any) -> DashboardMemoryListResponse:
         return await self._parent.dashboard_memories(**kwargs)

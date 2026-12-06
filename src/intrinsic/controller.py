@@ -1,13 +1,14 @@
 """Phases I-5, I-9 & I-10: ActiveCML Controller & Gating Unit.
 
-Given a query and retrieved MemoryPacket, decides:
-1. What calibrated strength alpha in [0, 1] to inject at (based on retrieval
-   sufficiency, memory confidence, somatic arousal, and CA1 reality monitoring).
-2. Which intrinsic interfaces to activate:
-   - Logit Interface (I-2): token logit_bias boosting retrieved entities/dates and
-     suppressing superseded beliefs & CA1 unverified presuppositions.
-   - Activation Interface (I-3): residual-stream steering vector synthesis & hooks.
-   - Synaptic KV Interface (I-4): canonical APC prefix block & tiered KV cache.
+Given a query and retrieved MemoryPacket (plus optional target_model / backend_hint),
+decides:
+1. Calibrated strength alpha in [0, 1] (based on retrieval sufficiency, memory
+   confidence, somatic arousal, and CA1 reality monitoring).
+2. Which intrinsic interfaces to activate for the resolved ModelProfile:
+   - Logit Interface (I-2): model-aware token logit_bias + optional kNN-LM.
+   - Activation Interface (I-3): calibrated CrossSpaceProjector / live CAA steering.
+   - Synaptic KV Interface (I-4): DynamicCache, APC XML, Anthropic cache_control,
+     or Gemini system_instruction.
    - Weight Adaptation Interface (I-8): dynamic LoRA adapter routing.
 """
 
@@ -20,12 +21,18 @@ from ..retrieval.reality_monitor import CA1RealityMonitor
 from .activation_hooks import ActivationSteeringEngine
 from .logit_interface import LogitBiasSynthesizer
 from .lora_router import DynamicLoRARouter
+from .model_profiles import (
+    BackendKind,
+    ModelProfileRegistry,
+    get_model_profile_registry,
+)
 from .prefix_synaptic import SynapticKVManager
 from .schemas import IntrinsicDepth, IntrinsicInjectionSpec
+from .tiered_store import TieredIntrinsicStore, get_tiered_intrinsic_store
 
 
 class IntrinsicController:
-    """ActiveCML Controller & Gating Unit coordinating all four intrinsic memory depths."""
+    """ActiveCML Controller & Gating Unit coordinating all intrinsic memory depths."""
 
     def __init__(
         self,
@@ -34,8 +41,14 @@ class IntrinsicController:
         activation_engine: ActivationSteeringEngine | None = None,
         synaptic_kv: SynapticKVManager | None = None,
         lora_router: DynamicLoRARouter | None = None,
+        profile_registry: ModelProfileRegistry | None = None,
+        tiered_store: TieredIntrinsicStore | None = None,
     ) -> None:
-        self.logit_synthesizer = logit_synthesizer or LogitBiasSynthesizer()
+        self.profile_registry = profile_registry or get_model_profile_registry()
+        self.tiered_store = tiered_store or get_tiered_intrinsic_store()
+        self.logit_synthesizer = logit_synthesizer or LogitBiasSynthesizer(
+            profile_registry=self.profile_registry
+        )
         self.activation_engine = activation_engine or ActivationSteeringEngine()
         self.synaptic_kv = synaptic_kv or SynapticKVManager()
         self.lora_router = lora_router or DynamicLoRARouter()
@@ -47,18 +60,28 @@ class IntrinsicController:
         tenant_id: str | None = None,
         intent: str | None = None,
         target_hidden_dim: int | None = None,
+        target_model: str | None = None,
+        backend_hint: str | None = None,
+        caa_vectors: dict[int, tuple[list[float], float]] | None = None,
+        include_full_vectors: bool = False,
     ) -> IntrinsicInjectionSpec:
-        """Evaluate the MemoryPacket and synthesize a full IntrinsicInjectionSpec."""
+        """Evaluate the MemoryPacket and synthesize a model-aware IntrinsicInjectionSpec."""
+        del include_full_vectors  # Applied when serializing via spec.to_dict(...)
+        profile = self.profile_registry.resolve(target_model, backend_hint=backend_hint)
         all_mems = list(getattr(packet, "all_memories", []))
+
         if not all_mems:
             return IntrinsicInjectionSpec(
                 enabled=True,
                 selected_depths=[IntrinsicDepth.NONE.value],
                 gate_strength=0.0,
                 routing_reason="No retrieved memories to inject intrinsically.",
+                target_model=target_model,
+                model_family=profile.family.value,
+                backend_kind=profile.backend.value,
             )
 
-        # 1. Calibrate gate strength alpha in [0.0, 1.0]
+        # 1. Calibrate gate strength alpha in [0.15, 1.0]
         suff = getattr(packet, "sufficiency", None) or {}
         top_strength = float(suff.get("evidence_strength", 0.0) or 0.0)
         if top_strength <= 0.0 and all_mems:
@@ -84,38 +107,120 @@ class IntrinsicController:
             ),
         )
 
-        # 2. Check CA1 Reality Monitoring for unverified presuppositions to suppress in logit_bias
+        # 2. CA1 Reality Monitoring
         query = str(getattr(packet, "query", "") or "")
         verdict = CA1RealityMonitor.inspect(query, all_mems)
+        skipped_depths: dict[str, str] = {}
 
-        # 3. Synthesize I-2 Logit Interface
-        logit_bias, boosted, suppressed = self.logit_synthesizer.synthesize(
-            packet,
-            gate_strength=gate_strength,
-            unverified_presuppositions=verdict.unverified_presuppositions,
+        # 3. I-2 Logit Interface + optional kNN-LM
+        if profile.capabilities.supports_logit_bias:
+            logit_bias, boosted, suppressed = self.logit_synthesizer.synthesize(
+                packet,
+                gate_strength=gate_strength,
+                unverified_presuppositions=verdict.unverified_presuppositions,
+                target_model=target_model,
+            )
+            if target_model is not None and not logit_bias:
+                skipped_depths[IntrinsicDepth.LOGIT.value] = (
+                    "tokenizer_unavailable_or_no_anchor_tokens"
+                )
+        else:
+            logit_bias, boosted, suppressed = {}, [], []
+            skipped_depths[IntrinsicDepth.LOGIT.value] = (
+                f"{profile.family.value}_logit_bias_unsupported"
+            )
+
+        knn_enabled = bool(
+            profile.capabilities.supports_knn_lm and profile.backend == BackendKind.HF_WHITEBOX
         )
+        knn_lambda = round(min(0.45, 0.25 * gate_strength), 4) if knn_enabled else 0.0
 
-        # 4. Synthesize I-3 Activation Steering Interface
-        steer_vec, steer_scale, steer_layers = self.activation_engine.synthesize_steering_vector(
-            packet,
-            gate_strength=gate_strength,
-            target_dim=target_hidden_dim,
-        )
+        # 4. I-3 Activation Steering Interface
+        steer_vec: list[float]
+        steer_scale: float
+        steer_layers: list[int]
+        steer_source: str
+        if target_model is not None:
+            focus = "constraint" if getattr(packet, "constraints", None) else "factual"
+            target_layers = profile.resolve_steering_layers(memory_focus=focus)
+            if not profile.capabilities.supports_activation_steering:
+                steer_vec, steer_scale, steer_layers, steer_source = (
+                    [],
+                    0.0,
+                    target_layers,
+                    "none",
+                )
+                skipped_depths[IntrinsicDepth.ACTIVATION.value] = (
+                    f"{profile.backend.value}_no_activation_hook_access"
+                )
+            else:
+                steer_vec, steer_scale, steer_layers, steer_source = (
+                    self.activation_engine.synthesize_steering_vector(
+                        packet,
+                        gate_strength=gate_strength,
+                        target_dim=target_hidden_dim,
+                        target_model=target_model,
+                        tiered_store=self.tiered_store,
+                        caa_vectors=caa_vectors,
+                        layer_indices=target_layers,
+                    )
+                )
+                if not steer_vec:
+                    skipped_depths[IntrinsicDepth.ACTIVATION.value] = (
+                        "uncalibrated_projector_and_no_caa"
+                    )
+        else:
+            steer_vec, steer_scale, steer_layers, steer_source = (
+                self.activation_engine.synthesize_steering_vector(
+                    packet,
+                    gate_strength=gate_strength,
+                    target_dim=target_hidden_dim,
+                    return_source=True,
+                )
+            )
 
-        # 5. Synthesize I-4 Synaptic KV-Prefix Interface
+        # 5. I-4 Synaptic KV-Prefix Interface
         canonical_prefix, prefix_hash, engram_ids = self.synaptic_kv.build_canonical_prefix(packet)
+        anthropic_blocks: list[dict[str, Any]] = []
+        gemini_prefix: str | None = None
+        if profile.capabilities.supports_anthropic_cache_control:
+            provider_cache_format = "anthropic_ephemeral"
+            anthropic_blocks = self.synaptic_kv.build_anthropic_blocks(canonical_prefix)
+        elif profile.capabilities.supports_gemini_context_cache:
+            provider_cache_format = "gemini_system"
+            gemini_prefix = self.synaptic_kv.build_gemini_prefix(canonical_prefix)
+        elif profile.capabilities.supports_kv_cache_injection:
+            provider_cache_format = "hf_dynamic_cache"
+        else:
+            provider_cache_format = "apc_xml"
 
-        # 6. Synthesize I-8 Dynamic LoRA Routing
+        # 6. I-8 Dynamic LoRA Routing
         is_mentalizing = DefaultModeNetwork.is_mentalizing_query(query)
-        lora_id, lora_domain = self.lora_router.route(
-            tenant_id=tenant_id,
-            intent=intent,
-            is_mentalizing=is_mentalizing,
-        )
+        if target_model is not None and not (
+            profile.capabilities.supports_peft_lora
+            or profile.capabilities.supports_vllm_lora_model_routing
+        ):
+            lora_id, lora_domain = None, None
+            skipped_depths[IntrinsicDepth.WEIGHT_LORA.value] = (
+                f"{profile.backend.value}_no_lora_routing"
+            )
+        else:
+            lora_id, lora_domain = self.lora_router.route(
+                tenant_id=tenant_id,
+                intent=intent,
+                is_mentalizing=is_mentalizing,
+                registered_only=(target_model is not None),
+            )
+            if target_model is not None and lora_id is None:
+                skipped_depths[IntrinsicDepth.WEIGHT_LORA.value] = (
+                    "no_registered_adapter_for_context"
+                )
 
         selected_depths: list[str] = []
         if logit_bias:
             selected_depths.append(IntrinsicDepth.LOGIT.value)
+        if knn_enabled:
+            selected_depths.append(IntrinsicDepth.KNN_LM.value)
         if steer_vec:
             selected_depths.append(IntrinsicDepth.ACTIVATION.value)
         if canonical_prefix:
@@ -129,17 +234,28 @@ class IntrinsicController:
             gate_strength=gate_strength,
             routing_reason=(
                 f"Calibrated gate={gate_strength:.2f} (strength={top_strength:.2f}, "
-                f"conf={mean_conf:.2f}, arousal={max_arousal:.2f}, ca1_mismatch={verdict.has_mismatch})"
+                f"conf={mean_conf:.2f}, arousal={max_arousal:.2f}, "
+                f"ca1_mismatch={verdict.has_mismatch}, model={profile.model_id})"
             ),
+            target_model=target_model,
+            model_family=profile.family.value,
+            backend_kind=profile.backend.value,
+            skipped_depths=skipped_depths,
             logit_bias=logit_bias,
             boosted_terms=boosted,
             suppressed_terms=suppressed,
+            knn_enabled=knn_enabled,
+            knn_lambda=knn_lambda,
             steering_layer_indices=steer_layers,
             steering_vector=steer_vec,
             steering_scale=steer_scale,
+            steering_source=steer_source,
             synaptic_prefix_hash=prefix_hash or None,
             canonical_kv_prefix=canonical_prefix or None,
             kv_engram_ids=engram_ids,
+            provider_cache_format=provider_cache_format,
+            anthropic_system_blocks=anthropic_blocks,
+            gemini_system_prefix=gemini_prefix,
             lora_adapter_id=lora_id,
             lora_domain=lora_domain,
         )

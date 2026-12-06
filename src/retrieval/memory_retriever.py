@@ -361,6 +361,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         working_memory_scope_id: str | None = None,
         namespace: str | None = None,
         skip_llm_probing: bool = False,
+        target_model: str | None = None,
     ) -> MemoryPacket:
         """Retrieve relevant memories across all Whole-Brain pathways. Holistic: tenant-only."""
         settings = get_settings()
@@ -1324,18 +1325,34 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     settings.features, "intrinsic_memory_enabled", True
                 ):
                     spec = self.compute_intrinsic_spec(
-                        packet, tenant_id=tenant_id, intent=plan.analysis.intent.value
+                        packet,
+                        tenant_id=tenant_id,
+                        intent=plan.analysis.intent.value,
+                        target_model=target_model,
                     )
                     meta_copy = dict(packet.retrieval_meta or {})
                     meta_copy["intrinsic_injection"] = spec.to_dict()
                     packet.retrieval_meta = meta_copy
                 return packet
-            return MemoryPacket(
+            fallback_packet = MemoryPacket(
                 query=query,
                 recent_episodes=reranked,
                 retrieval_meta=retrieval_meta,
                 sufficiency=sufficiency,
             )
+            if fallback_packet.all_memories and getattr(
+                settings.features, "intrinsic_memory_enabled", True
+            ):
+                spec = self.compute_intrinsic_spec(
+                    fallback_packet,
+                    tenant_id=tenant_id,
+                    intent=plan.analysis.intent.value,
+                    target_model=target_model,
+                )
+                meta_copy = dict(fallback_packet.retrieval_meta or {})
+                meta_copy["intrinsic_injection"] = spec.to_dict()
+                fallback_packet.retrieval_meta = meta_copy
+            return fallback_packet
         finally:
             for _bg_task in (hyde_expand_task, dmn_task, proc_task):
                 if _bg_task is not None and not _bg_task.done():
@@ -1660,13 +1677,34 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         tenant_id: str | None = None,
         intent: str | None = None,
         target_hidden_dim: int | None = None,
+        target_model: str | None = None,
     ) -> Any:
         """Synthesize ActiveCML IntrinsicInjectionSpec for the given MemoryPacket."""
         from ..intrinsic.controller import get_intrinsic_controller
+        from ..utils.metrics import INTRINSIC_SPECS_COMPUTED
 
-        return get_intrinsic_controller().compute_spec(
-            packet,
-            tenant_id=tenant_id,
-            intent=intent,
-            target_hidden_dim=target_hidden_dim,
+        effective_model = target_model or getattr(
+            getattr(get_settings(), "intrinsic", None), "default_target_model", None
         )
+        controller: Any = get_intrinsic_controller()
+        try:
+            spec = controller.compute_spec(
+                packet,
+                tenant_id=tenant_id,
+                intent=intent,
+                target_hidden_dim=target_hidden_dim,
+                target_model=effective_model,
+            )
+        except TypeError as exc:
+            if "target_model" not in str(exc):
+                raise
+            spec = controller.compute_spec(
+                packet,
+                tenant_id=tenant_id,
+                intent=intent,
+                target_hidden_dim=target_hidden_dim,
+            )
+        INTRINSIC_SPECS_COMPUTED.labels(
+            model_family=str(getattr(spec, "model_family", "generic") or "generic")
+        ).inc()
+        return spec

@@ -109,7 +109,7 @@ def build_cml_config(*, timeout: float = 30.0, require_admin_key: bool = False) 
     )
 
 
-def api_headers(*, use_admin_key: bool = False) -> dict[str, str]:
+def api_headers(*, use_admin_key: bool = False, eval_mode: bool = False) -> dict[str, str]:
     api_key = require_env("CML_ADMIN_API_KEY") if use_admin_key else require_env("CML_API_KEY")
     headers = {
         "Accept": "application/json",
@@ -118,6 +118,8 @@ def api_headers(*, use_admin_key: bool = False) -> dict[str, str]:
     }
     if use_admin_key:
         headers["X-Requested-With"] = "XMLHttpRequest"
+    if eval_mode:
+        headers["X-Eval-Mode"] = "true"
     tenant_id = get_env("CML_TENANT_ID")
     if tenant_id:
         headers["X-Tenant-ID"] = tenant_id
@@ -160,12 +162,17 @@ def openai_settings() -> dict[str, str | None]:
     if not model:
         fail("Set OPENAI_MODEL or LLM_INTERNAL__MODEL in the repo root .env.")
 
-    internal_base_url = get_env("LLM_INTERNAL__BASE_URL")
-    if internal_base_url:
+    base_url = get_env("LLM_INTERNAL__BASE_URL") or get_env("OPENAI_BASE_URL")
+    if base_url:
         return {
             "model": model,
-            "base_url": internal_base_url,
-            "api_key": get_env("LLM_INTERNAL__API_KEY") or get_env("OPENAI_API_KEY") or "dummy",
+            "base_url": base_url,
+            "api_key": (
+                get_env("LLM_INTERNAL__API_KEY")
+                or get_env("OPENAI_API_KEY")
+                or get_env("OPENROUTER_API_KEY")
+                or "dummy"
+            ),
         }
 
     return {
