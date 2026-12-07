@@ -305,7 +305,7 @@ ROLE_TARGET_PHRASE_RE = re.compile(
     r"filter|link|column|dialog|modal|section|badge|toggle)\b"
 )
 
-CAMEL_CASE_RE = re.compile(r"\b([A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]+)+)\b")
+CAMEL_CASE_RE = re.compile(r"\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]+)\b")
 TITLE_PHRASE_RE = re.compile(r"\b([A-Z][a-z0-9]+(?:\s+[A-Z][A-Za-z0-9&/-]+){1,3})\b")
 
 STOPWORDS = frozenset(

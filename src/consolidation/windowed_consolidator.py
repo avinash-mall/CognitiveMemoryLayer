@@ -634,7 +634,7 @@ class WindowedMicroSleepConsolidator:
                         if hasattr(anchor_rec.timestamp, "strftime")
                         else ""
                     )
-                    val_hash = hashlib.md5(
+                    val_hash = hashlib.sha256(
                         f"{val_core.lower()}|{session_tag}|{ev_date_tag}".encode()
                     ).hexdigest()[:6]
                     key = f"{subj.lower()}:{cat_raw}:{pred_slug}_{val_hash}"

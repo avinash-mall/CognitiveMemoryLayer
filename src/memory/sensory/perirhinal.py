@@ -54,26 +54,23 @@ def _to_data_url(item: dict[str, Any], media_root: Path | None = None) -> str | 
             return raw_b64
         return f"data:{mime};base64,{raw_b64}"
     if item.get("path"):
-        root = (media_root or _media_root()).resolve()
-        candidate = Path(str(item["path"]))
-        if not candidate.is_absolute():
-            candidate = root / candidate
-        try:
-            resolved = candidate.resolve(strict=True)
-        except OSError:
+        root_real = os.path.realpath(os.fspath(media_root or _media_root()))
+        root_prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        raw_path = str(item["path"])
+        joined = raw_path if os.path.isabs(raw_path) else os.path.join(root_real, raw_path)
+        resolved_str = os.path.realpath(joined)
+        if resolved_str.startswith(root_prefix):
+            if os.path.isfile(resolved_str) and os.path.getsize(resolved_str) <= 15_000_000:
+                mime = mimetypes.guess_type(resolved_str)[0] or "image/jpeg"
+                with open(resolved_str, "rb") as fh:
+                    encoded = base64.b64encode(fh.read()).decode("ascii")
+                return f"data:{mime};base64,{encoded}"
             return None
-        try:
-            resolved.relative_to(root)
-        except ValueError:
-            logger.warning(
-                "perirhinal_media_path_rejected",
-                extra={"path": str(item["path"]), "root": str(root)},
-            )
-            return None
-        if resolved.is_file() and resolved.stat().st_size <= 15_000_000:
-            mime = mimetypes.guess_type(str(resolved))[0] or "image/jpeg"
-            encoded = base64.b64encode(resolved.read_bytes()).decode("ascii")
-            return f"data:{mime};base64,{encoded}"
+        logger.warning(
+            "perirhinal_media_path_rejected",
+            extra={"path": raw_path, "root": root_real},
+        )
+        return None
     return None
 
 

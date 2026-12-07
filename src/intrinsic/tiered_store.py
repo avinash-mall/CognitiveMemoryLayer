@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import os
 import re
 import threading
 from collections import OrderedDict
@@ -19,7 +20,7 @@ from typing import Any
 
 from .activation_hooks import CrossSpaceProjector
 
-_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_\-]+")
 
 
 def _safe_filename(model_id: str) -> str:
@@ -98,7 +99,12 @@ class TieredIntrinsicStore:
     def _projector_path(self, model_id: str) -> Path | None:
         if self.cache_dir is None:
             return None
-        return self.cache_dir / "projectors" / _safe_filename(model_id)
+        base_real = os.path.realpath(os.path.join(os.fspath(self.cache_dir), "projectors"))
+        base_prefix = base_real if base_real.endswith(os.sep) else base_real + os.sep
+        candidate_real = os.path.realpath(os.path.join(base_real, _safe_filename(model_id)))
+        if candidate_real.startswith(base_prefix):
+            return Path(candidate_real)
+        return None
 
     def register_projector(
         self,

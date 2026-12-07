@@ -221,6 +221,15 @@ _SPEAKER_TEXT_RE = re.compile(r"^\s*([A-Z][a-zA-Z0-9]{1,20})\s*(?::|said\b)")
 _YEAR_RE = re.compile(r"\b(?:19\d{2}|20\d{2})\b")
 _QUOTED_RE = re.compile(r"['\"]([^'\"]{3,40})['\"]")
 _WORD_RE = re.compile(r"[a-z0-9]+")
+_WHAT_SAID_PREFIX_RE = re.compile(r"^\s*what\s+(?:did|does|has)\s+", re.IGNORECASE)
+_SAY_WORD_RE = re.compile(r"\bsay\b", re.IGNORECASE)
+
+
+def _is_what_said_query(query: str) -> bool:
+    """Linear-time check for 'what did/does/has ... say' queries without ReDoS backtracking."""
+    first_line = query.split("\n", 1)[0]
+    prefix_match = _WHAT_SAID_PREFIX_RE.match(first_line)
+    return bool(prefix_match and _SAY_WORD_RE.search(first_line, prefix_match.end()))
 
 
 @dataclass
@@ -472,9 +481,7 @@ class CA1RealityMonitor:
                         break
 
             # Check explicit negation polarity flip on matched entity + topic/anchor
-            if not verdict.contradictions and not re.match(
-                r"^\s*what\s+(?:did|does|has)\s+.*\bsay\b", query, re.IGNORECASE
-            ):
+            if not verdict.contradictions and not _is_what_said_query(query):
                 for anc in matched_anchors:
                     neg_hits: list[str] = []
                     pos_hits = 0
