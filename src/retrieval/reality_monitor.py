@@ -26,6 +26,32 @@ from typing import Any
 
 _CONTRADICTION_JOURNAL_LOCK = threading.Lock()
 CONTRADICTION_JOURNAL: deque[dict[str, Any]] = deque(maxlen=256)
+_CONTRADICTION_TOTAL_RECORDED: int = 0
+_CONTRADICTION_EVICTED_COUNT: int = 0
+
+
+def clear_contradiction_journal() -> None:
+    """Clear the contradiction journal and reset retention counters."""
+    global _CONTRADICTION_TOTAL_RECORDED, _CONTRADICTION_EVICTED_COUNT
+    with _CONTRADICTION_JOURNAL_LOCK:
+        CONTRADICTION_JOURNAL.clear()
+        _CONTRADICTION_TOTAL_RECORDED = 0
+        _CONTRADICTION_EVICTED_COUNT = 0
+
+
+def _parse_utc_datetime(val: datetime | str | None) -> datetime | None:
+    """Normalize an optional datetime or ISO-8601 string into timezone-aware UTC."""
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val if val.tzinfo is not None else val.replace(tzinfo=UTC)
+    raw = str(val).strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    dt = datetime.fromisoformat(raw)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 def record_contradiction(
@@ -36,6 +62,7 @@ def record_contradiction(
     memory_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Append a bounded, zero-IO contradiction entry to the in-memory journal."""
+    global _CONTRADICTION_TOTAL_RECORDED, _CONTRADICTION_EVICTED_COUNT
     entry = {
         "timestamp": datetime.now(UTC).isoformat(),
         "tenant_id": tenant_id or "",
@@ -45,6 +72,17 @@ def record_contradiction(
         "memory_ids": [str(mid) for mid in (memory_ids or [])[:10]],
     }
     with _CONTRADICTION_JOURNAL_LOCK:
+        if len(CONTRADICTION_JOURNAL) == 0 and (
+            _CONTRADICTION_TOTAL_RECORDED > 0 or _CONTRADICTION_EVICTED_COUNT > 0
+        ):
+            _CONTRADICTION_TOTAL_RECORDED = 0
+            _CONTRADICTION_EVICTED_COUNT = 0
+        if (
+            CONTRADICTION_JOURNAL.maxlen is not None
+            and len(CONTRADICTION_JOURNAL) >= CONTRADICTION_JOURNAL.maxlen
+        ):
+            _CONTRADICTION_EVICTED_COUNT += 1
+        _CONTRADICTION_TOTAL_RECORDED += 1
         CONTRADICTION_JOURNAL.append(entry)
     return entry
 
@@ -62,6 +100,52 @@ def get_recent_contradictions(
         items = [e for e in items if e.get("tenant_id") == tenant_id]
     items.reverse()
     return items[:limit]
+
+
+def get_contradiction_journal_coverage(
+    window_start: datetime | str | None = None,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
+    """Report contradiction counts along with ring-buffer retention-boundary coverage."""
+    with _CONTRADICTION_JOURNAL_LOCK:
+        items = list(CONTRADICTION_JOURNAL)
+        evicted = _CONTRADICTION_EVICTED_COUNT if items else 0
+        capacity = CONTRADICTION_JOURNAL.maxlen
+
+    earliest_retained_ts: str | None = items[0]["timestamp"] if items else None
+    earliest_retained_dt = _parse_utc_datetime(earliest_retained_ts)
+    window_start_dt = _parse_utc_datetime(window_start)
+    window_start_iso = window_start_dt.isoformat() if window_start_dt is not None else None
+
+    matched = [e for e in items if tenant_id is None or e.get("tenant_id") == tenant_id]
+    if window_start_dt is not None:
+        matched = [
+            e
+            for e in matched
+            if (e_dt := _parse_utc_datetime(e.get("timestamp"))) is not None
+            and e_dt >= window_start_dt
+        ]
+
+    if evicted > 0 and (
+        window_start_dt is None
+        or (earliest_retained_dt is not None and earliest_retained_dt > window_start_dt)
+    ):
+        coverage = "lower_bound"
+        coverage_lapse = True
+    else:
+        coverage = "full"
+        coverage_lapse = False
+
+    return {
+        "count": len(matched),
+        "retained_total": len(items),
+        "capacity": capacity,
+        "evicted_count": evicted,
+        "earliest_retained_ts": earliest_retained_ts,
+        "window_start": window_start_iso,
+        "coverage": coverage,
+        "coverage_lapse": coverage_lapse,
+    }
 
 
 # Question words and sentence-initial auxiliaries that are capitalized by position

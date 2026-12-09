@@ -155,6 +155,53 @@ def _schedule_access_count_update(hippocampal: Any, records: list[Any]) -> None:
 GRAPH_RETRIEVAL_SOURCE = "graph"
 
 
+def _is_hidden_tombstone(cand: RetrievedMemory) -> bool:
+    """Return True if a candidate is a non-active tombstone that must be hidden on serve."""
+    rec = getattr(cand, "record", None)
+    if rec is None:
+        return False
+    raw_st = getattr(rec, "status", None)
+    st_val = str(getattr(raw_st, "value", raw_st) or "").strip().lower()
+    if st_val in {"deleted", "archived", "superseded"}:
+        return True
+    c_meta = getattr(rec, "metadata", None) or {}
+    return bool(c_meta.get("tombstone_hidden"))
+
+
+def _build_completeness_manifest(
+    *,
+    total_raw_candidates: int,
+    injected_count: int,
+    active_count: int,
+    quarantined_count: int,
+    tombstones_hidden: int,
+    effective_include_pending: bool,
+    rendered_memories: list[RetrievedMemory],
+) -> dict[str, Any]:
+    """Build serve-path completeness and population-conservation manifest."""
+    dropped_count = max(0, active_count - injected_count)
+    pending_excluded = 0 if effective_include_pending else quarantined_count
+    pending_rendered = (
+        sum(1 for m in rendered_memories if _is_quarantined(m)) if effective_include_pending else 0
+    )
+    return {
+        "candidates_considered": total_raw_candidates,
+        "count_rendered": injected_count,
+        "pending_excluded": pending_excluded,
+        "pending_rendered": pending_rendered,
+        "tombstones_hidden": tombstones_hidden,
+        "dropped_by_budget_or_rank": dropped_count,
+        "include_pending": effective_include_pending,
+        "is_complete_view": (
+            pending_excluded == 0 and tombstones_hidden == 0 and dropped_count == 0
+        ),
+        "population_conserved": (
+            total_raw_candidates
+            == injected_count + pending_excluded + tombstones_hidden + dropped_count
+        ),
+    }
+
+
 def drop_graph_results(memories: list[RetrievedMemory], *, enabled: bool) -> list[RetrievedMemory]:
     """Remove knowledge-graph hits from the candidate set.
 
@@ -904,20 +951,30 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     filtered_time.append(r)
                 raw_results = filtered_time
 
-            # Pre-resolution quarantine: exclude pending / unverified / quarantined traces
-            # before reranking, sufficiency assessment, and packet building.
+            # Pre-resolution quarantine & tombstone filter: exclude tombstones and
+            # pending / unverified / quarantined traces before reranking, sufficiency,
+            # and packet building.
             total_raw_candidates = len(raw_results)
+            non_tombstone_results: list[RetrievedMemory] = []
+            tombstones_hidden = 0
+            for cand in raw_results:
+                if _is_hidden_tombstone(cand):
+                    tombstones_hidden += 1
+                else:
+                    non_tombstone_results.append(cand)
+
             quarantined_candidates: list[RetrievedMemory] = []
             if not effective_include_pending:
                 active_candidates: list[RetrievedMemory] = []
-                for cand in raw_results:
+                for cand in non_tombstone_results:
                     if _is_quarantined(cand):
                         quarantined_candidates.append(cand)
                     else:
                         active_candidates.append(cand)
                 raw_results = active_candidates
             else:
-                active_candidates = list(raw_results)
+                active_candidates = list(non_tombstone_results)
+                raw_results = active_candidates
 
             # Rerank a wider pool so Neocortical facts/constraints never starve Hippocampal episodes,
             # modulated by LC-NE recommended_candidate_pool, then run Stage-2 Judged Delivery.
@@ -1458,6 +1515,15 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     "injected": injected_count,
                     "dropped_by_budget_or_rank": max(0, len(active_candidates) - injected_count),
                 }
+                retrieval_meta["completeness_manifest"] = _build_completeness_manifest(
+                    total_raw_candidates=total_raw_candidates,
+                    injected_count=injected_count,
+                    active_count=len(active_candidates),
+                    quarantined_count=quarantined_count,
+                    tombstones_hidden=tombstones_hidden,
+                    effective_include_pending=effective_include_pending,
+                    rendered_memories=packet.all_memories,
+                )
                 packet.retrieval_meta = retrieval_meta
                 packet.sufficiency = sufficiency
                 if packet.all_memories and getattr(
@@ -1480,6 +1546,15 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 "injected": injected_fallback,
                 "dropped_by_budget_or_rank": max(0, len(active_candidates) - injected_fallback),
             }
+            retrieval_meta["completeness_manifest"] = _build_completeness_manifest(
+                total_raw_candidates=total_raw_candidates,
+                injected_count=injected_fallback,
+                active_count=len(active_candidates),
+                quarantined_count=quarantined_count,
+                tombstones_hidden=tombstones_hidden,
+                effective_include_pending=effective_include_pending,
+                rendered_memories=reranked,
+            )
             fallback_packet = MemoryPacket(
                 query=query,
                 recent_episodes=reranked,

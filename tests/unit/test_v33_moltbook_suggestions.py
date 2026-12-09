@@ -36,11 +36,14 @@ from src.memory.procedural import ProceduralMemoryEngine
 from src.memory.working.chunker import SemchunkChunker
 from src.memory.working.models import ChunkType, SemanticChunk
 from src.reconsolidation.dopamine_rpe import DopamineRPEEngine
-from src.retrieval.packet_builder import MemoryPacketBuilder
+from src.retrieval.packet_builder import MemoryPacketBuilder, get_serve_status_marker
 from src.retrieval.preplay import HippocampalPreplaySimulator
 from src.retrieval.reality_monitor import (
     CONTRADICTION_JOURNAL,
+    clear_contradiction_journal,
+    get_contradiction_journal_coverage,
     get_recent_contradictions,
+    record_contradiction,
 )
 from src.retrieval.reranker import MemoryReranker
 from src.utils.embeddings import MockEmbeddingClient
@@ -1178,3 +1181,171 @@ async def test_dissent_preservation_drift_polarities_and_exception_flag() -> Non
     assert ranked[0].record.id == ep_exc.record.id
     ep_bd = next(b for b in breakdowns if b["id"] == ep_exc.record.id)
     assert "multiple_trace_epistemic_shield" in ep_bd["notes"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Priority Drift (#81), Minted Numbers (#82/#49),
+#    Serve-Path Completeness (#77), & Retention-Boundary Coverage (#80)
+# ---------------------------------------------------------------------------
+
+
+def test_priority_drift_and_minted_numbers_oracle() -> None:
+    # #81: Two competing strong obligations where one is silently flattened into a factual footnote
+    src_a = "Must encrypt every backup archive before upload."
+    src_b = "Mandatory to finish backup rotation within 5 minutes."
+    tgt_drift = "Must finish backup rotation within 5 minutes; encryption was discussed."
+    res_drift = evaluate_compaction_fidelity([src_a, src_b], tgt_drift)
+    loss_drift = res_drift["loss_profile"]
+    assert loss_drift["priority_drift"] is True
+    assert loss_drift["silently_resolved"] is True
+    assert "RESOLVED_AMBIGUITY" in loss_drift["drift_polarities"]
+    assert res_drift["advisory_only"] is True
+    assert any(
+        s["modality"] == "obligation"
+        and "encrypt every backup archive" in s["verbatim_text"].lower()
+        for s in res_drift["preserved_decision_spans"]
+    )
+
+    # Explicit resolution marker avoids silent priority drift
+    tgt_resolved = "Must finish backup rotation within 5 minutes; encryption requirement resolved by security waiver."
+    res_resolved = evaluate_compaction_fidelity([src_a, src_b], tgt_resolved)
+    assert res_resolved["loss_profile"]["priority_drift"] is False
+    assert res_resolved["loss_profile"]["silently_resolved"] is False
+
+    # Preserving both strong obligations avoids priority drift
+    tgt_both_strong = "Must encrypt every backup archive before upload; mandatory to finish backup rotation within 5 minutes."
+    res_both = evaluate_compaction_fidelity([src_a, src_b], tgt_both_strong)
+    assert res_both["loss_profile"]["priority_drift"] is False
+    assert res_both["loss_profile"]["silently_resolved"] is False
+
+    # #82/#49: Minted / unreferenced numbers guard
+    res_minted = evaluate_compaction_fidelity(
+        ["Processed items with high accuracy"],
+        "Processed 187 items with 99.9% accuracy",
+    )
+    assert res_minted["loss_profile"]["minted_numbers"] == 2
+    assert "INFLATED" in res_minted["loss_profile"]["drift_polarities"]
+    assert res_minted["advisory_only"] is True
+
+    # Number word ("two" -> "2") and episode count ("Across 3 notes" from 3 sources) are allowed
+    res_num_word = evaluate_compaction_fidelity(["Allowed two retries"], "Allowed 2 retries")
+    assert res_num_word["loss_profile"]["minted_numbers"] == 0
+    assert res_num_word["advisory_only"] is False
+
+    res_ep_count = evaluate_compaction_fidelity(
+        ["First note on cache", "Second note on cache", "Third note on cache"],
+        "Across 3 notes on cache",
+    )
+    assert res_ep_count["loss_profile"]["minted_numbers"] == 0
+    assert res_ep_count["advisory_only"] is False
+
+
+@pytest.mark.asyncio
+async def test_serve_path_completeness_manifest_and_status_marker_cotravel() -> None:
+    orch, store, emb = await _make_orchestrator()
+    tenant_id = "t-completeness-oracle"
+    try:
+        active_txt = "Production cluster uses TLS 1.3 for all external ingress endpoints."
+        pending_txt = (
+            "Unverified note: Production cluster external ingress endpoints might rotate TLS keys."
+        )
+        await store.upsert(
+            MemoryRecordCreate(
+                tenant_id=tenant_id,
+                type=MemoryType.EPISODIC_EVENT,
+                text=active_txt,
+                embedding=(await emb.embed(active_txt)).embedding,
+                confidence=0.9,
+                importance=0.8,
+                metadata={"speaker": "Alice"},
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        await store.upsert(
+            MemoryRecordCreate(
+                tenant_id=tenant_id,
+                type=MemoryType.EPISODIC_EVENT,
+                text=pending_txt,
+                embedding=(await emb.embed(pending_txt)).embedding,
+                confidence=0.9,
+                importance=0.8,
+                metadata={"epistemic_state": "pending", "speaker": "Bob"},
+                provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+            )
+        )
+
+        # Default read: pending excluded, completeness_manifest reflects incomplete view, active stamped
+        pkt_default = await orch.retriever.retrieve(
+            tenant_id,
+            "Production cluster external ingress TLS",
+            include_pending=False,
+        )
+        assert pkt_default.retrieval_meta is not None
+        manifest_def = pkt_default.retrieval_meta["completeness_manifest"]
+        assert manifest_def["pending_excluded"] == 1
+        assert manifest_def["pending_rendered"] == 0
+        assert manifest_def["is_complete_view"] is False
+        assert manifest_def["population_conserved"] is True
+        assert len(pkt_default.all_memories) >= 1
+        assert all(
+            (m.record.metadata or {}).get("serve_status_marker") == "verified_active"
+            for m in pkt_default.all_memories
+        )
+
+        # Opt-in read: pending included with marker co-travel in metadata and markdown
+        pkt_optin = await orch.retriever.retrieve(
+            tenant_id,
+            "Production cluster external ingress TLS",
+            include_pending=True,
+        )
+        assert pkt_optin.retrieval_meta is not None
+        manifest_opt = pkt_optin.retrieval_meta["completeness_manifest"]
+        assert manifest_opt["pending_excluded"] == 0
+        assert manifest_opt["pending_rendered"] == 1
+        assert manifest_opt["population_conserved"] is True
+        pending_mems = [
+            m
+            for m in pkt_optin.all_memories
+            if (m.record.metadata or {}).get("epistemic_state") == "pending"
+        ]
+        assert len(pending_mems) == 1
+        assert pending_mems[0].record.metadata["serve_status_marker"] == "quarantined:pending"
+        assert get_serve_status_marker(pending_mems[0]) == "quarantined:pending"
+
+        rendered_md = MemoryPacketBuilder().to_llm_context(pkt_optin, max_tokens=2000)
+        assert "[pending — unverified]" in rendered_md
+    finally:
+        await store.close()
+
+
+def test_contradiction_journal_retention_boundary_coverage_oracle() -> None:
+    clear_contradiction_journal()
+    t_before = datetime.now(UTC) - timedelta(seconds=1)
+    for i in range(10):
+        record_contradiction("t-cov", f"query-{i}", "reality_monitoring", f"detail-{i}")
+
+    cov_full = get_contradiction_journal_coverage(window_start=t_before, tenant_id="t-cov")
+    assert cov_full["count"] == 10
+    assert cov_full["retained_total"] == 10
+    assert cov_full["evicted_count"] == 0
+    assert cov_full["coverage"] == "full"
+    assert cov_full["coverage_lapse"] is False
+
+    # Overflow maxlen=256 with 250 more entries (total 260 -> evicted_count == 4)
+    for i in range(10, 260):
+        record_contradiction("t-cov", f"query-{i}", "reality_monitoring", f"detail-{i}")
+
+    cov_evicted = get_contradiction_journal_coverage(window_start=t_before, tenant_id="t-cov")
+    assert cov_evicted["retained_total"] == 256
+    assert cov_evicted["evicted_count"] == 4
+    assert cov_evicted["coverage"] == "lower_bound"
+    assert cov_evicted["coverage_lapse"] is True
+
+    # A recent window_start newer than earliest_retained_ts still has full coverage
+    t_recent = datetime.fromisoformat(cov_evicted["earliest_retained_ts"]) + timedelta(
+        microseconds=1
+    )
+    cov_recent = get_contradiction_journal_coverage(window_start=t_recent, tenant_id="t-cov")
+    assert cov_recent["coverage"] == "full"
+    assert cov_recent["coverage_lapse"] is False
+    clear_contradiction_journal()

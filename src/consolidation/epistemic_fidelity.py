@@ -148,6 +148,52 @@ _EXIT_TRIGGER_TOKENS: frozenset[str] = frozenset(
     {"until", "revert", "expire", "expires", "temporary", "while", "for"}
 )
 _CLAUSE_SPLIT_RE = re.compile(r"(?<=[.!?;\n])\s+|\s*[;\n]+\s*")
+_EXPLICIT_RESOLUTION_RE = re.compile(
+    r"\b(?:resolved\s+by|superseded\s+by|overruled\s+by|agreed\s+to\s+drop|explicitly\s+waived|retired\s+after)\b",
+    re.IGNORECASE,
+)
+_NUMERIC_LITERAL_RE = re.compile(r"\d+(?:\.\d+)?")
+_NUMBER_WORD_MAP: dict[str, str] = {
+    "zero": "0",
+    "one": "1",
+    "once": "1",
+    "two": "2",
+    "twice": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+    "ten": "10",
+    "eleven": "11",
+    "twelve": "12",
+    "twenty": "20",
+    "thirty": "30",
+    "fifty": "50",
+    "hundred": "100",
+    "thousand": "1000",
+}
+_GENERIC_DEONTIC_AUXILIARIES: frozenset[str] = frozenset(
+    {
+        "must",
+        "shall",
+        "required",
+        "mandatory",
+        "should",
+        "cannot",
+        "never",
+        "will",
+        "dont",
+        "hold",
+        "held",
+        "holds",
+    }
+)
+_STRONG_DEONTIC_MARKERS: frozenset[str] = (
+    _NEGATION_TOKENS | _HOLD_DEONTIC_TOKENS | frozenset({"must", "required", "mandatory", "shall"})
+)
 
 # Ordered highest-precedence deontic modality first so e.g. "must not" -> prohibition
 _PROHIBITION_RE = re.compile(
@@ -183,7 +229,7 @@ _INTENTION_RE = re.compile(
 _STRONG_MODALITIES: frozenset[str] = frozenset({"prohibition", "hold", "obligation"})
 _WEAK_MODALITIES: frozenset[str] = frozenset({"permission", "intention", "factual"})
 _PRESERVABLE_MODALITIES: frozenset[str] = frozenset(
-    {"prohibition", "hold", "permission", "refusal"}
+    {"prohibition", "hold", "obligation", "permission", "refusal"}
 )
 
 
@@ -207,6 +253,28 @@ def _extract_digit_tokens(text: str) -> set[str]:
     if not text:
         return set()
     return set(_DIGIT_TOKEN_RE.findall(text.lower()))
+
+
+def _normalize_numeric_literal(literal: str) -> str:
+    """Strip leading zeros from integer part while preserving decimal precision."""
+    if "." in literal:
+        int_part, frac_part = literal.split(".", 1)
+        return f"{int_part.lstrip('0') or '0'}.{frac_part}"
+    return literal.lstrip("0") or "0"
+
+
+def _extract_numeric_literals(text: str, *, include_decimal_int_part: bool = False) -> set[str]:
+    """Extract normalized pure numeric literals from *text*."""
+    if not text:
+        return set()
+    literals: set[str] = set()
+    for raw in _NUMERIC_LITERAL_RE.findall(text):
+        norm = _normalize_numeric_literal(raw)
+        literals.add(raw)
+        literals.add(norm)
+        if include_decimal_int_part and "." in norm:
+            literals.add(norm.split(".", 1)[0])
+    return literals
 
 
 def classify_deontic_modality(text: str) -> str:
@@ -270,18 +338,34 @@ def evaluate_compaction_fidelity(
 
     src_tokens: set[str] = set()
     src_digits: set[str] = set()
+    src_num_literals: set[str] = set()
     src_q_cues: set[str] = set()
     source_modalities: list[str] = []
+    strong_source_clauses: list[str] = []
+    seen_strong_clauses: set[str] = set()
 
     for src in clean_sources:
         src_tokens |= _tokenize(src)
         src_digits |= _extract_digit_tokens(src)
+        src_num_literals |= _extract_numeric_literals(src, include_decimal_int_part=True)
         src_q_cues |= _extract_open_question_cues(src)
         if src.strip():
             source_modalities.append(classify_deontic_modality(src))
+        for raw_clause in _CLAUSE_SPLIT_RE.split(src):
+            clause = raw_clause.strip()
+            if not clause:
+                continue
+            if classify_deontic_modality(clause) in _STRONG_MODALITIES:
+                c_low = clause.lower()
+                if c_low not in seen_strong_clauses:
+                    seen_strong_clauses.add(c_low)
+                    strong_source_clauses.append(clause)
 
     tgt_tokens = _tokenize(tgt_str)
     tgt_digits = _extract_digit_tokens(tgt_str)
+    tgt_num_literals = {
+        _normalize_numeric_literal(raw) for raw in _NUMERIC_LITERAL_RE.findall(tgt_str)
+    }
     tgt_q_cues = _extract_open_question_cues(tgt_str)
     target_modality = classify_deontic_modality(tgt_str)
 
@@ -293,6 +377,50 @@ def evaluate_compaction_fidelity(
     dropped_open_questions = len(src_q_cues - tgt_q_cues)
     dropped_exit_conditions = _count_dropped_exit_conditions(clean_sources, tgt_tokens)
     dropped_dissent = len(dropped_tokens & _DISSENT_TOKENS)
+
+    # Multi-constraint priority drift / live-tension flattening (#81)
+    unsustained_strong_clauses: set[str] = set()
+    dropped_constraint_tensions = 0
+    priority_drift = False
+    silently_resolved = False
+    if len(strong_source_clauses) >= 2 and not _EXPLICIT_RESOLUTION_RE.search(tgt_str):
+        tgt_strong_clauses: list[set[str]] = [
+            _tokenize(tc.strip())
+            for tc in _CLAUSE_SPLIT_RE.split(tgt_str)
+            if tc.strip() and classify_deontic_modality(tc.strip()) in _STRONG_MODALITIES
+        ]
+        surviving_strong_clauses = 0
+        for s_clause in strong_source_clauses:
+            c_tokens = _tokenize(s_clause)
+            content_words = {w for w in c_tokens if len(w) >= 4} - _GENERIC_DEONTIC_AUXILIARIES
+            match_pool = content_words if content_words else c_tokens
+            survived_in_clause = any(
+                (len(match_pool & tc_toks) / max(1, len(match_pool))) >= 0.4
+                for tc_toks in tgt_strong_clauses
+            )
+            marker_tokens = c_tokens & _STRONG_DEONTIC_MARKERS
+            survived_globally = (
+                (len(match_pool & tgt_tokens) / max(1, len(match_pool))) >= 0.5
+                and bool(marker_tokens)
+                and marker_tokens <= tgt_tokens
+            )
+            if survived_in_clause or survived_globally:
+                surviving_strong_clauses += 1
+            else:
+                unsustained_strong_clauses.add(s_clause.lower())
+        dropped_constraint_tensions = len(strong_source_clauses) - surviving_strong_clauses
+        if surviving_strong_clauses < len(strong_source_clauses):
+            priority_drift = True
+            silently_resolved = True
+
+    # Minted / unreferenced numbers guard (#82 rev 2 / #49 rev 15)
+    allowed_num_literals = (
+        src_num_literals
+        | {_NUMBER_WORD_MAP[w] for w in src_tokens if w in _NUMBER_WORD_MAP}
+        | {str(len(clean_sources))}
+    )
+    minted_num_set = {n for n in tgt_num_literals if n not in allowed_num_literals}
+    minted_numbers = len(minted_num_set)
 
     modality_drift = any(m in _STRONG_MODALITIES for m in source_modalities) and (
         target_modality in _WEAK_MODALITIES
@@ -306,6 +434,8 @@ def evaluate_compaction_fidelity(
         or dropped_exit_conditions > 0
         or dropped_dissent > 0
         or modality_drift
+        or priority_drift
+        or minted_numbers > 0
     )
 
     max_src = max(source_confidences) if source_confidences else base_target_confidence
@@ -319,8 +449,10 @@ def evaluate_compaction_fidelity(
         0.15 * bool(dropped_negations)
         + 0.15 * bool(dropped_deontic_holds)
         + 0.12 * bool(modality_drift)
+        + 0.12 * bool(priority_drift)
         + 0.12 * bool(dropped_exit_conditions)
         + 0.10 * bool(dropped_dissent)
+        + 0.10 * bool(minted_numbers)
         + 0.08 * bool(dropped_hedges)
         + 0.05 * bool(dropped_open_questions),
     )
@@ -343,7 +475,13 @@ def evaluate_compaction_fidelity(
 
     candidates: list[tuple[int, str, str]] = []
     seen_clauses: set[str] = set()
-    modality_priority = {"prohibition": 0, "hold": 1, "refusal": 2, "permission": 3}
+    modality_priority = {
+        "prohibition": 0,
+        "hold": 1,
+        "obligation": 1,
+        "refusal": 2,
+        "permission": 3,
+    }
 
     for src in clean_sources:
         for raw_clause in _CLAUSE_SPLIT_RE.split(src):
@@ -379,7 +517,13 @@ def evaluate_compaction_fidelity(
                 _extract_open_question_cues(clause) - tgt_q_cues
             )
             overlap_ratio = len(clause_tokens & tgt_tokens) / len(clause_tokens)
-            if epistemic_missing or exit_missing or q_missing or overlap_ratio < 0.65:
+            if (
+                epistemic_missing
+                or exit_missing
+                or q_missing
+                or overlap_ratio < 0.65
+                or clause_lower in unsustained_strong_clauses
+            ):
                 seen_clauses.add(clause_lower)
                 candidates.append((span_prio, clause, span_mod))
 
@@ -411,10 +555,12 @@ def evaluate_compaction_fidelity(
         drift_polarities.append("COMPRESSED")
     if modality_drift or dropped_deontic_holds > 0 or dropped_exit_conditions > 0:
         drift_polarities.append("SOFTENED")
-    if base_target_confidence > max_src + 0.02:
-        drift_polarities.append("INFLATED")
-    if (dropped_open_questions + dropped_dissent) > 0:
-        drift_polarities.append("RESOLVED_AMBIGUITY")
+    if base_target_confidence > max_src + 0.02 or minted_numbers > 0:
+        if "INFLATED" not in drift_polarities:
+            drift_polarities.append("INFLATED")
+    if (dropped_open_questions + dropped_dissent) > 0 or silently_resolved:
+        if "RESOLVED_AMBIGUITY" not in drift_polarities:
+            drift_polarities.append("RESOLVED_AMBIGUITY")
 
     loss_profile: dict[str, Any] = {
         "dropped_negations": dropped_negations,
@@ -424,7 +570,11 @@ def evaluate_compaction_fidelity(
         "dropped_open_questions": dropped_open_questions,
         "dropped_exit_conditions": dropped_exit_conditions,
         "dropped_dissent": dropped_dissent,
+        "dropped_constraint_tensions": dropped_constraint_tensions,
+        "minted_numbers": minted_numbers,
         "modality_drift": modality_drift,
+        "priority_drift": priority_drift,
+        "silently_resolved": silently_resolved,
         "drift_polarities": drift_polarities,
         "source_modalities": source_modalities,
         "target_modality": target_modality,

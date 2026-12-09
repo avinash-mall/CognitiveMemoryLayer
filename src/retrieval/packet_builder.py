@@ -22,6 +22,25 @@ def _is_quarantined(mem: RetrievedMemory) -> bool:
     return _get_epistemic_state(mem) in _QUARANTINED_STATES
 
 
+def get_serve_status_marker(mem: RetrievedMemory) -> str:
+    """Compute a normalized serve-time epistemic/provenance status marker for *mem*."""
+    if _is_quarantined(mem):
+        return f"quarantined:{_get_epistemic_state(mem)}"
+    rec = getattr(mem, "record", None)
+    meta = getattr(rec, "metadata", None) or {}
+    raw_status = getattr(rec, "status", None)
+    status = str(getattr(raw_status, "value", raw_status) or "").strip().lower()
+    if meta.get("tombstone_orphaned") or status in {"deleted", "archived", "superseded"}:
+        return "provenance_orphaned"
+    if meta.get("tombstone_impacted"):
+        return "provenance_discounted"
+    if meta.get("silently_resolved") or meta.get("priority_drift"):
+        return "advisory_silently_resolved"
+    if meta.get("advisory_only") or meta.get("modality_drift"):
+        return "advisory_only"
+    return "verified_active"
+
+
 def _get_constraint_activation(mem: RetrievedMemory) -> str:
     """Extract constraint activation scope from metadata or ConstraintExtractor."""
     meta = getattr(getattr(mem, "record", None), "metadata", None) or {}
@@ -253,6 +272,12 @@ class MemoryPacketBuilder:
                 else:
                     active_memories.append(mem)
             memories = active_memories
+        for mem in memories:
+            rec = getattr(mem, "record", None)
+            if rec is not None:
+                meta_copy = dict(getattr(rec, "metadata", None) or {})
+                meta_copy["serve_status_marker"] = get_serve_status_marker(mem)
+                rec.metadata = meta_copy
         packet = MemoryPacket(query=query, ranked_memories=list(memories))
         for q_mem in quarantined_memories[:3]:
             q_state = _get_epistemic_state(q_mem)
@@ -546,8 +571,12 @@ class MemoryPacketBuilder:
 
     @staticmethod
     def _advisory_suffix(mem: RetrievedMemory) -> str:
-        """Inline epistemic marker when consolidated gist dropped modality or confidence."""
+        """Inline epistemic marker for quarantined, orphaned, or advisory memories."""
+        if _is_quarantined(mem):
+            return f" [{_get_epistemic_state(mem)} — unverified]"
         meta = getattr(getattr(mem, "record", None), "metadata", None) or {}
+        if meta.get("tombstone_orphaned"):
+            return " [provenance-orphaned — verify source]"
         if meta.get("advisory_only") or meta.get("modality_drift"):
             return " [advisory-only — verify source]"
         return ""
@@ -942,7 +971,9 @@ class MemoryPacketBuilder:
             if not ((packet.procedures or proc_lines) and remaining > 120):
                 return False
             p_hdr = "## Procedural Skill Playbooks\n"
-            p_items = list(proc_lines[:3]) + [p.record.text for p in packet.procedures[:3]]
+            p_items = list(proc_lines[:3]) + [
+                f"{p.record.text}{self._advisory_suffix(p)}" for p in packet.procedures[:3]
+            ]
             p_body = "".join(f"- {ln}\n" for ln in p_items[:4])
             p_block = p_hdr + p_body + "\n"
             if len(p_block) <= remaining:
