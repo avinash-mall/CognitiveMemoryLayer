@@ -147,12 +147,14 @@ class ConsolidationWorker:
                 if not isinstance(cdict, dict):
                     continue
                 try:
+                    desc_text = cdict.get("description", ep.text)
                     c = ConstraintObject(
                         constraint_type=cdict.get("constraint_type", "value"),
                         subject=cdict.get("subject", "user"),
-                        description=cdict.get("description", ep.text),
+                        description=desc_text,
                         scope=cdict.get("scope", []),
-                        activation=cdict.get("activation", ""),
+                        activation=cdict.get("activation")
+                        or ConstraintExtractor.extract_activation(str(desc_text or "")),
                         status=cdict.get("status", "active"),
                         confidence=float(cdict.get("confidence", 0.7)),
                         provenance=cdict.get("provenance", []),
@@ -176,6 +178,7 @@ class ConsolidationWorker:
                                 subject="user",
                                 description=str(old.value),
                                 scope=getattr(old, "context_tags", None) or [],
+                                activation=ConstraintExtractor.extract_activation(str(old.value)),
                             )
                             if await ConstraintExtractor.detect_supersession(
                                 old_obj, c, llm_client=self.llm

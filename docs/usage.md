@@ -1,6 +1,6 @@
 # CML Usage Documentation
 
-Last verified: 2026-12-05
+Last verified: 2026-12-09
 
 > **Related Docs:** [README](../README.md) · [Architecture & Neuroscience](./architecture.md) · [Evaluations & Benchmarks](./evaluations.md) · [Architecture State](./STATE.md)
 
@@ -120,6 +120,23 @@ python evaluation/scripts/run_longmemeval_v2_local.py \
 
 To use the official paper reader/controller and judge instead, serve `Qwen/Qwen3.5-9B` with `bash evaluation/scripts/serve_qwen35_9b.sh`, add `--consolidate-windowed` to the pre-ingest step, and pass `--local-model Qwen/Qwen3.5-9B --evaluator-model openai/gpt-5.2 --evaluator-base-url https://openrouter.ai/api/v1 --evaluator-api-key-env EVALUATOR_API_KEY`. See [evaluation/README.md](../evaluation/README.md).
 
+### Cognitive Fidelity, Quarantine & Tombstone A/B (`scripts/eval_v33_suggestions_ab.py`)
+
+Run the deterministic offline A/B harness (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`) covering all 5 quality tracks (12 metrics) and 5 latency benchmarks:
+
+```bash
+EMBEDDING_INTERNAL__PROVIDER=mock FEATURES__USE_LLM_ENABLED=false \
+  python scripts/eval_v33_suggestions_ab.py --mode record --label treatment_v33 --output treatment.json
+
+python scripts/eval_v33_suggestions_ab.py \
+  --mode compare \
+  --control control.json \
+  --treatment treatment.json \
+  --report ab_report.md
+```
+
+Committed A/B baseline vs. treatment summary: [`evaluation/results/v33_cognitive_fidelity_2026-12-09_ab_summary.json`](../evaluation/results/v33_cognitive_fidelity_2026-12-09_ab_summary.json).
+
 ## API Base And Auth
 
 Base path: `/api/v1`
@@ -209,12 +226,17 @@ Security behavior:
   `sweeps_run`, `tasks_enqueued`, `consolidations_run` and `pending_tasks`. Counts rather
   than config, because the scheduler previously had no caller and reading the
   configuration would have said it was enabled.
-- `ReadMemoryRequest.max_results` max is `50`; optional `namespace` strictly isolates retrieval across episodic vectors, BM25, graph, and semantic facts (`read()`, `read_stream()`, `get_context()`, `search()`, and `NamespacedClient` forward `namespace`). Optional `fast_mode=True` bypasses heavy LLM expansion/reranking for sub-`250ms` median reads (`211ms` median). Optional `target_model` (also accepted on `ProcessTurnRequest` / `POST /memory/turn`) tailors ActiveCML `retrieval_meta.intrinsic_injection` (model-aligned `logit_bias`, APC XML / Anthropic ephemeral `cache_control` / Gemini `system_instruction`, steering layers, and LoRA routing) to the caller's target LLM.
+- `ReadMemoryRequest.max_results` max is `50`; optional `namespace` strictly isolates retrieval across episodic vectors, BM25, graph, and semantic facts (`read()`, `read_stream()`, `get_context()`, `search()`, and `NamespacedClient` forward `namespace`). Optional `include_pending: bool = False` (accepted on `POST /memory/read` and `py-cml` `read()`, `read_stream()`, `search()`, `get_context()`) opts in to retrieving records quarantined with `epistemic_state` in `{"pending", "unverified", "quarantined"}`. Optional `fast_mode=True` bypasses heavy LLM expansion/reranking for sub-`250ms` median reads (`211ms` median). Optional `target_model` (also accepted on `ProcessTurnRequest` / `POST /memory/turn`) tailors ActiveCML `retrieval_meta.intrinsic_injection` (model-aligned `logit_bias`, APC XML / Anthropic ephemeral `cache_control` / Gemini `system_instruction`, `steering_vectors_b64` / `steering_layer_scales`, and LoRA routing) to the caller's target LLM.
+- **Write Metadata Conventions (`WriteMemoryRequest.metadata` / `WriteBatchTurn.metadata`):**
+  - `write_intent`: `"submit" | "repair" | "retry" | "reverify"` — salts episodic dedup keys across `(tenant_id, namespace, write_intent, actor, text)`, exempts `repair`/`retry`/`reverify` from `WriteGate` duplicate rejection, and links causal `prior_episode_id` / `supersedes_id` history.
+  - `epistemic_state`: `"pending" | "unverified" | "quarantined"` — quarantines pre-resolution writes from default reads (`include_pending=False`) and blocks neocortical promotion.
+  - `source_trust`: `"untrusted_external"` — enforces a trust boundary preventing promotion into neocortical constraints, semantic facts, Proustian cues, or DMN self-profiles.
+  - `anomaly_flag`: `true` — marks anomaly-lane traces for forgetting duplicate-pruning protection (automatically tagged as `anomaly_lane` on `/memory/feedback` when `|rpe_delta| >= 0.35`).
 - `POST /memory/generate` (`IntrinsicGenerateRequest`) retrieves memories and executes ActiveCML intrinsic generation (`provider="auto"|"hf_whitebox"|"openai_compatible"|"anthropic"|"gemini"`).
 - `POST /memory/intrinsic/calibrate` (`IntrinsicCalibrateRequest`) calibrates a `CrossSpaceProjector` (`rank`, `reg`) for `model_id` from explicit `(embeddings, hidden_by_layer)` pairs or a registered white-box HF model.
 - `GET /api/v1/dashboard/intrinsic/overview` (`DashboardIntrinsicOverviewResponse`, admin auth) reports `enabled`, `default_target_model`, `vram_guardrail_allow_hf_load`, `registered_hf_models`, `calibrated_projectors`, `domain_lora_adapters`, `cache_stats`, and `supported_families`.
 - `ReadMemoryRequest.format` supports `packet`, `list`, and `llm_context`.
-- `ReadMemoryResponse` includes optional `retrieval_meta` (including `working_memory`, `associative_adapter`, `neuromodulation`, and `llm_grounding`). In `py-cml` `3.2.0`, `ReadResponse` exposes `result.working_memory`, `result.state_transitions` (`MemoryType.STATE_TRANSITION`), `result.gotchas` (`MemoryType.GOTCHA`), and `result.format_invariant_constraints(header=...)` (rendering `[Causal]`, `[State]`, `[Goal]`, `[Value]`, `[Policy]`, `[Gotcha]`).
+- `ReadMemoryResponse` includes optional `retrieval_meta` (including `working_memory`, `associative_adapter`, `neuromodulation`, `llm_grounding`, `pathway_diagnostics`, `quarantine`, `exclusion_summary`, and `intrinsic_injection` with `steering_vectors_b64` / `steering_layer_scales` for multi-layer Basalt/HTTP steering). In `py-cml` `3.2.0`, `ReadResponse` exposes `result.working_memory`, `result.state_transitions` (`MemoryType.STATE_TRANSITION`), `result.gotchas` (`MemoryType.GOTCHA`), and `result.format_invariant_constraints(header=...)` (rendering `[Causal]`, `[State]`, `[Goal]`, `[Value]`, `[Policy]`, `[Gotcha]`, and `[Scope: ...]`).
 - `WriteBatchTurn` (`POST /memory/write_batch` / `memory.write_batch()`) accepts optional `namespace`, `memory_type` (including `state_transition` and `gotcha`), and `context_tags`; when `X-Eval-Mode: true` (`eval_mode=True`) is sent on `POST /memory/write_batch`, `WriteBatchResponse` includes `eval_outcomes` and per-turn `eval_details`. Client `write_batch()` automatically chunks requests at `500` turns and aggregates counts/details.
 - `WindowConsolidateRequest` (`POST /memory/consolidate_windowed` / `memory.consolidate_windowed()`) accepts optional `namespace`, `session_id`, `max_episodes`, and `use_llm`.
 - Streaming read (`/memory/read/stream`) emits item events and a final `done` event with summary metadata.
@@ -282,8 +304,8 @@ Source of truth: `IntrinsicSettings` in `src/core/config.py`:
 
 | Env Var | Default | Purpose |
 | :--- | :---: | :--- |
-| `INTRINSIC__DEFAULT_TARGET_MODEL` | `null` | Default target model ID for ActiveCML spec synthesis when `target_model` is omitted |
-| `INTRINSIC__CACHE_DIR` | `.cache/cml_intrinsic` | Cold-tier directory for calibrated `CrossSpaceProjector` `.npz` files and distilled LoRA adapters |
+| `INTRINSIC__DEFAULT_TARGET_MODEL` | `null` | Default target model ID for ActiveCML spec synthesis when `target_model` is omitted (e.g. `Qwen/Qwen4-35B-A3B` / `qwen4-35b-a3b`) |
+| `INTRINSIC__CACHE_DIR` | `.cache/cml_intrinsic` | Cold-tier directory honored by `TieredIntrinsicStore` for calibrated `CrossSpaceProjector` `.npz` files and distilled LoRA adapters |
 | `INTRINSIC__MAX_VRAM_MB` | `1024` | Hot-tier GPU VRAM budget (MB) before demoting cached KV tensors to CPU RAM |
 | `INTRINSIC__MAX_RAM_MB` | `2048` | Warm-tier CPU RAM budget (MB) for evicted KV/steering caches |
 | `INTRINSIC__ENABLE_KNN_LM` | `true` | Enable non-parametric kNN-LM logit interpolation on white-box HF models |

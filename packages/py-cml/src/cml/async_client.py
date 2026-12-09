@@ -202,6 +202,7 @@ class AsyncCognitiveMemoryLayer:
         namespace: str | None = None,
         fast_mode: bool = False,
         target_model: str | None = None,
+        include_pending: bool = False,
     ) -> ReadResponse:
         """Retrieve memories by query."""
         self._ensure_same_loop()
@@ -218,6 +219,8 @@ class AsyncCognitiveMemoryLayer:
             fast_mode=fast_mode,
             target_model=target_model,
         )
+        if include_pending:
+            body["include_pending"] = True
         return ReadResponse(**(await self._transport.request("POST", "/memory/read", json=body)))
 
     async def _read_session(
@@ -234,6 +237,7 @@ class AsyncCognitiveMemoryLayer:
         user_timezone: str | None = None,
         fast_mode: bool = False,
         target_model: str | None = None,
+        include_pending: bool = False,
     ) -> ReadResponse:
         """Retrieve memories scoped to a specific session id."""
         self._ensure_same_loop()
@@ -249,6 +253,8 @@ class AsyncCognitiveMemoryLayer:
             fast_mode=fast_mode,
             target_model=target_model,
         )
+        if include_pending:
+            body["include_pending"] = True
         return ReadResponse(
             **(await self._transport.request("POST", f"/session/{session_id}/read", json=body))
         )
@@ -266,6 +272,7 @@ class AsyncCognitiveMemoryLayer:
         user_timezone: str | None = None,
         fast_mode: bool = False,
         target_model: str | None = None,
+        include_pending: bool = False,
     ) -> ReadResponse:
         """Read with graceful degradation on connection/timeout failure."""
         self._ensure_same_loop()
@@ -281,6 +288,7 @@ class AsyncCognitiveMemoryLayer:
                 user_timezone=user_timezone,
                 fast_mode=fast_mode,
                 target_model=target_model,
+                include_pending=include_pending,
             )
         except ConnectionError:
             logger.warning("CML server unreachable, returning empty context", exc_info=False)
@@ -301,6 +309,7 @@ class AsyncCognitiveMemoryLayer:
         user_timezone: str | None = None,
         fast_mode: bool = False,
         target_model: str | None = None,
+        include_pending: bool = False,
     ) -> AsyncIterator[MemoryItem]:
         """Stream memories incrementally via Server-Sent Events (SSE)."""
         self._ensure_same_loop()
@@ -315,6 +324,8 @@ class AsyncCognitiveMemoryLayer:
             fast_mode=fast_mode,
             target_model=target_model,
         )
+        if include_pending:
+            body["include_pending"] = True
         async for data in self._transport.stream_sse("/memory/read/stream", json_body=body):
             yield MemoryItem(**data)
 
@@ -1237,6 +1248,7 @@ class AsyncSessionScope:
         user_timezone: str | None = None,
         fast_mode: bool = False,
         target_model: str | None = None,
+        include_pending: bool = False,
     ) -> ReadResponse:
         return await self._parent._read_session(
             self.session_id,
@@ -1250,6 +1262,7 @@ class AsyncSessionScope:
             user_timezone=user_timezone,
             fast_mode=fast_mode,
             target_model=target_model,
+            include_pending=include_pending,
         )
 
     async def turn(

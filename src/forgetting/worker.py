@@ -95,8 +95,14 @@ class ForgettingWorker:
         mem_types_by_id = {
             str(m.id): (m.type.value if hasattr(m.type, "value") else str(m.type)) for m in memories
         }
+        anomaly_ids = {
+            str(m.id)
+            for m in memories
+            if isinstance(m.metadata, dict)
+            and (m.metadata.get("anomaly_lane") or m.metadata.get("anomaly_flag"))
+        }
         dup_operations = self._plan_duplicate_resolution(
-            duplicates, mem_types_by_id=mem_types_by_id
+            duplicates, mem_types_by_id=mem_types_by_id, exempt_ids=anomaly_ids
         )
         operations.extend(dup_operations)
 
@@ -156,6 +162,7 @@ class ForgettingWorker:
         duplicates: list[InterferenceResult],
         *,
         mem_types_by_id: dict[str, str] | None = None,
+        exempt_ids: set[str] | None = None,
     ) -> list[ForgettingOperation]:
         """Plan operations to resolve duplicates (keep one, delete other)."""
         operations: list[ForgettingOperation] = []
@@ -171,7 +178,9 @@ class ForgettingWorker:
                 )
             else:
                 to_delete = dup.interfering_memory_id
-            if mem_types_by_id and mem_types_by_id.get(str(to_delete)) in protected:
+            if (mem_types_by_id and mem_types_by_id.get(str(to_delete)) in protected) or (
+                exempt_ids and str(to_delete) in exempt_ids
+            ):
                 continue
             operations.append(
                 ForgettingOperation(

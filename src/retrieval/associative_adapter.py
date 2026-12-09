@@ -137,10 +137,36 @@ class AssociativeResidualAdapter:
         adapter.proj_b = np.asarray(raw["proj_b"], dtype=np.float32)
         return adapter
 
-    def invalidate_tenant_cache(self, tenant_id: str) -> None:
+    def invalidate_tenant_cache(self, tenant_id: str | None = None) -> None:
+        if tenant_id is None:
+            self._bridge_cache.clear()
+            return
         stale = [k for k in self._bridge_cache if k[0] == tenant_id]
         for k in stale:
             self._bridge_cache.pop(k, None)
+
+    @staticmethod
+    def _is_eligible_bridge_record(rec: Any) -> bool:
+        """Return True iff record is active, non-expired, and not epistemically quarantined."""
+        status = getattr(rec, "status", "active")
+        status_val = str(getattr(status, "value", status)).lower()
+        if status_val != "active":
+            return False
+        meta = getattr(rec, "metadata", None) or {}
+        ep_state = str(meta.get("epistemic_state") or "").strip().lower()
+        if ep_state in {"pending", "unverified", "quarantined"}:
+            return False
+        valid_to = getattr(rec, "valid_to", None)
+        if valid_to is not None:
+            from datetime import UTC, datetime
+
+            from ..storage.utils import naive_utc
+
+            vt_utc = naive_utc(valid_to)
+            now_utc = naive_utc(datetime.now(UTC))
+            if vt_utc is not None and now_utc is not None and vt_utc <= now_utc:
+                return False
+        return True
 
     async def _get_bridge_bank(
         self,
@@ -175,6 +201,8 @@ class AssociativeResidualAdapter:
         cue_pairs: list[tuple[list[float], str]] = []
         parent_uuids: set[UUID] = set()
         for r in rows or []:
+            if not self._is_eligible_bridge_record(r):
+                continue
             meta = getattr(r, "metadata", None) or {}
             if not (meta.get("proustian_cue_pointer") or meta.get("is_prospective_index")):
                 continue
@@ -206,7 +234,9 @@ class AssociativeResidualAdapter:
         parent_emb_by_id = {
             str(p.id): p.embedding
             for p in (parents or [])
-            if getattr(p, "embedding", None) and getattr(p, "tenant_id", None) == tenant_id
+            if getattr(p, "embedding", None)
+            and getattr(p, "tenant_id", None) == tenant_id
+            and self._is_eligible_bridge_record(p)
         }
 
         c_list: list[list[float]] = []

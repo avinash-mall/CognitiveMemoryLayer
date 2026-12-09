@@ -19,7 +19,7 @@ from ..memory.neocortical.schemas import FactCategory
 from ..memory.working.models import SemanticChunk
 from ..utils.llm import LLMClient
 from ..utils.parsing import safe_float, safe_int
-from .constraint_extractor import ConstraintObject
+from .constraint_extractor import ConstraintExtractor, ConstraintObject
 from .write_time_facts import ExtractedFact
 
 
@@ -371,13 +371,20 @@ class UnifiedWritePathExtractor:
             scope_list: list[str] = (
                 [s for s in raw_scope if isinstance(s, str)] if isinstance(raw_scope, list) else []
             )
+            desc = item.get("description", chunk.text[:500])
+            raw_act = item.get("activation")
+            activation = (
+                raw_act.strip()
+                if isinstance(raw_act, str) and raw_act.strip()
+                else ConstraintExtractor.extract_activation(str(desc or ""))
+            )
             constraints.append(
                 ConstraintObject(
                     constraint_type=ctype,
                     subject=item.get("subject", "user"),
-                    description=item.get("description", chunk.text[:500]),
+                    description=desc,
                     scope=scope_list,
-                    activation="",
+                    activation=activation,
                     status="active",
                     confidence=safe_float(item.get("confidence", 0.7), 0.7),
                     valid_from=chunk.timestamp,

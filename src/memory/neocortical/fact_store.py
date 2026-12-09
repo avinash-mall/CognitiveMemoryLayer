@@ -286,7 +286,7 @@ class SemanticFactStore:
                     ),
                 ]
             )
-            order_cols = (
+            order_cols: tuple[Any, ...] = (
                 SemanticFactModel.confidence.desc(),
                 SemanticFactModel.updated_at.desc(),
             )
@@ -523,6 +523,71 @@ class SemanticFactStore:
             result = await session.execute(stmt)
             await session.commit()
             return result.rowcount > 0
+
+    async def propagate_tombstones(
+        self,
+        tenant_id: str,
+        forgotten_ids: list[str],
+        action: str = "delete",
+    ) -> int:
+        """Propagate forgotten/invalidated episode tombstones to semantic facts."""
+        forgotten_set = {str(fid) for fid in forgotten_ids if fid}
+        if not forgotten_set:
+            return 0
+        async with self.session_factory() as session:
+            q = select(SemanticFactModel).where(
+                and_(
+                    SemanticFactModel.tenant_id == tenant_id,
+                    SemanticFactModel.is_current.is_(True),
+                    SemanticFactModel.evidence_ids.overlap(list(forgotten_set)),
+                )
+            )
+            result = await session.execute(q)
+            facts = result.scalars().all()
+            if not facts:
+                return 0
+
+            now = naive_utc(datetime.now(UTC))
+            affected = 0
+            for fact in facts:
+                orig_ev = [str(x) for x in (fact.evidence_ids or []) if x]
+                remaining_ev = [x for x in orig_ev if x not in forgotten_set]
+                if len(remaining_ev) == len(orig_ev):
+                    continue
+                orphan_ratio = (
+                    1.0
+                    if not remaining_ev
+                    else (len(orig_ev) - len(remaining_ev)) / max(1, len(orig_ev))
+                )
+                if not remaining_ev and action in ("delete", "incorrect"):
+                    fact.is_current = False
+                    fact.valid_to = now
+                    fact.evidence_ids = []
+                    fact.evidence_count = 0
+                    fact.updated_at = now
+                else:
+                    fact.evidence_ids = remaining_ev
+                    fact.evidence_count = len(remaining_ev)
+                    fact.confidence = round(
+                        float(fact.confidence or 0.0)
+                        * (0.5 if not remaining_ev else (1.0 - 0.5 * orphan_ratio)),
+                        4,
+                    )
+                    tags = [
+                        str(t)
+                        for t in (fact.context_tags or [])
+                        if not str(t).startswith("tombstone:ratio:")
+                        and str(t) != "tombstone:orphaned"
+                    ]
+                    tags.append("tombstone:orphaned")
+                    tags.append(f"tombstone:ratio:{orphan_ratio:.2f}")
+                    fact.context_tags = tags
+                    fact.updated_at = now
+                affected += 1
+
+            if affected:
+                await session.commit()
+            return affected
 
     async def _get_existing_fact(
         self,

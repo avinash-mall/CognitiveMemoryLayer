@@ -153,3 +153,11 @@ class NoOpFactStore:
         reason: str = "superseded",
     ) -> bool:
         return False
+
+    async def propagate_tombstones(
+        self,
+        tenant_id: str,
+        forgotten_ids: list[str],
+        action: str = "delete",
+    ) -> int:
+        return 0

@@ -107,6 +107,18 @@ class WriteGate:
                 reason="Contains potential secrets - skipping",
             )
 
+        write_intent = (
+            str(
+                (context or {}).get("write_intent")
+                or (context or {}).get("intent")
+                or (getattr(chunk, "metadata", None) or {}).get("write_intent")
+                or (getattr(chunk, "metadata", None) or {}).get("intent")
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+
         redaction_required: bool
         # Master PII switch: when disabled, skip all PII detection (eval mode)
         if not settings.pii_redaction_enabled:
@@ -143,6 +155,9 @@ class WriteGate:
             if precomputed_novelty is not None
             else self._compute_novelty(chunk, existing_memories)
         )
+        if write_intent in {"repair", "retry", "reverify"}:
+            novelty = max(novelty, 0.85)
+            importance = max(importance, self.config.min_importance)
         memory_types = self._determine_memory_types(
             chunk, effective_chunk_type=effective_chunk_type
         )

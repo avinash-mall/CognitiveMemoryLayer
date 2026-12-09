@@ -255,5 +255,11 @@ def get_tiered_intrinsic_store() -> TieredIntrinsicStore:
     """Return singleton TieredIntrinsicStore instance."""
     global _DEFAULT_TIERED_STORE
     if _DEFAULT_TIERED_STORE is None:
-        _DEFAULT_TIERED_STORE = TieredIntrinsicStore()
+        cache_dir = Path(
+            os.environ.get(
+                "INTRINSIC__CACHE_DIR",
+                str(Path(__file__).resolve().parents[2] / ".cache" / "cml_intrinsic"),
+            )
+        )
+        _DEFAULT_TIERED_STORE = TieredIntrinsicStore(cache_dir=cache_dir)
     return _DEFAULT_TIERED_STORE

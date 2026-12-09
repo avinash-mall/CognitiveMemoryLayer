@@ -81,6 +81,7 @@ For **EmbeddedCognitiveMemoryLayer**, use `EmbeddedConfig` (or pass constructor 
 | **database** | `EmbeddedDatabaseConfig`: `database_url` (default SQLite), optional Neo4j/Redis |
 | **embedding** | `EmbeddedEmbeddingConfig`: `provider`, `model` (set `EMBEDDING_INTERNAL__MODEL` in .env), `dimensions` (set `EMBEDDING_INTERNAL__DIMENSIONS` in .env; default 768), `api_key`, `base_url` |
 | **llm** | `EmbeddedLLMConfig`: `provider`, `model` (set `LLM_INTERNAL__MODEL` in .env), `api_key`, `base_url` (any OpenAI-compatible endpoint) |
+| **intrinsic** | `INTRINSIC__CACHE_DIR` env var: directory where `TieredIntrinsicStore` persists calibrated `.npz` `CrossSpaceProjector` weights and intrinsic artifacts across restarts (defaults to `.cache/cml_intrinsic` under the repo root) |
 | **auto_consolidate** / **auto_forget** | Optional background tasks (default `False`) |
 
 **Lite mode** uses SQLite (in-memory or file via `db_path`) and local sentence-transformers embeddings. **Standard** and **full** modes require PostgreSQL, Neo4j, and Redis and are not yet implemented in the SDK.

@@ -160,3 +160,15 @@ When installed via `pip install "cognitive-memory-layer[eval]"` outside the repo
 - **Sample loading** works anywhere — the unified JSON file loader is built into the package.
 - **LLM-as-judge** (Phase C) requires the `evaluation/locomo_plus/` directory from the CML repository, as it uses prompt templates and judge logic from `task_eval/`. Point `--repo-root` to a CML checkout, or run from within the repo.
 - The `validate`, `report`, and `compare` commands work fully standalone with any output JSON files.
+
+## Embedded Deterministic Quality & Latency A/B Verification
+
+Alongside full LoCoMo-Plus server benchmarks, the repository includes [`scripts/eval_v33_suggestions_ab.py`](../../../scripts/eval_v33_suggestions_ab.py) for offline, deterministic quality and latency A/B verification over the embedded SQLite engine (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`). It benchmarks p50/p95/p99 embedded read/write latencies as well as safety & fidelity behaviors (`write_intent` dedup, `include_pending` quarantine, `propagate_tombstones`, conditional scope constraints, epistemic compaction fidelity, and `anomaly_lane` protection):
+
+```bash
+# Record metrics from the current worktree
+python scripts/eval_v33_suggestions_ab.py --mode record --label treatment --output treatment.json
+
+# Compare two recorded snapshots and emit an A/B summary report
+python scripts/eval_v33_suggestions_ab.py --mode compare --control control.json --treatment treatment.json --report ab_report.md
+```

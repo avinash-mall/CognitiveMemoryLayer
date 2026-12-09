@@ -3,9 +3,50 @@
 import json
 import re
 from datetime import datetime
+from typing import Any
 
 from ..core.enums import MemoryType
 from ..core.schemas import MemoryPacket, RetrievedMemory, source_label
+
+_QUARANTINED_STATES = frozenset({"pending", "unverified", "quarantined"})
+
+
+def _get_epistemic_state(mem: RetrievedMemory) -> str:
+    """Return normalized epistemic_state from a retrieved memory's metadata."""
+    meta = getattr(getattr(mem, "record", None), "metadata", None) or {}
+    return str(meta.get("epistemic_state") or "").strip().lower()
+
+
+def _is_quarantined(mem: RetrievedMemory) -> bool:
+    """Return True if memory is pending, unverified, or quarantined."""
+    return _get_epistemic_state(mem) in _QUARANTINED_STATES
+
+
+def _get_constraint_activation(mem: RetrievedMemory) -> str:
+    """Extract constraint activation scope from metadata or ConstraintExtractor."""
+    meta = getattr(getattr(mem, "record", None), "metadata", None) or {}
+    constraints_meta = meta.get("constraints")
+    if isinstance(constraints_meta, list):
+        for entry in constraints_meta:
+            if isinstance(entry, dict):
+                act = str(entry.get("activation") or "").strip()
+                if act:
+                    return act
+    act_top = str(meta.get("activation") or "").strip()
+    if act_top:
+        return act_top
+    try:
+        from ..extraction.constraint_extractor import ConstraintExtractor
+
+        extract_fn = getattr(ConstraintExtractor, "extract_activation", None)
+        if callable(extract_fn):
+            act = str(extract_fn(getattr(mem.record, "text", "") or "") or "").strip()
+            if act:
+                return act
+    except Exception:
+        pass
+    return ""
+
 
 # Fallback constants when config unavailable (BUG-02: avoid diluting constraints).
 # Keep EPISODE_RELEVANCE_THRESHOLD in step with RetrievalSettings.episode_relevance_
@@ -199,10 +240,24 @@ class MemoryPacketBuilder:
         query: str,
         include_provenance: bool = True,
         llm_grounding: dict | None = None,
+        include_pending: bool = False,
     ) -> MemoryPacket:
         """Build a memory packet from retrieved memories."""
         _ = include_provenance
+        quarantined_memories: list[RetrievedMemory] = []
+        if not include_pending:
+            active_memories: list[RetrievedMemory] = []
+            for mem in memories:
+                if _is_quarantined(mem):
+                    quarantined_memories.append(mem)
+                else:
+                    active_memories.append(mem)
+            memories = active_memories
         packet = MemoryPacket(query=query, ranked_memories=list(memories))
+        for q_mem in quarantined_memories[:3]:
+            q_state = _get_epistemic_state(q_mem)
+            q_text = str(getattr(q_mem.record, "text", "") or "")[:90]
+            packet.open_questions.append(f"Quarantined ({q_state}): {q_text}")
         for mem in memories:
             mem_type = mem.record.type
             if mem_type == MemoryType.SEMANTIC_FACT:
@@ -223,6 +278,11 @@ class MemoryPacketBuilder:
             packet.warnings.extend(conflicts)
         if constraint_warnings:
             packet.warnings.extend(constraint_warnings)
+
+        structured_conflicts: list[dict[str, Any]] = [
+            {"type": "packet_conflict", "detail": c_msg} for c_msg in conflicts
+        ]
+        rm_warnings_logged: list[str] = []
 
         # CA1 Comparator & Orbitofrontal Reality Monitoring: use LLM_INTERNAL grounding
         # verdict when available (eliminating regex presupposition false positives) combined
@@ -246,6 +306,7 @@ class MemoryPacketBuilder:
                             for w in swap_warnings:
                                 if w not in packet.warnings:
                                     packet.warnings.append(w)
+                                    rm_warnings_logged.append(w)
                         else:
                             snote = str((llm_grounding or {}).get("swap_note") or "").strip()
                             detail = f" ({snote})" if snote else ""
@@ -256,10 +317,12 @@ class MemoryPacketBuilder:
                                 f'asked person, reply ONLY: "I don\'t have information about that from our previous conversations."'
                             )
                             packet.warnings.append(w_msg)
+                            rm_warnings_logged.append(w_msg)
                     elif g_verdict == "unsupported_premise":
                         for w in swap_warnings:
                             if w not in packet.warnings:
                                 packet.warnings.append(w)
+                                rm_warnings_logged.append(w)
                         sel_cnt = int((llm_grounding or {}).get("selected_count") or 0)
                         if not swap_warnings and sel_cnt == 0:
                             w_unv = (
@@ -269,17 +332,53 @@ class MemoryPacketBuilder:
                                 'context, reply ONLY: "I don\'t have information about that from our previous conversations."'
                             )
                             packet.warnings.append(w_unv)
+                            rm_warnings_logged.append(w_unv)
                     elif g_verdict == "inferable":
                         for w in swap_warnings:
                             if w not in packet.warnings:
                                 packet.warnings.append(w)
+                                rm_warnings_logged.append(w)
                     # When g_verdict == "supported", suppress noisy regex Presupposition Notes!
                 else:
                     for w in verdict.warnings:
                         if w not in packet.warnings:
                             packet.warnings.append(w)
+                            rm_warnings_logged.append(w)
         except Exception:
             pass
+
+        for rw in rm_warnings_logged:
+            structured_conflicts.append({"type": "reality_monitoring", "detail": rw})
+
+        if structured_conflicts:
+            try:
+                from .reality_monitor import record_contradiction
+
+                tenant_id = (
+                    str(getattr(memories[0].record, "tenant_id", "") or "") if memories else ""
+                )
+                mem_ids = [str(m.record.id) for m in memories[:10] if getattr(m, "record", None)]
+                for item in structured_conflicts:
+                    record_contradiction(
+                        tenant_id,
+                        query,
+                        str(item["type"]),
+                        str(item["detail"]),
+                        memory_ids=mem_ids,
+                    )
+            except Exception:
+                pass
+            meta_copy = dict(packet.retrieval_meta or {})
+            rm_meta = dict(meta_copy.get("reality_monitoring") or {})
+            rm_meta["conflicts"] = structured_conflicts
+            meta_copy["reality_monitoring"] = rm_meta
+            packet.retrieval_meta = meta_copy
+        elif memories:
+            meta_copy = dict(packet.retrieval_meta or {})
+            rm_meta = dict(meta_copy.get("reality_monitoring") or {})
+            rm_meta.setdefault("conflicts", [])
+            meta_copy["reality_monitoring"] = rm_meta
+            packet.retrieval_meta = meta_copy
 
         for mem in memories:
             if mem.record.confidence < 0.5:
@@ -310,10 +409,16 @@ class MemoryPacketBuilder:
 
         for candidate in ordered:
             cand_key = getattr(candidate.record, "key", None) or ""
+            cand_act = _get_constraint_activation(candidate).lower()
             suppressed = False
             for newer in kept:
                 newer_key = getattr(newer.record, "key", None) or ""
                 if cand_key and newer_key and cand_key == newer_key:
+                    newer_act = _get_constraint_activation(newer).lower()
+                    if cand_act == "" and newer_act != "":
+                        continue
+                    if cand_act != "" and newer_act != "" and cand_act != newer_act:
+                        continue
                     warnings.append(
                         f"Suppressed older constraint for key '{cand_key}' in favor of newer statement."
                     )
@@ -438,6 +543,14 @@ class MemoryPacketBuilder:
             ):
                 return f"{subj_clean}: {cleaned}"
         return cleaned
+
+    @staticmethod
+    def _advisory_suffix(mem: RetrievedMemory) -> str:
+        """Inline epistemic marker when consolidated gist dropped modality or confidence."""
+        meta = getattr(getattr(mem, "record", None), "metadata", None) or {}
+        if meta.get("advisory_only") or meta.get("modality_drift"):
+            return " [advisory-only — verify source]"
+        return ""
 
     @staticmethod
     def _constraint_provenance(mem: RetrievedMemory) -> str:
@@ -621,7 +734,10 @@ class MemoryPacketBuilder:
                 sig = _surface_stem_sig(clean_c_txt)
                 if _is_duplicate_surface(sig, seen_surface_stems):
                     continue
-                line = f'- Earlier you said: "{clean_c_txt}" {prov}\n'
+                act = _get_constraint_activation(c)
+                scope_tag = f" [Scope: {act}]" if act else ""
+                adv_tag = self._advisory_suffix(c)
+                line = f'- Earlier you said: "{clean_c_txt}" {prov}{scope_tag}{adv_tag}\n'
                 if used + sum(len(x) for x in constraint_lines) + len(line) <= constraint_budget:
                     constraint_lines.append(line)
                     added_any_c = True
@@ -714,7 +830,8 @@ class MemoryPacketBuilder:
                 ftxt = self._clean_fact_or_constraint_text(str(f.record.text or ""))
                 if ftxt.startswith("[Chapter Summary") and len(ftxt) > 380:
                     ftxt = ftxt[:377].rstrip() + "..."
-                line = f"- {ftxt}{self._source_label(f)} {conf}\n"
+                adv_tag = self._advisory_suffix(f)
+                line = f"- {ftxt}{self._source_label(f)} {conf}{adv_tag}\n"
                 if len(header) + sum(len(x) for x in fact_lines) + len(line) <= remaining:
                     fact_lines.append(line)
                     added_fact = True
@@ -733,7 +850,7 @@ class MemoryPacketBuilder:
             header = "## User Preferences\n"
             pref_lines: list[str] = []
             for p in packet.preferences[:8]:
-                line = f"- {p.record.text}{self._source_label(p)}\n"
+                line = f"- {p.record.text}{self._source_label(p)}{self._advisory_suffix(p)}\n"
                 if len(header) + sum(len(x) for x in pref_lines) + len(line) <= remaining:
                     pref_lines.append(line)
                 else:
@@ -753,7 +870,7 @@ class MemoryPacketBuilder:
                 for e in relevant_episodes[:3]:
                     meta = e.record.metadata or {}
                     speaker_prefix = _fmt_speaker_prefix(meta.get("speaker", ""), e.record.text)
-                    line = f"- {speaker_prefix}{e.record.text}\n"
+                    line = f"- {speaker_prefix}{e.record.text}{self._advisory_suffix(e)}\n"
                     if len(cog_header) + sum(len(x) for x in cog_lines) + len(line) <= remaining:
                         cog_lines.append(line)
                 if cog_lines:
@@ -794,8 +911,8 @@ class MemoryPacketBuilder:
                         date_str = f" [{event_date}]" if event_date else ""
                     speaker_prefix = _fmt_speaker_prefix(meta.get("speaker", ""), e.record.text)
                     line = (
-                        f"- {speaker_prefix}{e.record.text}{self._source_label(e)}{date_str} "
-                        f"(confidence: {e.record.confidence:.2f})\n"
+                        f"- {speaker_prefix}{e.record.text}{self._source_label(e)}{date_str}"
+                        f"{self._advisory_suffix(e)} (confidence: {e.record.confidence:.2f})\n"
                     )
                     if len(header) + sum(len(x) for x in ep_lines) + len(line) <= remaining:
                         ep_lines.append(line)

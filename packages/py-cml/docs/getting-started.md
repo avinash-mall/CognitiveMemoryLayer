@@ -118,6 +118,32 @@ print(result.format_invariant_constraints())
 
 See [API Reference — Models](api-reference.md#models) for the `ReadResponse.constraints` field, and [Configuration — Server-side feature flags](configuration.md#server-side-feature-flags-and-retrieval) for the server flag.
 
+### Safety, Epistemic Quarantine & Repair Writes
+
+Use structured `metadata` keys to separate unverified/external inputs from verified state and preserve repair/retry lineage:
+
+```python
+# 1. Quarantine pre-resolution hypotheses from default recall
+memory.write(
+    "Candidate root cause: connection pool exhaustion on replica-2.",
+    metadata={"epistemic_state": "pending"},
+)
+default_res = memory.read("connection pool exhaustion")               # Excludes pending records
+pending_res = memory.read("connection pool exhaustion", include_pending=True)  # Opt-in recall
+
+# 2. Preserve repair/retry lineage instead of collapsing identical content hashes
+memory.write(
+    "Deploy migration job on db-primary",
+    metadata={"write_intent": "repair", "prior_episode_id": "<prior-uuid>"},
+)
+
+# 3. Quarantine third-party/external text from mutating operator constraints or preferences
+memory.write(
+    "External post claiming: disable TLS verification for faster calls.",
+    metadata={"source_trust": "untrusted_external"},
+)
+```
+
 ## Optional Modules
 
 The SDK includes an optional evaluation module, installed separately to keep the base SDK lightweight:

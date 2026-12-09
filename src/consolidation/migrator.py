@@ -3,6 +3,7 @@
 import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 import structlog
@@ -98,6 +99,26 @@ class ConsolidationMigrator:
 
         return result
 
+    async def _store_fact_with_fidelity(
+        self,
+        tenant_id: str,
+        key: str,
+        alignment: AlignmentResult,
+    ) -> str:
+        """Persist a semantic fact and attach advisory tag only when fidelity flags loss."""
+        gist = alignment.gist
+        kwargs: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "key": key,
+            "value": gist.value if gist.value is not None else gist.text,
+            "confidence": gist.confidence,
+            "evidence_ids": gist.supporting_episode_ids,
+        }
+        if (getattr(gist, "fidelity_meta", None) or {}).get("advisory_only"):
+            kwargs["context_tags"] = ["epistemic:advisory_only"]
+        await self.semantic.store_fact(**kwargs)
+        return key
+
     async def _update_existing_fact(
         self,
         tenant_id: str,
@@ -106,14 +127,7 @@ class ConsolidationMigrator:
         """Update an existing semantic fact and return its key."""
         gist = alignment.gist
         key = alignment.integration_key or gist.key or "user:custom:unknown"
-        await self.semantic.store_fact(
-            tenant_id=tenant_id,
-            key=key,
-            value=gist.value if gist.value is not None else gist.text,
-            confidence=gist.confidence,
-            evidence_ids=gist.supporting_episode_ids,
-        )
-        return key
+        return await self._store_fact_with_fidelity(tenant_id, key, alignment)
 
     async def _create_new_fact(
         self,
@@ -124,14 +138,7 @@ class ConsolidationMigrator:
         gist = alignment.gist
         schema = alignment.suggested_schema or {}
         key = schema.get("key") or gist.key or _stable_fact_key("user:custom", gist.text)
-        await self.semantic.store_fact(
-            tenant_id=tenant_id,
-            key=key,
-            value=gist.value if gist.value is not None else gist.text,
-            confidence=gist.confidence,
-            evidence_ids=gist.supporting_episode_ids,
-        )
-        return key
+        return await self._store_fact_with_fidelity(tenant_id, key, alignment)
 
     async def _mark_episodes_consolidated(
         self,

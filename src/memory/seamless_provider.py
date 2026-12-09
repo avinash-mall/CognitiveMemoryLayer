@@ -133,6 +133,7 @@ class SeamlessMemoryProvider:
             "query": message,
             "max_results": 10,
             "user_timezone": user_timezone,
+            "skip_llm_probing": True,
         }
         if session_id is not None:
             read_kwargs["working_memory_scope_id"] = session_id

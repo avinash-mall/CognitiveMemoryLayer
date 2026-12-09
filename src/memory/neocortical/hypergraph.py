@@ -473,3 +473,29 @@ class CorticalHypergraphEngine:
         if updated:
             await self.upsert_engrams(tenant_id, updated)
         return len(updated)
+
+    def prune_episodes(self, tenant_id: str, forgotten_ids: list[str]) -> int:
+        """Remove forgotten episode IDs from the in-memory index for tenant_id (zero-throw)."""
+        try:
+            if not forgotten_ids or tenant_id not in self._indices:
+                return 0
+            forgotten_set = {str(fid) for fid in forgotten_ids if fid}
+            if not forgotten_set:
+                return 0
+            idx = self._indices[tenant_id]
+            pruned = 0
+            for key in list(idx.engrams.keys()):
+                eng = idx.engrams[key]
+                orig_eps = list(eng.episode_ids or [])
+                new_eps = [ep for ep in orig_eps if str(ep) not in forgotten_set]
+                if len(new_eps) == len(orig_eps):
+                    continue
+                pruned += len(orig_eps) - len(new_eps)
+                eng.episode_ids = new_eps
+                if not new_eps:
+                    idx.engrams.pop(key, None)
+                    for node in list(idx.hedge_to_nodes.pop(key, {})):
+                        idx.node_to_hedges.get(node, {}).pop(key, None)
+            return pruned
+        except Exception:
+            return 0

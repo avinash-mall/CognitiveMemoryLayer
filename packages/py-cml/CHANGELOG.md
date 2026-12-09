@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Pre-Resolution Epistemic Quarantine & `include_pending` Read Opt-In** (`cml_contracts.models`, `cml.client`, `cml.async_client`, `cml.embedded`): added `include_pending: bool = False` to `ReadMemoryRequest` (`ReadRequest`), `CognitiveMemoryLayer.read()`, `AsyncCognitiveMemoryLayer.read()` (`read_safe()`, `read_stream()`, `SessionScope.read()` / `AsyncSessionScope.read()`), and `EmbeddedCognitiveMemoryLayer.read()`. Memories written with `metadata={"epistemic_state": "pending"}` (or `"hypothetical"` / `"unverified"`) are quarantined from default retrieval and `WindowedMicroSleepConsolidator` promotion until resolved or explicitly queried with `include_pending=True`.
+- **Intent-Carrying Episodic Dedup & Lineage (`write_intent`)** (`cml.storage.sqlite_store`, `src/storage/postgres.py`): added support for `metadata={"write_intent": "submit" | "repair" | "retry" | "reverify"}` so repair/retry/reverify writes preserve distinct episodic audit trails with `prior_episode_id` and `supersedes_id` linkage rather than collapsing onto an identical content hash.
+- **Derived-Memory Tombstone Propagation (`propagate_tombstones`)** (`cml.storage.sqlite_store`, `src/storage/postgres.py`): `forget()` and `update(..., feedback="incorrect")` now propagate tombstones/invalidations across derived `chapter_gist`, `proustian_cue`, `prospective_index`, and `semantic_facts` records.
+- **Embedded SQLite Quality & Safety Parity** (`cml.storage.sqlite_store`, `cml.storage.sqlite_neocortical`): brought `SQLiteMemoryStore` and `SQLiteFactStore` to full parity with the server for `write_intent` dedup keys, `propagate_tombstones`, epistemic/deontic compaction fidelity (preserving modal/obligation markers in gists), scoped conditional constraints, Dopaminergic RPE `anomaly_lane` / `anomaly_flag` routing, and `epistemic_state="pending"` pre-resolution quarantine.
+
+### Changed
+
+- **Unified Client & Embedded `read()` Request Surface**: forwarded `include_pending` through HTTP request builders, SSE streaming reads, session-scoped read paths, and `EmbeddedCognitiveMemoryLayer.read()` (with graceful fallback when paired with older orchestrator signatures).
+
+### Performance
+
+- **Embedded SQLite Composite Indexes & Single-Query Upsert** (`cml.storage.sqlite_store`): added composite indexes `idx_memories_tenant_hash` on `(tenant_id, content_hash, status)` and `idx_memories_tenant_key` on `(tenant_id, key, status)`, and consolidated key/hash lookup + upsert into a single query (`-18.8%` p50 embedded write latency, `-12.4%` p50 embedded read latency in `scripts/eval_v33_suggestions_ab.py`).
+
 ## [3.2.0] - 2026-12-05
 
 ### Added

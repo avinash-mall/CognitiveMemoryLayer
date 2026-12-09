@@ -4,7 +4,7 @@ Runnable examples for CML v3.2 live in:
 
 - `examples/`
 - `packages/py-cml/examples/`
-- `examples/openclaw_skill/` (OpenClaw `cml-memory` skill definition and setup guide)
+- `examples/openclaw_skill/` (OpenClaw ActiveCML subconscious native memory-slot integration guide + `SKILL.md` prompt-only fallback)
 
 Use the runner to see the current catalog:
 
@@ -59,7 +59,7 @@ python scripts/run_examples.py --list
 | `packages/py-cml/examples/temporal_fidelity.py` | Python | Historical timestamps (`write_batch` + `WriteBatchTurn`), `since`/`until` filtering, and temporal replay |
 
 Plus:
-- [`examples/openclaw_skill/`](openclaw_skill/README.md) — OpenClaw agent skill (`SKILL.md`) integrating CML v3.2 memory, simulation, and feedback over HTTP.
+- [`examples/openclaw_skill/`](openclaw_skill/README.md) — OpenClaw + ActiveCML v3.2+ guide covering zero-tool subconscious integration (Depths 1–3, mid-turn steering, quarantined human-like reading memory) and the prompt-only `SKILL.md` fallback.
 
 ## Runner Usage
 

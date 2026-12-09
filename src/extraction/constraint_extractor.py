@@ -42,6 +42,75 @@ _CHUNK_TYPE_TO_CONSTRAINT: dict[str, str] = {
     "preference": "preference",
 }
 
+_ACTIVATION_CLAUSE_RE = re.compile(
+    r"\b(?:"
+    r"only\s+(?:when|if|while|inside|in|for|during)"
+    r"|except\s+(?:when|if|while|inside|in|for|during)"
+    r"|provided(?:\s+that)?|unless|whenever|when|if|while|inside|during"
+    r")\s+([^.,;!?]{3,80})",
+    re.IGNORECASE,
+)
+_TEMPORAL_PREFIX_RE = re.compile(
+    r"^(?:(?:only|except)\s+)?(?:provided(?:\s+that)?|when|if|while|inside|unless|whenever|in|for|during|on|at|by|since|until|from)\s+",
+    re.IGNORECASE,
+)
+_COPULA_PREFIX_RE = re.compile(
+    r"^(?:it\s+is|it's|that\s+is|this\s+is|we\s+are|i\s+am|i\s+was)\s+",
+    re.IGNORECASE,
+)
+_TEMPORAL_TOKENS_PATTERN = (
+    r"(?:"
+    r"january|february|march|april|may|june|july|august|september|october|november|december"
+    r"|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec"
+    r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+    r"|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun"
+    r"|(?:19|20)\d{2}"
+    r"|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?"
+    r"|\d{1,2}(?::\d{2})?\s*(?:am|pm)"
+    r"|morning|afternoon|evening|night|midnight|noon|today|tonight|yesterday|tomorrow"
+    r"|summer|winter|spring|autumn"
+    r"|day|days|week|weeks|weekend|weekends|weekday|weekdays|month|months|year|years"
+    r"|right\s+now|currently|now"
+    r")"
+)
+_TEMPORAL_ONLY_RE = re.compile(
+    rf"^(?:(?:in|on|at|during|for|this|last|next|every|the|each)\s+)*{_TEMPORAL_TOKENS_PATTERN}"
+    r"(?:\s+(?:(?:19|20)\d{2}|morning|afternoon|evening|night|now))*$",
+    re.IGNORECASE,
+)
+_TEMPORAL_LEAD_RE = re.compile(
+    rf"^(?:(?:in|on|at|during|for|this|last|next|every|the|each)\s+)*{_TEMPORAL_TOKENS_PATTERN}"
+    r"\s+(?:did|do|does|was|were|have|had|has|will|would|could|should|i|we|you|they|he|she|it)\b",
+    re.IGNORECASE,
+)
+_SYNTHETIC_TAG_PREFIXES: tuple[str, ...] = ("ns:", "epistemic:", "tombstone:")
+_ACT_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "only",
+        "except",
+        "when",
+        "if",
+        "while",
+        "inside",
+        "in",
+        "for",
+        "during",
+        "provided",
+        "that",
+        "unless",
+        "whenever",
+        "the",
+        "a",
+        "an",
+        "to",
+        "i",
+        "is",
+        "are",
+        "on",
+        "at",
+    }
+)
+
 _HEURISTIC_CONSTRAINT_PATTERNS: tuple[tuple[str, float, tuple[str, ...]], ...] = (
     (
         "policy",
@@ -166,13 +235,14 @@ class ConstraintExtractor:
             return []
 
         scope = self._extract_scope(text, chunk.entities)
+        activation = self.extract_activation(text)
         return [
             ConstraintObject(
                 constraint_type=ctype,
                 subject=self._extract_subject(chunk),
                 description=text,
                 scope=scope,
-                activation="",
+                activation=activation,
                 status="active",
                 confidence=confidence,
                 valid_from=chunk.timestamp,
@@ -203,6 +273,56 @@ class ConstraintExtractor:
             return heuristic
         return None, self._base_confidence
 
+    @staticmethod
+    def extract_activation(text: str) -> str:
+        """Extract a canonical conditional/environmental activation clause, excluding bare calendar/time phrases."""
+        if not isinstance(text, str) or not text.strip():
+            return ""
+        for match in _ACTIVATION_CLAUSE_RE.finditer(text):
+            raw_full = match.group(0)
+            norm = re.sub(r"\s+", " ", raw_full).strip(" ,.;:!?\"'").lower()
+            if not norm:
+                continue
+            body = _TEMPORAL_PREFIX_RE.sub("", norm).strip()
+            body = _COPULA_PREFIX_RE.sub("", body).strip()
+            if not body or _TEMPORAL_ONLY_RE.match(body) or _TEMPORAL_LEAD_RE.match(body):
+                continue
+            return norm[:80].strip()
+        return ""
+
+    @staticmethod
+    def _clean_scope(scope: list[str] | None) -> set[str]:
+        cleaned = [
+            s
+            for s in (scope or [])
+            if isinstance(s, str) and not s.strip().lower().startswith(_SYNTHETIC_TAG_PREFIXES)
+        ]
+        return set(normalize_scope_values(cleaned))
+
+    @staticmethod
+    def _activation_allows_supersession(old: ConstraintObject, new: ConstraintObject) -> bool:
+        """Enforce predicate-bounded supersession between unscoped and conditionally scoped constraints."""
+        old_act = re.sub(
+            r"\s+", " ", (old.activation or "").strip().lower()
+        ) or ConstraintExtractor.extract_activation(old.description or "")
+        new_act = re.sub(
+            r"\s+", " ", (new.activation or "").strip().lower()
+        ) or ConstraintExtractor.extract_activation(new.description or "")
+
+        if not old_act and new_act:
+            return False
+        if old_act and new_act and old_act != new_act:
+            old_toks = {
+                w for w in re.findall(r"[a-z0-9]{2,}", old_act) if w not in _ACT_STOP_WORDS
+            } or set(re.findall(r"[a-z0-9]{2,}", old_act))
+            new_toks = {
+                w for w in re.findall(r"[a-z0-9]{2,}", new_act) if w not in _ACT_STOP_WORDS
+            } or set(re.findall(r"[a-z0-9]{2,}", new_act))
+            union = old_toks | new_toks
+            if not union or (len(old_toks & new_toks) / len(union)) < 0.5:
+                return False
+        return True
+
     # ------------------------------------------------------------------
     # Supersession helpers
     # ------------------------------------------------------------------
@@ -215,14 +335,16 @@ class ConstraintExtractor:
         *,
         allow_heuristic: bool = False,
     ) -> bool:
-        """Return True when NEW supersedes OLD (type/scope pre-filters + LLM or fast reversal check)."""
+        """Return True when NEW supersedes OLD (type/scope/activation pre-filters + LLM or fast reversal check)."""
         if old.constraint_type != new.constraint_type:
             return False
         if old.status != "active":
             return False
-        old_scope = set(normalize_scope_values(list(old.scope or [])))
-        new_scope = set(normalize_scope_values(list(new.scope or [])))
+        old_scope = ConstraintExtractor._clean_scope(list(old.scope or []))
+        new_scope = ConstraintExtractor._clean_scope(list(new.scope or []))
         if old_scope and new_scope and old_scope.isdisjoint(new_scope):
+            return False
+        if not ConstraintExtractor._activation_allows_supersession(old, new):
             return False
 
         if llm_client is None:
@@ -244,6 +366,8 @@ class ConstraintExtractor:
     @staticmethod
     def _heuristic_supersedes(old: ConstraintObject, new: ConstraintObject) -> bool:
         """Fast zero-LLM supersession check for explicit state/belief reversals."""
+        if not ConstraintExtractor._activation_allows_supersession(old, new):
+            return False
         old_txt = (old.description or "").strip().lower()
         new_txt = (new.description or "").strip().lower()
         if not old_txt or not new_txt or old_txt == new_txt:
@@ -296,8 +420,8 @@ class ConstraintExtractor:
         new_tokens = {w for w in re.findall(r"[a-z0-9]{3,}", new_txt) if w not in stop_words}
         if old_tokens and new_tokens and (old_tokens & new_tokens):
             return True
-        old_scope = set(normalize_scope_values(list(old.scope or [])))
-        new_scope = set(normalize_scope_values(list(new.scope or [])))
+        old_scope = ConstraintExtractor._clean_scope(list(old.scope or []))
+        new_scope = ConstraintExtractor._clean_scope(list(new.scope or []))
         return bool(old_scope and new_scope and (old_scope & new_scope))
 
     @staticmethod
@@ -311,6 +435,9 @@ class ConstraintExtractor:
         """
         canonical_scope = normalize_scope_values(list(constraint.scope or []))
         scope_str = ",".join(sorted(canonical_scope)) if canonical_scope else "general"
+        act = re.sub(r"\s+", " ", (constraint.activation or "").strip().lower())
+        if act:
+            scope_str = f"{scope_str}|act:{act}"
         scope_hash = hashlib.sha256(scope_str.encode()).hexdigest()[:12]
         desc_normalized = re.sub(r"\s+", " ", (constraint.description or "").strip().lower())
         desc_hash = hashlib.sha256(desc_normalized.encode()).hexdigest()[:12]

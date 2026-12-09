@@ -48,6 +48,7 @@ class RelevanceScore:
 
     computed_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     suggested_action: str = "keep"  # keep, decay, silence, compress, delete
+    epistemic_role: str = "narrative"
 
 
 @dataclass
@@ -125,6 +126,25 @@ class RelevanceScorer:
             + w.dependency * dependency
         )
 
+        rec_meta = record.metadata if isinstance(record.metadata, dict) else {}
+        try:
+            rpe_surprise = float(rec_meta.get("rpe_surprise") or 0.0)
+        except (TypeError, ValueError):
+            rpe_surprise = 0.0
+
+        if record_type in self._PROTECTED_TYPES or bool(rec_meta.get("constraints")):
+            epistemic_role = "constraint"
+        elif (
+            bool(rec_meta.get("anomaly_lane"))
+            or bool(rec_meta.get("anomaly_flag"))
+            or rpe_surprise >= 0.35
+        ):
+            epistemic_role = "anomaly"
+        elif record_type == MemoryType.SEMANTIC_FACT.value:
+            epistemic_role = "fact"
+        else:
+            epistemic_role = "narrative"
+
         suggested = self._suggest_action(
             total,
             record_type,
@@ -138,6 +158,11 @@ class RelevanceScorer:
                 "dependency_count": dependency_count,
                 "context_tags": list(record.context_tags or []),
                 "namespace": record.namespace,
+                "anomaly_lane": bool(rec_meta.get("anomaly_lane")),
+                "anomaly_flag": bool(rec_meta.get("anomaly_flag")),
+                "rpe_surprise": rpe_surprise,
+                "constraints": rec_meta.get("constraints"),
+                "epistemic_role": epistemic_role,
             },
         )
 
@@ -151,6 +176,7 @@ class RelevanceScorer:
             type_bonus_score=type_bonus,
             dependency_score=dependency,
             suggested_action=suggested,
+            epistemic_role=epistemic_role,
         )
 
     def score_batch(
@@ -188,7 +214,20 @@ class RelevanceScorer:
         deactivates them.
         """
         _ = text
+        meta = metadata or {}
         if memory_type in self._PROTECTED_TYPES:
+            return "keep"
+        try:
+            rpe_surprise = float(meta.get("rpe_surprise") or 0.0)
+        except (TypeError, ValueError):
+            rpe_surprise = 0.0
+        if (
+            meta.get("epistemic_role") in ("constraint", "anomaly")
+            or bool(meta.get("anomaly_lane"))
+            or bool(meta.get("anomaly_flag"))
+            or rpe_surprise >= 0.35
+            or bool(meta.get("constraints"))
+        ):
             return "keep"
         if score >= self.config.keep_threshold:
             return "keep"
@@ -199,7 +238,6 @@ class RelevanceScorer:
 
         # Safety guard for high-risk actions: never compress/delete a memory that
         # is depended on, important, or high-value-and-recent, regardless of score.
-        meta = metadata or {}
         try:
             imp = float(meta.get("importance") or 0.0)
             acc = int(meta.get("access_count") or 0)

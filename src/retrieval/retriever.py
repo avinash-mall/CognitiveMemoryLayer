@@ -963,6 +963,7 @@ class HybridRetriever(GraphExpansionMixin):
             metadata["valid_to"] = str(valid_to)
         if supersedes_id:
             metadata["supersedes_id"] = str(supersedes_id)
+        self._project_epistemic_tags(context_tags, metadata)
 
         record_timestamp = valid_from or getattr(fact, "updated_at", None) or datetime.now(UTC)
 
@@ -985,6 +986,27 @@ class HybridRetriever(GraphExpansionMixin):
             metadata=metadata,
         )
 
+    @staticmethod
+    def _project_epistemic_tags(context_tags: Any, metadata: dict[str, Any]) -> None:
+        """Project epistemic and tombstone context tags into MemoryRecord.metadata."""
+        tags = [str(t) for t in (context_tags or [])]
+        if "epistemic:advisory_only" in tags:
+            metadata["advisory_only"] = True
+        if "epistemic:modality_drift" in tags:
+            metadata["modality_drift"] = True
+        if "tombstone:orphaned" in tags:
+            metadata["orphaned_provenance"] = True
+            metadata["derivation_depth"] = 1
+            orphan_ratio = 0.5
+            for tag in tags:
+                if tag.startswith("tombstone:ratio:"):
+                    try:
+                        orphan_ratio = float(tag.split("tombstone:ratio:", 1)[1])
+                    except ValueError:
+                        pass
+                    break
+            metadata["orphan_ratio"] = orphan_ratio
+
     def _dict_to_record(self, item: dict[str, Any]) -> MemoryRecord:
         """Create minimal MemoryRecord from dict. Holistic: context_tags."""
         mem_type = item.get("type", "episodic_event")
@@ -992,10 +1014,13 @@ class HybridRetriever(GraphExpansionMixin):
             mtype = MemoryType(mem_type)
         except ValueError:
             mtype = MemoryType.EPISODIC_EVENT
+        tags = list(item.get("context_tags", []) or [])
+        metadata = dict(item.get("metadata") or {})
+        self._project_epistemic_tags(tags, metadata)
         return MemoryRecord(
             id=uuid4(),
             tenant_id=item.get("tenant_id", ""),
-            context_tags=item.get("context_tags", []),
+            context_tags=tags,
             source_session_id=item.get("source_session_id"),
             type=mtype,
             text=item.get("text", ""),
@@ -1005,4 +1030,5 @@ class HybridRetriever(GraphExpansionMixin):
             provenance=Provenance(source=MemorySource.AGENT_INFERRED),
             timestamp=item.get("timestamp", datetime.now(UTC)),
             written_at=datetime.now(UTC),
+            metadata=metadata,
         )

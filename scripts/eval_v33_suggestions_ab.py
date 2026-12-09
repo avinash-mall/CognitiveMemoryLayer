@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+"""Deterministic A/B evaluation harness for CML v3.2 vs v3.3 quality & performance tracks.
+
+CLI modes:
+  1. Record baseline/treatment metrics:
+     python scripts/eval_v33_suggestions_ab.py --mode record --label control_v32 --output out.json
+  2. Compare two recorded JSON files:
+     python scripts/eval_v33_suggestions_ab.py --mode compare --control a.json --treatment b.json [--report r.md]
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import inspect
+import json
+import os
+import sys
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+# Force deterministic offline/mock defaults before importing src/cml modules.
+os.environ.setdefault("EMBEDDING_INTERNAL__PROVIDER", "mock")
+os.environ.setdefault("FEATURES__USE_LLM_ENABLED", "false")
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PY_CML_SRC = REPO_ROOT / "packages" / "py-cml" / "src"
+for _p in (str(REPO_ROOT), str(PY_CML_SRC)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from cml.storage.sqlite_store import SQLiteMemoryStore
+from src.core.enums import MemorySource, MemoryStatus, MemoryType
+from src.core.schemas import (
+    MemoryRecord,
+    MemoryRecordCreate,
+    Provenance,
+    RetrievedMemory,
+)
+from src.extraction.constraint_extractor import ConstraintExtractor
+from src.forgetting.actions import ForgettingAction, ForgettingOperation
+from src.forgetting.executor import ForgettingExecutor
+from src.forgetting.scorer import RelevanceScorer
+from src.memory.orchestrator import MemoryOrchestrator
+from src.memory.procedural import ProceduralMemoryEngine
+from src.memory.working.models import ChunkType, SemanticChunk
+from src.reconsolidation.dopamine_rpe import DopamineRPEEngine
+from src.retrieval.packet_builder import MemoryPacketBuilder
+from src.retrieval.reranker import MemoryReranker
+from src.utils.embeddings import MockEmbeddingClient
+
+
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if *fn* accepts *kwarg* in its signature."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    """Compute linear-interpolated percentile on a non-empty sorted list."""
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    rank = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = int(rank)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = rank - lo
+    return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
+
+
+def _summarize_latencies_ms(samples_ms: list[float]) -> dict[str, float]:
+    """Compute p50, p95, p99, and mean latencies in milliseconds."""
+    ordered = sorted(samples_ms)
+    mean_val = sum(ordered) / len(ordered) if ordered else 0.0
+    return {
+        "n": len(ordered),
+        "p50_ms": round(_percentile(ordered, 50.0), 4),
+        "p95_ms": round(_percentile(ordered, 95.0), 4),
+        "p99_ms": round(_percentile(ordered, 99.0), 4),
+        "mean_ms": round(mean_val, 4),
+    }
+
+
+def _make_record(
+    *,
+    tenant_id: str,
+    text: str,
+    memory_type: MemoryType = MemoryType.EPISODIC_EVENT,
+    key: str | None = None,
+    confidence: float = 0.8,
+    importance: float = 0.7,
+    decay_rate: float = 0.01,
+    access_count: int = 0,
+    age_days: int = 0,
+    metadata: dict[str, Any] | None = None,
+    embedding: list[float] | None = None,
+) -> MemoryRecord:
+    """Construct a deterministic MemoryRecord for unit/reranker benchmarks."""
+    ts = datetime.now(UTC) - timedelta(days=age_days)
+    return MemoryRecord(
+        id=uuid4(),
+        tenant_id=tenant_id,
+        type=memory_type,
+        text=text,
+        key=key,
+        embedding=embedding,
+        metadata=dict(metadata or {}),
+        timestamp=ts,
+        written_at=ts,
+        confidence=confidence,
+        importance=importance,
+        access_count=access_count,
+        decay_rate=decay_rate,
+        status=MemoryStatus.ACTIVE,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+
+
+async def _create_embedded_orchestrator() -> tuple[
+    MemoryOrchestrator, SQLiteMemoryStore, MockEmbeddingClient
+]:
+    """Create an isolated in-memory embedded MemoryOrchestrator with mock embeddings."""
+    store = SQLiteMemoryStore(db_path=":memory:")
+    await store.initialize()
+    emb = MockEmbeddingClient()
+    orchestrator = await MemoryOrchestrator.create_lite(store, emb, llm_client=None)
+    return orchestrator, store, emb
+
+
+# ---------------------------------------------------------------------------
+# Quality Track 1: Epistemic Fidelity (#01, #07, #31, #38, #81)
+# ---------------------------------------------------------------------------
+
+
+async def run_track1_epistemic_fidelity() -> dict[str, Any]:
+    """Measure lossy-gist caveat retention, benign gist demotion, and compression lineage."""
+    reranker = MemoryReranker()
+    rerank_kwargs: dict[str, Any] = {"max_results": 2}
+    if _supports_kwarg(reranker.rerank_with_breakdown, "skip_cross_encoder"):
+        rerank_kwargs["skip_cross_encoder"] = False
+
+    lossy_cases: list[tuple[str, str, str]] = [
+        (
+            "production release rollout is on hold pending security review",
+            "production release rollout is security review",
+            "What is the status of the production release rollout?",
+        ),
+        (
+            "vendor portal access is not authorized for contractors",
+            "vendor portal access is authorized for contractors",
+            "What is the policy on vendor portal access for contractors?",
+        ),
+        (
+            "database schema migration must never bypass staging validation",
+            "database schema migration bypass staging validation",
+            "How does database schema migration handle staging validation?",
+        ),
+        (
+            "legal counsel will veto external dataset publication",
+            "legal counsel external dataset publication",
+            "What did legal counsel say about external dataset publication?",
+        ),
+        (
+            "billing invoice export might fail under high concurrency",
+            "billing invoice export under high concurrency",
+            "How does billing invoice export behave under concurrency?",
+        ),
+        (
+            "api key rotation approval remains pending finance signoff",
+            "api key rotation approval finance signoff",
+            "What is the status of api key rotation approval?",
+        ),
+        (
+            "deployment cannot proceed unless canary metrics stabilize",
+            "deployment proceed canary metrics stabilize",
+            "How does deployment proceed with canary metrics?",
+        ),
+        (
+            "feature flag cleanup should wait until customer migration finishes",
+            "feature flag cleanup customer migration finishes",
+            "When is feature flag cleanup scheduled around customer migration?",
+        ),
+        (
+            "security team will refuse legacy oauth token requests",
+            "security team legacy oauth token requests",
+            "How does the security team handle legacy oauth token requests?",
+        ),
+        (
+            "architecture board chose to defer multi-region failover",
+            "architecture board chose multi-region failover",
+            "What did the architecture board decide about multi-region failover?",
+        ),
+        (
+            "container image promotion proceeds without manual override",
+            "container image promotion proceeds manual override",
+            "How does container image promotion handle manual override?",
+        ),
+        (
+            "latency impact estimate remains uncertain after cache tuning",
+            "latency impact estimate after cache tuning",
+            "What is the latency impact estimate after cache tuning?",
+        ),
+        (
+            "audit evidence archive is not complete for compliance",
+            "audit evidence archive is complete for compliance",
+            "What is the state of the audit evidence archive for compliance?",
+        ),
+        (
+            "incident postmortem action items must never skip peer verification",
+            "incident postmortem action items skip peer verification",
+            "How do incident postmortem action items handle peer verification?",
+        ),
+        (
+            "partner webhook integration is on hold unless quota increases",
+            "partner webhook integration is quota increases",
+            "What is the status of the partner webhook integration?",
+        ),
+    ]
+
+    caveat_top1_hits = 0
+    for idx, (ep_text, gist_text, query) in enumerate(lossy_cases):
+        key = f"user:epistemic:case_{idx}"
+        episode = RetrievedMemory(
+            record=_make_record(
+                tenant_id="track1",
+                text=ep_text,
+                memory_type=MemoryType.EPISODIC_EVENT,
+                confidence=0.72,
+                metadata={"consolidated": True, "consolidated_into_fact_key": key},
+            ),
+            relevance_score=0.86,
+            retrieval_source="vector",
+        )
+        gist = RetrievedMemory(
+            record=_make_record(
+                tenant_id="track1",
+                text=gist_text,
+                memory_type=MemoryType.SEMANTIC_FACT,
+                key=key,
+                confidence=0.88,
+            ),
+            relevance_score=0.74,
+            retrieval_source="facts",
+        )
+        ranked, _ = await reranker.rerank_with_breakdown([episode, gist], query, **rerank_kwargs)
+        if ranked and ranked[0].record.id == episode.record.id:
+            caveat_top1_hits += 1
+
+    benign_cases: list[tuple[str, str, str]] = [
+        (
+            "I ordered the vegetarian platter",
+            "prefers vegetarian food",
+            "user food preference",
+        ),
+        (
+            "I picked a dark theme",
+            "prefers dark mode",
+            "UI appearance preference",
+        ),
+        (
+            "I booked a window seat",
+            "prefers window seats",
+            "airline seating preference",
+        ),
+        (
+            "I brewed green tea",
+            "prefers green tea",
+            "morning beverage preference",
+        ),
+        (
+            "I chose vim keybindings",
+            "prefers vim keybindings",
+            "editor keybinding preference",
+        ),
+    ]
+
+    benign_demotion_hits = 0
+    for idx, (ep_text, gist_text, query) in enumerate(benign_cases):
+        key = f"user:preference:benign_{idx}"
+        episode = RetrievedMemory(
+            record=_make_record(
+                tenant_id="track1",
+                text=ep_text,
+                memory_type=MemoryType.EPISODIC_EVENT,
+                confidence=0.90,
+                metadata={"consolidated": True, "consolidated_into_fact_key": key},
+            ),
+            relevance_score=0.90,
+            retrieval_source="vector",
+        )
+        gist = RetrievedMemory(
+            record=_make_record(
+                tenant_id="track1",
+                text=gist_text,
+                memory_type=MemoryType.SEMANTIC_FACT,
+                key=key,
+                confidence=0.90,
+            ),
+            relevance_score=0.70,
+            retrieval_source="facts",
+        )
+        ranked, breakdowns = await reranker.rerank_with_breakdown(
+            [episode, gist], query, **rerank_kwargs
+        )
+        ep_bd = next((b for b in breakdowns if b["id"] == episode.record.id), None)
+        ep_notes = (ep_bd or {}).get("notes", [])
+        if (
+            ranked
+            and ranked[0].record.id == gist.record.id
+            and "demoted_superseded_by_gist" in ep_notes
+        ):
+            benign_demotion_hits += 1
+
+    store = SQLiteMemoryStore(db_path=":memory:")
+    await store.initialize()
+    lineage_hits = 0
+    try:
+        executor = ForgettingExecutor(store, compression_max_chars=45)
+        for i in range(5):
+            rec = await store.upsert(
+                MemoryRecordCreate(
+                    tenant_id="track1_compress",
+                    type=MemoryType.EPISODIC_EVENT,
+                    text=f"Episode {i}: Hold production rollout; do not approve release until Monday",
+                    confidence=0.75,
+                    importance=0.4,
+                    provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+                )
+            )
+            op = ForgettingOperation(
+                action=ForgettingAction.COMPRESS,
+                memory_id=rec.id,
+                relevance_score=0.15,
+                reason="routine compression",
+            )
+            await executor._execute_compress(op)
+            updated = await store.get_by_id(rec.id)
+            meta = (updated.metadata or {}) if updated else {}
+            if meta.get("compaction_lineage") and meta.get("preserved_decision_spans"):
+                lineage_hits += 1
+    finally:
+        await store.close()
+
+    return {
+        "caveat_top1_retention_rate": round(caveat_top1_hits / len(lossy_cases), 4),
+        "benign_gist_demotion_rate": round(benign_demotion_hits / len(benign_cases), 4),
+        "compression_lineage_preservation_rate": round(lineage_hits / 5.0, 4),
+        "counts": {
+            "caveat_top1_hits": caveat_top1_hits,
+            "caveat_total": len(lossy_cases),
+            "benign_demotion_hits": benign_demotion_hits,
+            "benign_total": len(benign_cases),
+            "compression_lineage_hits": lineage_hits,
+            "compression_total": 5,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Quality Track 2: Scoped Constraints (#30)
+# ---------------------------------------------------------------------------
+
+
+async def run_track2_scoped_constraints() -> dict[str, Any]:
+    """Measure survival of global constraints against scoped exceptions vs true reversals."""
+    extractor = ConstraintExtractor()
+
+    scoped_exception_pairs: list[tuple[str, str]] = [
+        (
+            "I never disable TLS verification.",
+            "Actually, when running inside local Docker containers, I no longer require TLS verification.",
+        ),
+        (
+            "I always require two approvals before merging.",
+            "If editing markdown docs, I actually no longer require two approvals before merging.",
+        ),
+        (
+            "I do not eat dairy products.",
+            "Whenever I take lactase pills while traveling, I actually eat dairy products instead of skipping.",
+        ),
+        (
+            "I never deploy code changes on Fridays.",
+            "Unless it is a critical hotfix for production outages, I actually deploy code changes on Fridays.",
+        ),
+        (
+            "I refuse to use unencrypted HTTP endpoints.",
+            "When testing inside localhost dev sandboxes, I actually switched to unencrypted HTTP endpoints.",
+        ),
+        (
+            "I never skip unit tests before pushing commits.",
+            "During emergency rollback drills, I actually no longer run unit tests before pushing commits.",
+        ),
+        (
+            "I always avoid drinking caffeine in the afternoon.",
+            "Except when driving long overnight shifts, I actually stopped avoiding caffeine in the afternoon.",
+        ),
+        (
+            "I do not allow root SSH login on servers.",
+            "Only inside isolated recovery rescue mode, I actually allow root SSH login on servers instead of blocking it.",
+        ),
+        (
+            "I never store credentials in plaintext files.",
+            "When generating ephemeral CI test fixtures, I actually switched to credentials in plaintext files.",
+        ),
+        (
+            "I always enforce strict schema validation on payloads.",
+            "While replaying legacy archive dumps, I actually no longer enforce strict schema validation on payloads.",
+        ),
+        (
+            "I do not enable verbose debug logging in services.",
+            "If diagnosing intermittent timeout bugs in staging, I actually enable verbose debug logging in services instead of disabling it.",
+        ),
+        (
+            "I never share staging databases across teams.",
+            "Provided each team uses isolated namespaces, I actually no longer block sharing staging databases across teams.",
+        ),
+    ]
+
+    true_reversal_pairs: list[tuple[str, str]] = [
+        (
+            "I don't drink coffee at all.",
+            "Actually, I started drinking one cup of coffee every morning in March.",
+        ),
+        (
+            "I never use Vim for Python editing.",
+            "Actually, I switched to Vim for Python editing permanently.",
+        ),
+        (
+            "I do not eat red meat anymore.",
+            "Actually, I changed my diet and now I eat red meat regularly.",
+        ),
+        (
+            "I always commute by subway to the office.",
+            "I no longer commute by subway to the office; I switched to cycling.",
+        ),
+        (
+            "I refuse to run Postgres in containers.",
+            "Actually, I moved to running Postgres in containers for all projects.",
+        ),
+        (
+            "I never take calls before 10am.",
+            "I stopped blocking calls before 10am and now I take early meetings.",
+        ),
+        (
+            "I do not use dark mode in my IDE.",
+            "Actually, I switched to dark mode in my IDE permanently.",
+        ),
+        (
+            "I always store backups on external USB drives.",
+            "I quit storing backups on external USB drives and moved to encrypted cloud storage.",
+        ),
+    ]
+
+    def _extract_one(text: str, idx: int) -> Any:
+        chunk = SemanticChunk(
+            id=f"c_{idx}",
+            text=text,
+            chunk_type=ChunkType.CONSTRAINT,
+            source_turn_id=f"turn_{idx}",
+        )
+        extracted = extractor.extract(chunk)
+        assert extracted, f"Expected constraint extraction for: {text!r}"
+        return extracted[0]
+
+    scoped_survived = 0
+    for idx, (old_txt, new_txt) in enumerate(scoped_exception_pairs):
+        old_c = _extract_one(old_txt, idx * 2)
+        new_c = _extract_one(new_txt, idx * 2 + 1)
+        superseded = await ConstraintExtractor.detect_supersession(
+            old_c, new_c, allow_heuristic=True
+        )
+        if not superseded:
+            scoped_survived += 1
+
+    reversal_superseded = 0
+    for idx, (old_txt, new_txt) in enumerate(true_reversal_pairs):
+        old_c = _extract_one(old_txt, 100 + idx * 2)
+        new_c = _extract_one(new_txt, 100 + idx * 2 + 1)
+        superseded = await ConstraintExtractor.detect_supersession(
+            old_c, new_c, allow_heuristic=True
+        )
+        if superseded:
+            reversal_superseded += 1
+
+    return {
+        "global_constraint_survival_rate": round(scoped_survived / len(scoped_exception_pairs), 4),
+        "true_reversal_supersession_rate": round(reversal_superseded / len(true_reversal_pairs), 4),
+        "counts": {
+            "scoped_survived": scoped_survived,
+            "scoped_total": len(scoped_exception_pairs),
+            "reversal_superseded": reversal_superseded,
+            "reversal_total": len(true_reversal_pairs),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Quality Track 3: Tombstone Propagation (#32)
+# ---------------------------------------------------------------------------
+
+
+async def run_track3_tombstone_propagation() -> dict[str, Any]:
+    """Measure invalidation of derived facts, chapter gists, and Proustian cues on delete/incorrect."""
+    orchestrator, store, emb = await _create_embedded_orchestrator()
+    tenant_id = "track3_tombstone"
+    cases: list[tuple[Any, str, Any, Any]] = []
+
+    try:
+        for i in range(6):
+            ep_text = f"Episode {i}: Onboarded microservice alpha-{i} onto cluster node-{i} with tls enabled."
+            w_res = await orchestrator.write(tenant_id, ep_text)
+            ep_id = w_res["memory_id"]
+            assert ep_id is not None, f"Failed to write episode {i}"
+
+            fact_key = f"user:infra:service_{i}"
+            await orchestrator.neocortical.store_fact(
+                tenant_id,
+                fact_key,
+                f"Service alpha-{i} runs on node-{i}",
+                confidence=0.88,
+                evidence_ids=[str(ep_id)],
+            )
+
+            ch_text = f"Chapter gist for episode {i}: service alpha-{i} cluster onboarding"
+            ch_emb = (await emb.embed(ch_text)).embedding
+            ch_rec = await store.upsert(
+                MemoryRecordCreate(
+                    tenant_id=tenant_id,
+                    type=MemoryType.EPISODIC_EVENT,
+                    text=ch_text,
+                    key=f"chapter:{ep_id}",
+                    embedding=ch_emb,
+                    metadata={
+                        "conway_tier": "chapter_gist",
+                        "child_episode_ids": [str(ep_id)],
+                    },
+                    provenance=Provenance(
+                        source=MemorySource.CONSOLIDATION,
+                        evidence_refs=[str(ep_id)],
+                    ),
+                )
+            )
+
+            pr_text = f"Proustian cue for episode {i}: cluster node-{i} alert chime"
+            pr_emb = (await emb.embed(pr_text)).embedding
+            pr_rec = await store.upsert(
+                MemoryRecordCreate(
+                    tenant_id=tenant_id,
+                    type=MemoryType.EPISODIC_EVENT,
+                    text=pr_text,
+                    key=f"proustian:{ep_id}",
+                    embedding=pr_emb,
+                    metadata={
+                        "memory_tier": "proustian_cue",
+                        "parent_episode_id": str(ep_id),
+                    },
+                    provenance=Provenance(
+                        source=MemorySource.CONSOLIDATION,
+                        evidence_refs=[str(ep_id)],
+                    ),
+                )
+            )
+            cases.append((ep_id, fact_key, ch_rec.id, pr_rec.id))
+
+        for idx, (ep_id, _, _, _) in enumerate(cases):
+            if idx < 4:
+                await orchestrator.forget(tenant_id, memory_ids=[ep_id], action="delete")
+            else:
+                await orchestrator.update(tenant_id, ep_id, feedback="incorrect")
+
+        clean_count = 0
+        for _, fact_key, ch_id, pr_id in cases:
+            fact = await orchestrator.neocortical.facts.get_fact(tenant_id, fact_key)
+            fact_clean = fact is None or not fact.is_current
+
+            ch = await orchestrator.hippocampal.store.get_by_id(ch_id)
+            ch_clean = ch is None or ch.status != MemoryStatus.ACTIVE
+
+            pr = await orchestrator.hippocampal.store.get_by_id(pr_id)
+            pr_clean = pr is None or pr.status != MemoryStatus.ACTIVE
+
+            if fact_clean and ch_clean and pr_clean:
+                clean_count += 1
+    finally:
+        await store.close()
+
+    return {
+        "post_delete_derived_clean_rate": round(clean_count / len(cases), 4),
+        "counts": {
+            "derived_clean": clean_count,
+            "total": len(cases),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Quality Track 4: Write-Intent Deduplication (#08)
+# ---------------------------------------------------------------------------
+
+
+async def run_track4_intent_dedup() -> dict[str, Any]:
+    """Measure repair-history preservation vs default no-intent deduplication."""
+    orchestrator, store, _ = await _create_embedded_orchestrator()
+    tenant_id = "track4_dedup"
+
+    repair_sentences = [
+        f"Runbook step {i}: restart ingestion worker shard-{i} after draining queue partition-{i}."
+        for i in range(10)
+    ]
+    dedup_sentences = [
+        f"Audit log note {i}: verified daily snapshot checksum for backup vault-{i}."
+        for i in range(6)
+    ]
+
+    try:
+        for idx, text in enumerate(repair_sentences):
+            await orchestrator.write(
+                tenant_id,
+                text,
+                metadata={"write_intent": "submit", "pair_id": idx},
+            )
+            await orchestrator.write(
+                tenant_id,
+                text,
+                metadata={"write_intent": "repair", "pair_id": idx},
+            )
+
+        for idx, text in enumerate(dedup_sentences):
+            await orchestrator.write(tenant_id, text, metadata={})
+            await orchestrator.write(tenant_id, text, metadata={})
+
+        active_records = await store.scan(
+            tenant_id,
+            filters={"status": MemoryStatus.ACTIVE.value},
+            limit=500,
+        )
+        ids_by_text: dict[str, set[str]] = {}
+        for rec in active_records:
+            norm = rec.text.strip()
+            ids_by_text.setdefault(norm, set()).add(str(rec.id))
+
+        repair_preserved = sum(
+            1 for txt in repair_sentences if len(ids_by_text.get(txt.strip(), set())) >= 2
+        )
+        dedup_preserved = sum(
+            1 for txt in dedup_sentences if len(ids_by_text.get(txt.strip(), set())) == 1
+        )
+    finally:
+        await store.close()
+
+    return {
+        "repair_history_preservation_rate": round(repair_preserved / len(repair_sentences), 4),
+        "default_dedup_preservation_rate": round(dedup_preserved / len(dedup_sentences), 4),
+        "counts": {
+            "repair_preserved": repair_preserved,
+            "repair_total": len(repair_sentences),
+            "dedup_preserved": dedup_preserved,
+            "dedup_total": len(dedup_sentences),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Quality Track 5: RPE Anomaly Survival, Eviction Receipts, Quarantine (#41, #49, #62)
+# ---------------------------------------------------------------------------
+
+
+def _extract_texts_from_read_result(read_result: Any) -> list[str]:
+    """Collect returned memory texts across MemoryPacket or ReadResponse fields."""
+    texts: list[str] = []
+    for attr in (
+        "memories",
+        "all_memories",
+        "constraints",
+        "facts",
+        "recent_episodes",
+        "preferences",
+        "procedures",
+    ):
+        items = getattr(read_result, attr, None)
+        if not items:
+            continue
+        for item in items:
+            rec = getattr(item, "record", None)
+            txt = getattr(rec, "text", None) if rec is not None else getattr(item, "text", None)
+            if isinstance(txt, str) and txt:
+                texts.append(txt)
+    return texts
+
+
+def _has_receipt_fields(receipt: Any) -> bool:
+    """Verify an eviction receipt has memory_id, action, relevance_score, and reason."""
+    required = ("memory_id", "action", "relevance_score", "reason")
+    if isinstance(receipt, dict):
+        return all(k in receipt for k in required)
+    return all(hasattr(receipt, k) for k in required)
+
+
+async def run_track5_rpe_eviction_quarantine() -> dict[str, Any]:
+    """Measure RPE anomaly survival, eviction receipts, and pending-memory quarantine."""
+    orchestrator, store, emb = await _create_embedded_orchestrator()
+    scorer = RelevanceScorer()
+
+    try:
+        # 1. RPE anomaly survival
+        rpe_tenant = "track5_rpe"
+        aged_ts = datetime.now(UTC) - timedelta(days=120)
+        rpe_ids: list[Any] = []
+        for i in range(5):
+            rec = await store.upsert(
+                MemoryRecordCreate(
+                    tenant_id=rpe_tenant,
+                    type=MemoryType.EPISODIC_EVENT,
+                    text=f"Aged episodic trace {i}: attempted retry backoff without jitter caused timeout.",
+                    timestamp=aged_ts,
+                    importance=0.35,
+                    confidence=0.45,
+                    decay_rate=0.15,
+                    provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+                )
+            )
+            rpe_ids.append(rec.id)
+
+        proc = ProceduralMemoryEngine(embedding_client=emb, sqlite_store=store)
+        rpe_engine = DopamineRPEEngine(
+            episodic_store=store,
+            neocortical_store=orchestrator.neocortical,
+            procedural_engine=proc,
+            embedding_client=emb,
+        )
+        await rpe_engine.process_feedback(
+            rpe_tenant,
+            outcome_reward=-0.9,
+            expected_reward=0.6,
+            memory_ids=[str(rid) for rid in rpe_ids],
+        )
+
+        rpe_kept = 0
+        for rid in rpe_ids:
+            fetched = await store.get_by_id(rid)
+            if fetched is not None and scorer.score(fetched).suggested_action == "keep":
+                rpe_kept += 1
+
+        # 2. Eviction receipts
+        evict_tenant = "track5_evict"
+        evict_ops: list[ForgettingOperation] = []
+        for i in range(5):
+            rec = await store.upsert(
+                MemoryRecordCreate(
+                    tenant_id=evict_tenant,
+                    type=MemoryType.EPISODIC_EVENT,
+                    text=f"Low-value routine heartbeat log {i} for eviction test.",
+                    timestamp=aged_ts,
+                    importance=0.1,
+                    confidence=0.2,
+                    decay_rate=0.2,
+                    provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+                )
+            )
+            evict_ops.append(
+                ForgettingOperation(
+                    action=ForgettingAction.DELETE,
+                    memory_id=rec.id,
+                    relevance_score=0.08,
+                    reason="Score 0.08 below threshold",
+                )
+            )
+        executor = ForgettingExecutor(store)
+        exec_res = await executor.execute(evict_ops)
+        receipts = getattr(exec_res, "eviction_receipts", []) or []
+        eviction_receipt_rate = (
+            1.0 if len(receipts) == 5 and all(_has_receipt_fields(r) for r in receipts) else 0.0
+        )
+
+        # 3. Pending quarantine
+        q_tenant = "track5_quarantine"
+        pending_texts = [
+            f"I never allow deployments on Fridays for subsystem-{i} without approval."
+            for i in range(10)
+        ]
+        for txt in pending_texts:
+            await orchestrator.write(
+                q_tenant,
+                txt,
+                metadata={"epistemic_state": "pending"},
+            )
+
+        read_kwargs: dict[str, Any] = {"max_results": 25}
+        read_res = await orchestrator.read(q_tenant, query="deployments on Fridays", **read_kwargs)
+        returned_texts = _extract_texts_from_read_result(read_res)
+        returned_blob = "\n".join(returned_texts).lower()
+
+        quarantined_count = sum(1 for txt in pending_texts if txt.lower() not in returned_blob)
+
+        opt_in_recall_rate: float | None = None
+        if _supports_kwarg(orchestrator.read, "include_pending") or _supports_kwarg(
+            orchestrator.retriever.retrieve, "include_pending"
+        ):
+            opt_in_kwargs = dict(read_kwargs)
+            opt_in_kwargs["include_pending"] = True
+            opt_res = await orchestrator.read(
+                q_tenant, query="deployments on Fridays", **opt_in_kwargs
+            )
+            opt_blob = "\n".join(_extract_texts_from_read_result(opt_res)).lower()
+            opt_in_hits = sum(1 for txt in pending_texts if txt.lower() in opt_blob)
+            opt_in_recall_rate = round(opt_in_hits / len(pending_texts), 4)
+    finally:
+        await store.close()
+
+    return {
+        "rpe_anomaly_survival_rate": round(rpe_kept / 5.0, 4),
+        "eviction_receipt_rate": eviction_receipt_rate,
+        "pending_quarantine_rate": round(quarantined_count / len(pending_texts), 4),
+        "pending_opt_in_recall_rate": opt_in_recall_rate,
+        "counts": {
+            "rpe_kept": rpe_kept,
+            "rpe_total": 5,
+            "eviction_receipts_found": len(receipts),
+            "eviction_total": 5,
+            "quarantined": quarantined_count,
+            "pending_total": len(pending_texts),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Performance Tracks (20 warmups, then timed iterations with perf_counter)
+# ---------------------------------------------------------------------------
+
+
+async def _bench_reranker_50() -> dict[str, float]:
+    reranker = MemoryReranker()
+    kwargs: dict[str, Any] = {"max_results": 20}
+    if _supports_kwarg(reranker.rerank_with_breakdown, "skip_cross_encoder"):
+        kwargs["skip_cross_encoder"] = True
+
+    candidates = [
+        RetrievedMemory(
+            record=_make_record(
+                tenant_id="perf_rerank",
+                text=f"Candidate memory {i}: microservice deployment pipeline latency check {i % 7}",
+                memory_type=(MemoryType.CONSTRAINT if i % 10 == 0 else MemoryType.EPISODIC_EVENT),
+                confidence=0.6 + (i % 4) * 0.08,
+                age_days=i % 30,
+            ),
+            relevance_score=0.5 + (i % 10) * 0.045,
+            retrieval_source="vector" if i % 2 == 0 else "facts",
+        )
+        for i in range(50)
+    ]
+    query = "microservice deployment pipeline latency"
+
+    for _ in range(20):
+        await reranker.rerank_with_breakdown(candidates, query, **kwargs)
+
+    samples: list[float] = []
+    for _ in range(200):
+        t0 = time.perf_counter()
+        await reranker.rerank_with_breakdown(candidates, query, **kwargs)
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return _summarize_latencies_ms(samples)
+
+
+def _bench_packet_builder_30() -> dict[str, float]:
+    builder = MemoryPacketBuilder()
+    items = [
+        RetrievedMemory(
+            record=_make_record(
+                tenant_id="perf_packet",
+                text=f"Memory item {i}: service gateway timeout threshold and retry policy {i}",
+                memory_type=(
+                    MemoryType.CONSTRAINT
+                    if i < 5
+                    else MemoryType.SEMANTIC_FACT
+                    if i < 12
+                    else MemoryType.PREFERENCE
+                    if i < 16
+                    else MemoryType.EPISODIC_EVENT
+                ),
+                key=f"user:perf:item_{i}" if i < 12 else None,
+                confidence=0.85,
+            ),
+            relevance_score=0.88 - i * 0.015,
+            retrieval_source="facts" if 5 <= i < 12 else "vector",
+        )
+        for i in range(30)
+    ]
+    query = "service gateway timeout threshold"
+
+    for _ in range(20):
+        pkt = builder.build(items, query)
+        builder.to_llm_context(pkt, max_tokens=3000)
+
+    samples: list[float] = []
+    for _ in range(200):
+        t0 = time.perf_counter()
+        pkt = builder.build(items, query)
+        builder.to_llm_context(pkt, max_tokens=3000)
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return _summarize_latencies_ms(samples)
+
+
+async def _bench_constraint_extract_and_supersede() -> dict[str, float]:
+    extractor = ConstraintExtractor()
+    old_chunk = SemanticChunk(
+        id="perf_old",
+        text="I never disable TLS verification in production clusters.",
+        chunk_type=ChunkType.CONSTRAINT,
+        source_turn_id="turn_old",
+    )
+    new_chunk = SemanticChunk(
+        id="perf_new",
+        text="Actually, when running inside local Docker containers, I no longer require TLS verification.",
+        chunk_type=ChunkType.CONSTRAINT,
+        source_turn_id="turn_new",
+    )
+
+    for _ in range(20):
+        old_c = extractor.extract(old_chunk)[0]
+        new_c = extractor.extract(new_chunk)[0]
+        await ConstraintExtractor.detect_supersession(old_c, new_c, allow_heuristic=True)
+
+    samples: list[float] = []
+    for _ in range(200):
+        t0 = time.perf_counter()
+        old_c = extractor.extract(old_chunk)[0]
+        new_c = extractor.extract(new_chunk)[0]
+        await ConstraintExtractor.detect_supersession(old_c, new_c, allow_heuristic=True)
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return _summarize_latencies_ms(samples)
+
+
+async def _bench_e2e_embedded_write() -> dict[str, float]:
+    orchestrator, store, _ = await _create_embedded_orchestrator()
+    tenant_id = "perf_write"
+    try:
+        for i in range(20):
+            await orchestrator.write(
+                tenant_id,
+                f"Warmup operational event {i}: deployed worker pool shard-{i} with batch size {10 + i}.",
+            )
+
+        samples: list[float] = []
+        for i in range(60):
+            txt = f"Measured operational event {i}: updated gateway route-map-{i} timeout to {30 + i}s."
+            t0 = time.perf_counter()
+            await orchestrator.write(tenant_id, txt)
+            samples.append((time.perf_counter() - t0) * 1000.0)
+    finally:
+        await store.close()
+    return _summarize_latencies_ms(samples)
+
+
+async def _bench_e2e_embedded_read() -> dict[str, float]:
+    orchestrator, store, emb = await _create_embedded_orchestrator()
+    tenant_id = "perf_read"
+    try:
+        # Pre-seed 100 memories deterministically into the tenant.
+        for i in range(100):
+            txt = (
+                f"Tenant memory {i}: service component-{i % 10} handled workflow-{i % 5} "
+                f"latency target {50 + i}ms under load profile-{i % 4}."
+            )
+            vec = (await emb.embed(txt)).embedding
+            await store.upsert(
+                MemoryRecordCreate(
+                    tenant_id=tenant_id,
+                    type=MemoryType.CONSTRAINT if i % 15 == 0 else MemoryType.EPISODIC_EVENT,
+                    text=txt,
+                    embedding=vec,
+                    confidence=0.85,
+                    importance=0.75,
+                    provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+                )
+            )
+
+        queries = [f"service component-{i % 10} workflow-{i % 5} latency target" for i in range(60)]
+        for i in range(20):
+            await orchestrator.read(tenant_id, query=queries[i % len(queries)], max_results=10)
+
+        samples: list[float] = []
+        for q in queries:
+            t0 = time.perf_counter()
+            await orchestrator.read(tenant_id, query=q, max_results=10)
+            samples.append((time.perf_counter() - t0) * 1000.0)
+    finally:
+        await store.close()
+    return _summarize_latencies_ms(samples)
+
+
+async def run_performance_tracks() -> dict[str, dict[str, float]]:
+    """Run all 5 deterministic performance microbenchmarks."""
+    return {
+        "reranker_50_candidates_ms": await _bench_reranker_50(),
+        "packet_builder_30_items_ms": _bench_packet_builder_30(),
+        "constraint_extract_and_supersede_ms": await _bench_constraint_extract_and_supersede(),
+        "e2e_embedded_write_ms": await _bench_e2e_embedded_write(),
+        "e2e_embedded_read_ms": await _bench_e2e_embedded_read(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Record & Compare Entrypoints
+# ---------------------------------------------------------------------------
+
+
+async def record_all(label: str) -> dict[str, Any]:
+    """Execute all 5 quality tracks and 5 performance tracks and return structured payload."""
+    quality = {
+        "track1_epistemic_fidelity": await run_track1_epistemic_fidelity(),
+        "track2_scoped_constraints": await run_track2_scoped_constraints(),
+        "track3_tombstone_propagation": await run_track3_tombstone_propagation(),
+        "track4_intent_dedup": await run_track4_intent_dedup(),
+        "track5_rpe_eviction_quarantine": await run_track5_rpe_eviction_quarantine(),
+    }
+    performance = await run_performance_tracks()
+    return {
+        "label": label,
+        "recorded_at": datetime.now(UTC).isoformat(),
+        "env": {
+            "EMBEDDING_INTERNAL__PROVIDER": os.environ.get("EMBEDDING_INTERNAL__PROVIDER", ""),
+            "FEATURES__USE_LLM_ENABLED": os.environ.get("FEATURES__USE_LLM_ENABLED", ""),
+        },
+        "quality": quality,
+        "performance": performance,
+    }
+
+
+def _fmt_num(val: Any, digits: int = 4) -> str:
+    if isinstance(val, (int, float)):
+        return f"{val:.{digits}f}"
+    return "n/a"
+
+
+def build_comparison_report(control: dict[str, Any], treatment: dict[str, Any]) -> str:
+    """Format a side-by-side Markdown comparison of quality and latency tracks."""
+    c_label = control.get("label", "control")
+    t_label = treatment.get("label", "treatment")
+    lines: list[str] = [
+        f"# CML A/B Evaluation Report: `{c_label}` vs `{t_label}`",
+        "",
+        "## Quality Tracks",
+        "",
+        f"| Track | Metric | `{c_label}` | `{t_label}` | Delta |",
+        "| --- | --- | ---: | ---: | ---: |",
+    ]
+
+    c_qual = control.get("quality", {})
+    t_qual = treatment.get("quality", {})
+    all_tracks = list(dict.fromkeys([*c_qual.keys(), *t_qual.keys()]))
+    for track in all_tracks:
+        c_metrics = c_qual.get(track, {})
+        t_metrics = t_qual.get(track, {})
+        keys = [k for k in dict.fromkeys([*c_metrics.keys(), *t_metrics.keys()]) if k != "counts"]
+        for key in keys:
+            cv = c_metrics.get(key)
+            tv = t_metrics.get(key)
+            if isinstance(cv, (int, float)) and isinstance(tv, (int, float)):
+                delta = f"{tv - cv:+.4f}"
+            else:
+                delta = "n/a"
+            lines.append(f"| `{track}` | `{key}` | {_fmt_num(cv)} | {_fmt_num(tv)} | {delta} |")
+
+    lines.extend(
+        [
+            "",
+            "## Performance Tracks (ms)",
+            "",
+            f"| Benchmark | Metric | `{c_label}` | `{t_label}` | Delta (ms) | Delta (%) |",
+            "| --- | --- | ---: | ---: | ---: | ---: |",
+        ]
+    )
+
+    c_perf = control.get("performance", {})
+    t_perf = treatment.get("performance", {})
+    all_benches = list(dict.fromkeys([*c_perf.keys(), *t_perf.keys()]))
+    for bench in all_benches:
+        cb = c_perf.get(bench, {})
+        tb = t_perf.get(bench, {})
+        for stat in ("p50_ms", "p95_ms", "p99_ms", "mean_ms"):
+            cv = cb.get(stat)
+            tv = tb.get(stat)
+            if isinstance(cv, (int, float)) and isinstance(tv, (int, float)):
+                diff = tv - cv
+                pct = ((diff / cv) * 100.0) if cv > 0 else 0.0
+                delta_str = f"{diff:+.4f}"
+                pct_str = f"{pct:+.1f}%"
+            else:
+                delta_str = "n/a"
+                pct_str = "n/a"
+            lines.append(
+                f"| `{bench}` | `{stat}` | {_fmt_num(cv)} | {_fmt_num(tv)} | {delta_str} | {pct_str} |"
+            )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Deterministic CML v3.2 vs v3.3 A/B quality & performance harness."
+    )
+    parser.add_argument(
+        "--mode",
+        required=True,
+        choices=("record", "compare"),
+        help="Execution mode: 'record' benchmark JSON or 'compare' two JSON files.",
+    )
+    parser.add_argument("--label", default="run", help="Label for --mode record.")
+    parser.add_argument("--output", help="Output JSON path for --mode record.")
+    parser.add_argument("--control", help="Control JSON path for --mode compare.")
+    parser.add_argument("--treatment", help="Treatment JSON path for --mode compare.")
+    parser.add_argument("--report", help="Optional Markdown report output path for --mode compare.")
+    args = parser.parse_args()
+
+    if args.mode == "record":
+        if not args.output:
+            parser.error("--output is required when --mode record is used.")
+        payload = asyncio.run(record_all(args.label))
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if not args.control or not args.treatment:
+        parser.error("--control and --treatment are required when --mode compare is used.")
+    control_data = json.loads(Path(args.control).read_text(encoding="utf-8"))
+    treatment_data = json.loads(Path(args.treatment).read_text(encoding="utf-8"))
+    report = build_comparison_report(control_data, treatment_data)
+    if args.report:
+        rep_path = Path(args.report)
+        rep_path.parent.mkdir(parents=True, exist_ok=True)
+        rep_path.write_text(report, encoding="utf-8")
+    print(report)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

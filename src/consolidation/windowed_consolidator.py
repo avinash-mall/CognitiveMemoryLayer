@@ -31,8 +31,18 @@ from ..memory.dmn import PersistentDMNStore
 from ..memory.neocortical.hypergraph import CorticalHypergraphEngine, HyperedgeEngram
 from ..memory.prospective import ProspectiveMemoryEngine
 from ..utils.logging_config import get_logger
+from .epistemic_fidelity import evaluate_compaction_fidelity
 
 logger = get_logger(__name__)
+
+_PENDING_EPISTEMIC_STATES = frozenset({"pending", "unverified", "quarantined"})
+
+
+def _is_pending_record(rec: MemoryRecord) -> bool:
+    meta = rec.metadata if isinstance(rec.metadata, dict) else {}
+    state = str(meta.get("epistemic_state") or "").strip().lower()
+    return state in _PENDING_EPISTEMIC_STATES
+
 
 _PROMPT_VERSION = "v3.1-exhaustive-conway-hypergraph-1"
 _PROMPT_VERSION_V32 = "v3.2-exhaustive-conway-hypergraph-1"
@@ -358,14 +368,15 @@ class WindowedMicroSleepConsolidator:
 
     @staticmethod
     def _sort_episodes_chronologically(records: list[MemoryRecord]) -> list[MemoryRecord]:
-        def _key(r: MemoryRecord) -> tuple[int, float, int, str]:
+        def _key(r: MemoryRecord) -> tuple[str, int, float, int, str]:
+            ns = str(r.namespace or "").strip()
             meta = r.metadata or {}
             raw_tidx = meta.get("turn_idx", meta.get("turn_index", meta.get("dia_idx")))
             if raw_tidx is not None:
                 s_idx = int(meta.get("session_idx", 0) or 0)
-                return (0, float(s_idx), int(raw_tidx), (r.text or "")[:64])
+                return (ns, 0, float(s_idx), int(raw_tidx), (r.text or "")[:64])
             ts = r.timestamp.timestamp() if hasattr(r.timestamp, "timestamp") else 0.0
-            return (1, ts, 0, (r.text or "")[:64])
+            return (ns, 1, ts, 0, (r.text or "")[:64])
 
         return sorted(records, key=_key)
 
@@ -542,17 +553,23 @@ class WindowedMicroSleepConsolidator:
         windows: list[list[MemoryRecord]] = []
         cur_win: list[MemoryRecord] = []
         cur_sess: str | None = None
+        cur_ns: str = ""
         for rec in ordered:
             sess = rec.source_session_id
+            ns = str(rec.namespace or "").strip()
             norm_txt = (rec.text or "").strip().lower().encode()
             is_cdc_cut = len(cur_win) >= min_win and (zlib.crc32(norm_txt) & 7) == 0
             if cur_win and (
-                len(cur_win) >= max_win or (sess and cur_sess and sess != cur_sess) or is_cdc_cut
+                len(cur_win) >= max_win
+                or (sess and cur_sess and sess != cur_sess)
+                or (ns != cur_ns)
+                or is_cdc_cut
             ):
                 windows.append(cur_win)
                 cur_win = []
             cur_win.append(rec)
             cur_sess = sess
+            cur_ns = ns
         if cur_win:
             windows.append(cur_win)
 
@@ -565,7 +582,7 @@ class WindowedMicroSleepConsolidator:
         extracted_pairs = await asyncio.gather(*[_run_extract(w) for w in windows])
 
         facts_count = 0
-        pending_facts: list[tuple[str, str, list[str], datetime | None]] = []
+        pending_facts: list[tuple[str, str, list[str], datetime | None, float, list[str]]] = []
         engrams_to_store: list[HyperedgeEngram] = []
         all_dmn_deltas: list[dict[str, Any]] = []
         new_records_pending_embed: list[tuple[str, MemoryRecordCreate]] = []
@@ -576,6 +593,12 @@ class WindowedMicroSleepConsolidator:
         )
 
         for win, payload in extracted_pairs:
+            win_has_untrusted = any(
+                isinstance(r.metadata, dict)
+                and r.metadata.get("source_trust") == "untrusted_external"
+                for r in win
+            )
+            win_has_pending = any(_is_pending_record(r) for r in win)
             # 1. Stamp window_consolidated=True on every episode in the window + enrich temporal granularity
             for rec in win:
                 meta = dict(rec.metadata or {})
@@ -613,7 +636,22 @@ class WindowedMicroSleepConsolidator:
                     if isinstance(i, int) and 0 <= i < len(win)
                 ]
                 anchor_rec = win[t_indices[0]] if t_indices else win[0]
-                ev_ids = [str(win[i].id) for i in t_indices] or [str(win[0].id)]
+                if (
+                    isinstance(anchor_rec.metadata, dict)
+                    and anchor_rec.metadata.get("source_trust") == "untrusted_external"
+                ) or _is_pending_record(anchor_rec):
+                    continue
+                ev_recs = [win[i] for i in t_indices] or [win[0]]
+                if any(
+                    (
+                        isinstance(r.metadata, dict)
+                        and r.metadata.get("source_trust") == "untrusted_external"
+                    )
+                    or _is_pending_record(r)
+                    for r in ev_recs
+                ):
+                    continue
+                ev_ids = [str(r.id) for r in ev_recs]
                 ev_disp = str(fitem.get("event_date_display") or "").strip()
                 val_core = str(val).strip()
                 val_str = (
@@ -639,7 +677,21 @@ class WindowedMicroSleepConsolidator:
                     ).hexdigest()[:6]
                     key = f"{subj.lower()}:{cat_raw}:{pred_slug}_{val_hash}"
                 source_ts = anchor_rec.timestamp if hasattr(anchor_rec, "timestamp") else None
-                pending_facts.append((key[:190], val_str, ev_ids, source_ts))
+                fact_fidelity = evaluate_compaction_fidelity(
+                    [r.text or "" for r in ev_recs],
+                    val_str,
+                    source_ids=ev_ids,
+                    source_confidences=[float(r.confidence) for r in ev_recs],
+                    base_target_confidence=0.86,
+                    transform_type="neocortical_fact",
+                )
+                fact_conf = min(0.86, fact_fidelity["confidence_ceiling"])
+                fact_tags: list[str] = []
+                if fact_fidelity["advisory_only"]:
+                    fact_tags.append("epistemic:advisory_only")
+                    if fact_fidelity["loss_profile"].get("modality_drift"):
+                        fact_tags.append("epistemic:modality_drift")
+                pending_facts.append((key[:190], val_str, ev_ids, source_ts, fact_conf, fact_tags))
 
             # 3. Hyperedges -> CorticalHypergraphEngine
             for hitem in payload.get("hyperedges") or []:
@@ -689,6 +741,11 @@ class WindowedMicroSleepConsolidator:
                 if not isinstance(t_idx, int) or not (0 <= t_idx < len(win)):
                     t_idx = 0
                 parent_ep = win[t_idx]
+                if (
+                    isinstance(parent_ep.metadata, dict)
+                    and parent_ep.metadata.get("source_trust") == "untrusted_external"
+                ) or _is_pending_record(parent_ep):
+                    continue
                 lesson = str(pitem.get("implicit_lesson_or_boundary") or "").strip()
                 scenarios = [
                     str(s).strip()
@@ -720,6 +777,11 @@ class WindowedMicroSleepConsolidator:
             # Supplementary BA10 Prospective goals & values on turns not covered by an LLM pointer
             for idx, rec in enumerate(win):
                 if idx in covered_pointer_turns:
+                    continue
+                if (
+                    isinstance(rec.metadata, dict)
+                    and rec.metadata.get("source_trust") == "untrusted_external"
+                ) or _is_pending_record(rec):
                     continue
                 triggers = ProspectiveMemoryEngine.induce_triggers(rec.text or "")
                 for trig in triggers:
@@ -756,6 +818,23 @@ class WindowedMicroSleepConsolidator:
                 span = d_start if d_start == d_end else f"{d_start} to {d_end}"
                 gist_text = f"[Chapter Summary {span}] {title}: {summary}"
                 chap_key = f"chapter:{win[0].id}"
+                chap_fidelity = evaluate_compaction_fidelity(
+                    [r.text or "" for r in win],
+                    gist_text,
+                    source_ids=[str(r.id) for r in win],
+                    source_confidences=[float(r.confidence) for r in win],
+                    base_target_confidence=0.88,
+                    transform_type="chapter_gist",
+                )
+                win_namespaces = sorted({str(r.namespace or "default") for r in win})
+                cross_scope_taint = len(win_namespaces) > 1 or (
+                    win_has_untrusted
+                    and not all(
+                        isinstance(r.metadata, dict)
+                        and r.metadata.get("source_trust") == "untrusted_external"
+                        for r in win
+                    )
+                )
                 chap_create = MemoryRecordCreate(
                     tenant_id=tenant_id,
                     context_tags=list(win[0].context_tags or ["conversation"]),
@@ -765,7 +844,7 @@ class WindowedMicroSleepConsolidator:
                     text=gist_text,
                     key=chap_key[:190],
                     timestamp=win[-1].timestamp,
-                    confidence=0.88,
+                    confidence=chap_fidelity["confidence_ceiling"],
                     importance=0.78,
                     entities=[
                         EntityMention(text=p, normalized=p, entity_type="PERSON") for p in parts[:4]
@@ -775,6 +854,16 @@ class WindowedMicroSleepConsolidator:
                         "child_episode_ids": [str(r.id) for r in win],
                         "participants": parts,
                         "date_span": span,
+                        "source_namespaces": win_namespaces,
+                        "loss_profile": chap_fidelity["loss_profile"],
+                        "advisory_only": chap_fidelity["advisory_only"],
+                        "confidence_ceiling": chap_fidelity["confidence_ceiling"],
+                        "preserved_decision_spans": chap_fidelity["preserved_decision_spans"],
+                        "compaction_lineage": chap_fidelity["compaction_lineage"],
+                        "fidelity_watermark": chap_fidelity["fidelity_watermark"],
+                        **({"cross_scope_taint": True} if cross_scope_taint else {}),
+                        **({"source_trust": "untrusted_external"} if win_has_untrusted else {}),
+                        **({"epistemic_state": "pending"} if win_has_pending else {}),
                         **(
                             {
                                 "trajectory_id": next(iter(win_tids)),
@@ -799,9 +888,10 @@ class WindowedMicroSleepConsolidator:
                 new_records_pending_embed.append((gist_text, chap_create))
 
             # 6. Conway Tier-3 DMN Conceptual-Self Deltas
-            for pdelta in payload.get("persona_deltas") or []:
-                if isinstance(pdelta, dict):
-                    all_dmn_deltas.append(pdelta)
+            if not win_has_untrusted and not win_has_pending:
+                for pdelta in payload.get("persona_deltas") or []:
+                    if isinstance(pdelta, dict):
+                        all_dmn_deltas.append(pdelta)
 
         # Bi-temporal chronological Neocortical fact storage:
         # Group by key, deduplicate consecutive identical values, sort chronologically by source_ts,
@@ -815,21 +905,35 @@ class WindowedMicroSleepConsolidator:
                     return dt.replace(tzinfo=UTC).timestamp()
                 return dt.timestamp()
 
-            by_key: dict[str, list[tuple[str, str, list[str], datetime | None]]] = {}
-            for fk, fv, fev, fts in pending_facts:
-                by_key.setdefault(fk, []).append((fk, fv, fev, fts))
+            by_key: dict[
+                str, list[tuple[str, str, list[str], datetime | None, float, list[str]]]
+            ] = {}
+            for fk, fv, fev, fts, fconf, ftags in pending_facts:
+                by_key.setdefault(fk, []).append((fk, fv, fev, fts, fconf, ftags))
 
-            key_chains: list[list[tuple[str, str, list[str], datetime | None]]] = []
+            key_chains: list[
+                list[tuple[str, str, list[str], datetime | None, float, list[str]]]
+            ] = []
             for entries in by_key.values():
                 entries_sorted = sorted(entries, key=lambda item: _ts_sort_key(item[3]))
-                dedup_chain: list[tuple[str, str, list[str], datetime | None]] = []
-                for fk, fv, fev, fts in entries_sorted:
+                dedup_chain: list[
+                    tuple[str, str, list[str], datetime | None, float, list[str]]
+                ] = []
+                for fk, fv, fev, fts, fconf, ftags in entries_sorted:
                     if dedup_chain and dedup_chain[-1][1] == fv:
-                        prev_fk, prev_fv, prev_ev, prev_ts = dedup_chain[-1]
+                        prev_fk, prev_fv, prev_ev, prev_ts, prev_conf, prev_tags = dedup_chain[-1]
                         merged_ev = list(dict.fromkeys([*prev_ev, *fev]))
-                        dedup_chain[-1] = (prev_fk, prev_fv, merged_ev, prev_ts)
+                        merged_tags = list(dict.fromkeys([*prev_tags, *ftags]))
+                        dedup_chain[-1] = (
+                            prev_fk,
+                            prev_fv,
+                            merged_ev,
+                            prev_ts,
+                            min(prev_conf, fconf),
+                            merged_tags,
+                        )
                     else:
-                        dedup_chain.append((fk, fv, fev, fts))
+                        dedup_chain.append((fk, fv, fev, fts, fconf, ftags))
                 key_chains.append(dedup_chain)
 
             ns_tags = [f"ns:{namespace}"] if namespace else None
@@ -843,17 +947,18 @@ class WindowedMicroSleepConsolidator:
                 accepts_valid_from = True
 
             async def _store_chain(
-                chain: list[tuple[str, str, list[str], datetime | None]],
+                chain: list[tuple[str, str, list[str], datetime | None, float, list[str]]],
             ) -> int:
                 stored = 0
-                for fk, fv, fev, fts in chain:
+                for fk, fv, fev, fts, fconf, ftags in chain:
+                    merged_tags = list(dict.fromkeys([*(ns_tags or []), *ftags])) or None
                     sf_kwargs: dict[str, Any] = {
                         "tenant_id": tenant_id,
                         "key": fk,
                         "value": fv,
-                        "confidence": 0.86,
+                        "confidence": fconf,
                         "evidence_ids": fev,
-                        "context_tags": ns_tags,
+                        "context_tags": merged_tags,
                     }
                     if accepts_valid_from:
                         sf_kwargs["valid_from"] = fts

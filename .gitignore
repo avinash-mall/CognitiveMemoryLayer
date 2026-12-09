@@ -114,10 +114,11 @@ ehthumbs.db
 # Recovered corrupt git backup (do not track)
 .git.corrupt/
 
-# Quality test results & untracked model/scratch dirs
+# Quality test results & untracked model/cache/scratch dirs
 scripts/quality_test_results.json
 artifacts/
 packages/models/
+.cache/
 
 # ML tooling run directories
 mlruns/

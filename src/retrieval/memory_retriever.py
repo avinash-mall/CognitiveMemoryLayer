@@ -15,7 +15,7 @@ from ..utils.logging_config import get_logger
 from .augmenters import RetrievalAugmentersMixin
 from .classifier import QueryClassifier
 from .explain import RetrievalExplainMixin
-from .packet_builder import MemoryPacketBuilder
+from .packet_builder import MemoryPacketBuilder, _get_epistemic_state, _is_quarantined
 from .planner import RetrievalPlanner, RetrievalSource, RetrievalStep
 from .reranker import MemoryReranker, RerankerConfig
 from .retriever import HybridRetriever
@@ -362,8 +362,15 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         namespace: str | None = None,
         skip_llm_probing: bool = False,
         target_model: str | None = None,
+        include_pending: bool = False,
+        filters: dict[str, Any] | None = None,
     ) -> MemoryPacket:
         """Retrieve relevant memories across all Whole-Brain pathways. Holistic: tenant-only."""
+        clean_filters = dict(filters) if filters else None
+        include_from_filters = (
+            bool(clean_filters.pop("include_pending", False)) if clean_filters else False
+        )
+        effective_include_pending = bool(include_pending or include_from_filters)
         settings = get_settings()
         wm_exec_slice: dict[str, Any] = {}
         conditioned_query = query
@@ -517,16 +524,30 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 1.0, float(getattr(settings.retrieval, "default_step_timeout_ms", 3000)) / 1000.0
             )
 
+            aug_status: dict[str, str] = {}
+
             async def _guard_aug(coro: Any, label: str) -> list[RetrievedMemory]:
                 if not use_aug_timeouts:
-                    return await coro
+                    try:
+                        res = await coro
+                        aug_status[label] = "ok"
+                        return res
+                    except Exception:
+                        aug_status[label] = "failed"
+                        return []
                 try:
-                    return await asyncio.wait_for(coro, timeout=aug_timeout_s)
+                    res = await asyncio.wait_for(coro, timeout=aug_timeout_s)
+                    aug_status[label] = "ok"
+                    return res
                 except TimeoutError:
+                    aug_status[label] = "timeout"
                     _logger.info(
                         "retrieval_augmenter_timeout",
                         extra={"source": label, "timeout_s": aug_timeout_s},
                     )
+                    return []
+                except Exception:
+                    aug_status[label] = "failed"
                     return []
 
             if run_bm25:
@@ -565,8 +586,17 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
 
             parallel_out = await asyncio.gather(*coros)
             raw_results: list[RetrievedMemory] = parallel_out[0]
+            facts_raw_count = sum(1 for r in raw_results if r.retrieval_source == "facts")
+            vector_raw_count = sum(1 for r in raw_results if r.retrieval_source == "vector")
+            prospective_raw_count = sum(
+                1 for r in raw_results if r.retrieval_source == "prospective_parent"
+            )
+            had_prospective_cues = any(
+                (r.record.metadata or {}).get("is_prospective_index") for r in raw_results
+            )
             extra_result_lists: list[list[RetrievedMemory]] = []
             bm25_hits: list[RetrievedMemory] = []
+            ppr_hits: list[RetrievedMemory] = []
             idx_cursor = 1
             if run_bm25:
                 bm25_hits = parallel_out[idx_cursor]
@@ -796,8 +826,12 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
 
             # System-1 Query-Side Associative Residual Adapter (zero-LLM cue-trigger bridging)
             assoc_meta: dict[str, Any] = {}
+            assoc_hits: list[RetrievedMemory] = []
+            assoc_attempted = False
+            assoc_failed = False
             assoc_adapter = getattr(self, "associative_adapter", None)
             if assoc_adapter is not None and query_embedding is not None:
+                assoc_attempted = True
                 try:
                     assoc_hits, assoc_meta = await assoc_adapter.augment_and_rescore(
                         store=getattr(self.retriever.hippocampal, "store", None),
@@ -817,6 +851,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                                 existing_r_ids.add(str(ah.record.id))
                                 raw_results.append(ah)
                 except Exception as exc_assoc:
+                    assoc_failed = True
                     _logger.debug("associative_adapter_failed", error=str(exc_assoc))
 
             # Recurrent CA3-PFC Session Inhibition-of-Return (IOR) Enumerative Multi-Hop Loop
@@ -868,6 +903,21 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                         continue
                     filtered_time.append(r)
                 raw_results = filtered_time
+
+            # Pre-resolution quarantine: exclude pending / unverified / quarantined traces
+            # before reranking, sufficiency assessment, and packet building.
+            total_raw_candidates = len(raw_results)
+            quarantined_candidates: list[RetrievedMemory] = []
+            if not effective_include_pending:
+                active_candidates: list[RetrievedMemory] = []
+                for cand in raw_results:
+                    if _is_quarantined(cand):
+                        quarantined_candidates.append(cand)
+                    else:
+                        active_candidates.append(cand)
+                raw_results = active_candidates
+            else:
+                active_candidates = list(raw_results)
 
             # Rerank a wider pool so Neocortical facts/constraints never starve Hippocampal episodes,
             # modulated by LC-NE recommended_candidate_pool, then run Stage-2 Judged Delivery.
@@ -1227,23 +1277,83 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 except Exception as exc:
                     _logger.debug("cognitive_cue_selection_failed", error=str(exc))
 
+            if not effective_include_pending and reranked:
+                filtered_reranked: list[RetrievedMemory] = []
+                seen_q_ids = {str(q.record.id) for q in quarantined_candidates}
+                for m in reranked:
+                    if _is_quarantined(m):
+                        if str(m.record.id) not in seen_q_ids:
+                            quarantined_candidates.append(m)
+                            seen_q_ids.add(str(m.record.id))
+                    else:
+                        filtered_reranked.append(m)
+                reranked = filtered_reranked
+            quarantined_count = len(quarantined_candidates)
+
             raw_meta = plan.analysis.metadata.get("retrieval_meta")
-            retrieval_meta: dict[str, Any] | None = (
-                dict(raw_meta) if isinstance(raw_meta, dict) else None
-            )
+            retrieval_meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+
+            sources_attempted = set(retrieval_meta.get("sources_attempted") or []) | {
+                s.source.value for s in (getattr(plan, "steps", None) or [])
+            }
+            sources_timed_out = set(retrieval_meta.get("sources_timed_out") or [])
+            sources_failed = set(retrieval_meta.get("sources_failed") or [])
+            pathway_diagnostics: dict[str, str] = {}
+            for src_name, src_cnt in (("facts", facts_raw_count), ("vector", vector_raw_count)):
+                if src_name in sources_timed_out:
+                    pathway_diagnostics[src_name] = "MISS:ROUTE_TIMEOUT"
+                elif src_name in sources_failed:
+                    pathway_diagnostics[src_name] = "MISS:ROUTE_FAILED"
+                elif src_name in sources_attempted or src_cnt > 0:
+                    pathway_diagnostics[src_name] = (
+                        f"HIT:{src_cnt}" if src_cnt > 0 else "MISS:NO_HITS"
+                    )
+            if run_bm25:
+                bm25_st = aug_status.get("sparse_bm25", "ok")
+                if bm25_st == "timeout":
+                    pathway_diagnostics["sparse_bm25"] = "MISS:ROUTE_TIMEOUT"
+                elif bm25_st == "failed":
+                    pathway_diagnostics["sparse_bm25"] = "MISS:ROUTE_FAILED"
+                else:
+                    pathway_diagnostics["sparse_bm25"] = (
+                        f"HIT:{len(bm25_hits)}" if bm25_hits else "MISS:NO_HITS"
+                    )
+            if run_ppr:
+                ppr_st = aug_status.get("hypergraph_ppr", "ok")
+                if ppr_st == "timeout":
+                    pathway_diagnostics["hypergraph_ppr"] = "MISS:ROUTE_TIMEOUT"
+                elif ppr_st == "failed":
+                    pathway_diagnostics["hypergraph_ppr"] = "MISS:ROUTE_FAILED"
+                else:
+                    pathway_diagnostics["hypergraph_ppr"] = (
+                        f"HIT:{len(ppr_hits)}" if ppr_hits else "MISS:NO_HITS"
+                    )
+            if prospective_raw_count > 0 or had_prospective_cues:
+                pathway_diagnostics["prospective"] = (
+                    f"HIT:{prospective_raw_count}" if prospective_raw_count > 0 else "MISS:NO_HITS"
+                )
+            if assoc_attempted:
+                if assoc_failed:
+                    pathway_diagnostics["associative"] = "MISS:ROUTE_FAILED"
+                else:
+                    assoc_n = len(assoc_hits) + int(assoc_meta.get("candidates_boosted") or 0)
+                    pathway_diagnostics["associative"] = (
+                        f"HIT:{assoc_n}" if assoc_n > 0 else "MISS:NO_HITS"
+                    )
+
+            retrieval_meta["pathway_diagnostics"] = pathway_diagnostics
+            retrieval_meta["quarantine"] = {
+                "excluded_count": quarantined_count,
+                "include_pending": effective_include_pending,
+            }
+
             if neuro_dict and reranked:
-                if retrieval_meta is None:
-                    retrieval_meta = {}
                 retrieval_meta["neuromodulation"] = neuro_dict
             if llm_grounding_info:
-                if retrieval_meta is None:
-                    retrieval_meta = {}
                 retrieval_meta["llm_grounding"] = llm_grounding_info
             if assoc_meta and (
                 assoc_meta.get("candidates_boosted") or assoc_meta.get("associative_hits")
             ):
-                if retrieval_meta is None:
-                    retrieval_meta = {}
                 retrieval_meta["associative_adapter"] = assoc_meta
             if wm_exec_slice and (
                 wm_exec_slice.get("active_goals")
@@ -1251,8 +1361,6 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 or wm_exec_slice.get("recent_errors")
                 or wm_exec_slice.get("recent_turns")
             ):
-                if retrieval_meta is None:
-                    retrieval_meta = {}
                 retrieval_meta["working_memory"] = {
                     "active_goals": wm_exec_slice.get("active_goals", []),
                     "active_subtasks": wm_exec_slice.get("active_subtasks", []),
@@ -1266,30 +1374,36 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             if dmn_task is not None:
                 dmn_lines = await dmn_task
                 if dmn_lines:
-                    if retrieval_meta is None:
-                        retrieval_meta = {}
                     retrieval_meta["dmn_self_profiles"] = dmn_lines
 
             proc_lines: list[str] = []
             if proc_task is not None:
                 proc_lines = await proc_task
                 if proc_lines:
-                    if retrieval_meta is None:
-                        retrieval_meta = {}
                     retrieval_meta["procedural_skills"] = proc_lines
 
             if reranked:
                 try:
-                    from .reality_monitor import CA1RealityMonitor
+                    from .reality_monitor import CA1RealityMonitor, record_contradiction
 
                     rm_verdict = CA1RealityMonitor.inspect(query, reranked)
-                    rm_meta_payload = {
+                    rm_meta_payload: dict[str, Any] = {
                         "verification_status": rm_verdict.verification_status,
                         "has_mismatch": rm_verdict.has_mismatch,
                         "mismatch_evidence": list(rm_verdict.mismatch_evidence),
                     }
-                    if retrieval_meta is None:
-                        retrieval_meta = {}
+                    if not return_packet and rm_verdict.warnings:
+                        mem_ids = [
+                            str(m.record.id) for m in reranked[:10] if getattr(m, "record", None)
+                        ]
+                        for rw in rm_verdict.warnings:
+                            record_contradiction(
+                                tenant_id, query, "reality_monitoring", rw, memory_ids=mem_ids
+                            )
+                        rm_meta_payload["conflicts"] = [
+                            {"type": "reality_monitoring", "detail": rw}
+                            for rw in rm_verdict.warnings
+                        ]
                     retrieval_meta["reality_monitoring"] = rm_meta_payload
                 except Exception:
                     pass
@@ -1297,12 +1411,32 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             sufficiency = assess_sufficiency(reranked)
             _schedule_access_count_update(self.retriever.hippocampal, reranked)
             if return_packet:
+                build_kwargs: dict[str, Any] = {}
                 if llm_grounding_info:
-                    packet = self.packet_builder.build(
-                        reranked, query, llm_grounding=llm_grounding_info
-                    )
-                else:
-                    packet = self.packet_builder.build(reranked, query)
+                    build_kwargs["llm_grounding"] = llm_grounding_info
+                if effective_include_pending:
+                    build_kwargs["include_pending"] = True
+                try:
+                    packet = self.packet_builder.build(reranked, query, **build_kwargs)
+                except TypeError:
+                    build_kwargs.pop("include_pending", None)
+                    packet = self.packet_builder.build(reranked, query, **build_kwargs)
+
+                if quarantined_candidates:
+                    for q_mem in quarantined_candidates[:3]:
+                        q_state = _get_epistemic_state(q_mem)
+                        q_text = str(getattr(q_mem.record, "text", "") or "")[:90]
+                        notice = f"Quarantined ({q_state}): {q_text}"
+                        if notice not in packet.open_questions:
+                            packet.open_questions.append(notice)
+
+                pkg_meta = getattr(packet, "retrieval_meta", None) or {}
+                pkg_rm = pkg_meta.get("reality_monitoring") if isinstance(pkg_meta, dict) else None
+                if isinstance(pkg_rm, dict) and "conflicts" in pkg_rm:
+                    rm_merged = dict(retrieval_meta.get("reality_monitoring") or {})
+                    rm_merged["conflicts"] = list(pkg_rm["conflicts"])
+                    retrieval_meta["reality_monitoring"] = rm_merged
+
                 if getattr(settings.features, "preplay_simulation_enabled", True) and (
                     is_cognitive_cue or proc_lines
                 ):
@@ -1313,12 +1447,17 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                             query, packet, dmn_lines=dmn_lines, procedural_lines=proc_lines
                         )
                         if alerts:
-                            if retrieval_meta is None:
-                                retrieval_meta = {}
                             retrieval_meta["preplay_alerts"] = alerts
                     except Exception:
                         pass
 
+                injected_count = len(packet.all_memories)
+                retrieval_meta["exclusion_summary"] = {
+                    "candidates_considered": total_raw_candidates,
+                    "quarantined": quarantined_count,
+                    "injected": injected_count,
+                    "dropped_by_budget_or_rank": max(0, len(active_candidates) - injected_count),
+                }
                 packet.retrieval_meta = retrieval_meta
                 packet.sufficiency = sufficiency
                 if packet.all_memories and getattr(
@@ -1334,12 +1473,24 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     meta_copy["intrinsic_injection"] = spec.to_dict()
                     packet.retrieval_meta = meta_copy
                 return packet
+            injected_fallback = len(reranked)
+            retrieval_meta["exclusion_summary"] = {
+                "candidates_considered": total_raw_candidates,
+                "quarantined": quarantined_count,
+                "injected": injected_fallback,
+                "dropped_by_budget_or_rank": max(0, len(active_candidates) - injected_fallback),
+            }
             fallback_packet = MemoryPacket(
                 query=query,
                 recent_episodes=reranked,
                 retrieval_meta=retrieval_meta,
                 sufficiency=sufficiency,
             )
+            if quarantined_candidates:
+                for q_mem in quarantined_candidates[:3]:
+                    q_state = _get_epistemic_state(q_mem)
+                    q_text = str(getattr(q_mem.record, "text", "") or "")[:90]
+                    fallback_packet.open_questions.append(f"Quarantined ({q_state}): {q_text}")
             if fallback_packet.all_memories and getattr(
                 settings.features, "intrinsic_memory_enabled", True
             ):

@@ -220,6 +220,15 @@ class MemoryStoreBase(ABC):
         """
         return 0
 
+    async def propagate_tombstones(
+        self,
+        tenant_id: str,
+        forgotten_ids: list[str],
+        action: str = "delete",
+    ) -> int:
+        """Propagate deletion/invalidation tombstones to derived records. Default no-op."""
+        return 0
+
 
 class GraphStoreBase(ABC):
     """Abstract base for knowledge graph storage."""

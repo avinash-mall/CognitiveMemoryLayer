@@ -11,7 +11,7 @@
 
 [![Quick Start](https://img.shields.io/badge/Quick%20Start-5%20min-success?style=for-the-badge&logo=rocket)](#quick-start)
 [![Docs](https://img.shields.io/badge/Docs-Full%20API-blue?style=for-the-badge&logo=gitbook)](./docs/usage.md)
-[![Tests](https://img.shields.io/badge/Tests-1334-brightgreen?style=for-the-badge&logo=pytest)](./tests/README.md)
+[![Tests](https://img.shields.io/badge/Tests-1382-brightgreen?style=for-the-badge&logo=pytest)](./tests/README.md)
 [![Version](https://img.shields.io/badge/version-3.2.0-blue?style=for-the-badge)](#)
 
 <br/>
@@ -81,8 +81,12 @@ The **Cognitive Memory Layer (CML v3.2)** translates **eight interacting mechani
    - **LongMemEval-V2 (`451` Qs, `0` errors):** **`61.86%` Full-Set** (**`64.84%` Abstention**, **`58.26` LAFS [`+2.50` Pareto Frontier gain]**, **`76.42%` Workflow**, **`65.52%` Gotchas**) at **`12.10s` mean latency**, outperforming Cloud `AgentRunbook-R` (`58.60%` @ `26.90s`) at `2.22x` lower latency.
 5. **Multi-Model 4-Depth ActiveCML Intrinsic Memory (`Phases I-1..I-10`, `2026-12-06`):**
    - **Universal 3-Tier Model Routing (`target_model=`):** White-box HuggingFace CausalLMs (`Qwen`, `Llama`, `Mistral`, `Gemma`, `Phi`, `GPT-NeoX`, `GPT-2`), local serving engines (`vLLM`, `SGLang`, `basalt` / `llama.cpp`, `Ollama`), and cloud APIs (`OpenAI`, `Anthropic`, `Gemini`, `OpenRouter`) via `CMLIntrinsicClient` / `AsyncCMLIntrinsicClient` and `/api/v1/memory/generate`.
-   - **4 Intrinsic Depths:** Model-aligned first-subword `logit_bias` + white-box `kNN-LM` (`147.6x` target entity lift), calibrated `CrossSpaceProjector` + live `CAA` residual-stream steering, `DynamicCache` KV injection + `float32` delta-RoPE composition (`cos_sim = 0.999999`) + APC/Anthropic/Gemini cache blocks, and `MultiTenantLoRALinear` micro-sleep SFT + PEFT export.
+   - **4 Intrinsic Depths & Multi-Layer Basalt/HTTP Steering:** Model-aligned first-subword `logit_bias` + white-box `kNN-LM` (`147.6x` target entity lift), calibrated `CrossSpaceProjector` + live `CAA` residual-stream steering + per-layer base64 `float32` `steering_vectors_b64` / `steering_layer_scales` (`Qwen4-35B-A3B` 40L/2048D geometry + `INTRINSIC__CACHE_DIR`), `DynamicCache` KV injection + `float32` delta-RoPE composition (`cos_sim = 0.999999`) + APC/Anthropic/Gemini cache blocks, and `MultiTenantLoRALinear` micro-sleep SFT + PEFT export.
    - **Zero-PyTorch Routing & Paired A/B Gains:** `<95 MiB` RSS lazy import footprint (`0.13 ms` median routing via Rust `tokenizers`); on live paired `qwen4-35b-a3b` benchmarks, ActiveCML APC Prefix lifted **LoCoMo-Plus `25.0% -> 50.0%` (`+25.0pp`, `6.0x` Cognitive recall, `33.7%` GPU KV hit ratio)**, lifted **LongMemEval-V2 `15.0% -> 20.0%` (`0` losses, `39.4%` GPU KV hit ratio)**, and delivered **`22.6x` `basalt` TTFT speedup (`673.2 ms -> 29.8 ms`)** on cached prefixes.
+6. **Epistemic Fidelity, Quarantine & Tombstone Integrity (`Unreleased` / post-`3.2.0`):**
+   - **Epistemic & Deontic Fidelity Shield (`src/consolidation/epistemic_fidelity.py`):** Profiles dropped negations/hedges/deontic holds/numbers/open questions and modality drift during compaction, preserves `<=25%` decision spans with `compaction_lineage` + `fidelity_watermark`, enforces `multiple_trace_epistemic_shield` in reranking, and tags drifted gists inline (`[advisory-only — verify source]`) without polluting `packet.warnings`.
+   - **Scope-Keyed Constraints & Intent Dedup:** `ConstraintExtractor.extract_activation` scopes conditional rules (`[Scope: ...]`) with predicate-bounded supersession so local exceptions never clobber global invariants; salted `(tenant_id, namespace, write_intent, actor, text)` dedup keys preserve `repair`/`retry`/`reverify` history (`prior_episode_id`).
+   - **Trust Boundary, Pre-Resolution Quarantine & Tombstone Propagation:** Blocks `source_trust="untrusted_external"` from neocortical promotion, quarantines `epistemic_state in {"pending", "unverified", "quarantined"}` behind opt-in `include_pending: bool = False`, cascades `propagate_tombstones()` + `(0.5 ** depth)` recall discounting on `forget()`/`incorrect`, shields RPE anomalies (`|rpe_delta| >= 0.35`) with `eviction_receipts`, and emits zero-IO `pathway_diagnostics` + `exclusion_summary`.
 
 > Deep-dive neuroscience theory, 4-pathway ecphory, `MemoryType` taxonomy, and `src/` module mappings live in [docs/architecture.md](./docs/architecture.md).
 
@@ -118,15 +122,15 @@ flowchart TB
 
 | Subsystem | Neuroscience Basis | Key Mechanism in CML v3.2 |
 | :--- | :--- | :--- |
-| **Sensory & Working Memory** | Atkinson & Shiffrin / Baddeley / Perirhinal | `PerirhinalSensoryEncoder` (`media=`) + Redis-backed `WorkingMemoryManager` + `SemchunkChunker` |
-| **Hippocampal + Dentate Gyrus** | CLS + Multiple Trace Theory | One-shot `HippocampalStore` + `tsvector`/`FTS5` sparse lexical traces + MTT verbatim shield |
-| **Conway SMS & Persistent DMN** | Conway 3-Tier Self-Memory + Proustian Cues | Chapter gists, Tier-3 `ConceptualSelfProfile`, and cue pointers to `parent_episode_id` |
-| **Cortical Hypergraph & `CA3-PFC`** | HippoRAG + Session-IOR Spreading Activation | `CorticalHypergraphEngine` (`<5ms` PPR) + `Session-IOR` 2-hop loop + zero-decay `gotcha`/`state_transition` |
+| **Sensory & Working Memory** | Atkinson & Shiffrin / Baddeley / Perirhinal | `PerirhinalSensoryEncoder` (`media=`) + Redis-backed `WorkingMemoryManager` + `SemchunkChunker` + `write_intent` salted dedup |
+| **Hippocampal + Dentate Gyrus** | CLS + Multiple Trace Theory | One-shot `HippocampalStore` + `tsvector`/`FTS5` sparse lexical traces + `epistemic_fidelity.py` MTT shield & `source_trust`/`epistemic_state` quarantine |
+| **Conway SMS & Persistent DMN** | Conway 3-Tier Self-Memory + Proustian Cues | Chapter gists, Tier-3 `ConceptualSelfProfile`, cue pointers to `parent_episode_id`, scope-keyed `[Scope: ...]` constraints |
+| **Cortical Hypergraph & `CA3-PFC`** | HippoRAG + Session-IOR Spreading Activation | `CorticalHypergraphEngine` (`<5ms` PPR, `prune_episodes`) + `Session-IOR` 2-hop loop + zero-decay `gotcha`/`state_transition` |
 | **Hippocampal Time Cells** | Eichenbaum Multi-Scale Time Cells | Granularity-aware anchors (`day`/`month`/`year`) + deterministic `Computed Event Timeline` |
-| **`BA10`, `vlPFC` & `CA1` Control** | Prospective Memory + Reality Monitoring + AGM | `ProspectiveMemoryEngine` (`BA10`), `vlPFC` gating, `CA1RealityMonitor` Recall-to-Reject, `:SUPERSEDES` |
-| **Basal Ganglia & Preplay** | VTA Dopaminergic RPE + Hippocampal Preplay | `DopamineRPEEngine` (`/feedback` skill compilation) + `HippocampalPreplaySimulator` (`/simulate`) |
-| **ActiveCML Intrinsic Memory** | Synaptic Plasticity + Neuromodulatory Steering | 4-depth `IntrinsicController` (`logit_bias`/`kNN-LM`, `CrossSpaceProjector`+`CAA`, `DynamicCache`/APC KV, `MultiTenantLoRALinear`) |
-| **Rac1/Cofilin Active Forgetting** | Active Synaptic Pruning | 6-factor `ForgettingScorer`: Keep / Decay / Silence / Compress / Delete (`_PROTECTED_TYPES` shielded) |
+| **`BA10`, `vlPFC` & `CA1` Control** | Prospective Memory + Reality Monitoring + AGM | `ProspectiveMemoryEngine` (`BA10`), `vlPFC` gating, `CA1RealityMonitor` + `CONTRADICTION_JOURNAL`, `include_pending` quarantine, `pathway_diagnostics` |
+| **Basal Ganglia & Preplay** | VTA Dopaminergic RPE + Hippocampal Preplay | `DopamineRPEEngine` (`|rpe_delta| >= 0.35` `anomaly_lane` + skill compilation) + `HippocampalPreplaySimulator` (`/simulate`) |
+| **ActiveCML Intrinsic Memory** | Synaptic Plasticity + Neuromodulatory Steering | 4-depth `IntrinsicController` (`logit_bias`/`kNN-LM`, `CrossSpaceProjector`+`CAA`+`steering_vectors_b64`, `DynamicCache`/APC KV, `MultiTenantLoRALinear`) |
+| **Rac1/Cofilin Active Forgetting** | Active Synaptic Pruning | 6-factor `ForgettingScorer`: Keep / Decay / Silence / Compress / Delete + `propagate_tombstones()` (`0.5 ** depth`) + `eviction_receipts` |
 
 See [docs/architecture.md](./docs/architecture.md) for all 8 theories, the 17 `MemoryType` profiles, ActiveCML intrinsic memory, and full module tables.
 
@@ -276,7 +280,17 @@ See [docs/usage.md](./docs/usage.md) for the complete REST endpoint reference, `
 | **OPS-Agentic-Memory-v1 / AgentRunbook-C / Codex** | Coding Sandbox | `gpt-5.4-mini` (`xhigh`) bash/grep + `gpt-5.2` | `80.4–87.8%` | `67.0–81.1%` | `57.5–76.4%` | `48.3–58.6%` | `69.9–81.4%` | `108–177s` | Cloud |
 | **Frontier Parametric Only** *(No Memory)* | LLM Weights Only | `Kimi-K2.5` / `Claude Opus 4.6` / `GPT-5.2` | `0.0–18.3%` | `0.0–19.7%` | `3.2–14.7%` | `17.1–37.9%` | `4.7–14.1%` | `0s` | Cloud |
 
-> For historical `v3.0` / `v3.1` runs, cloud judge ablations (`gpt-4o + gemini-2.5-flash`, `Qwen3.5-9B + gpt-5.2`), 4-axis cognitive breakdowns, and CLI reproduction scripts, see [docs/evaluations.md](./docs/evaluations.md) and [evaluation/EVALUATION_REPORT.md](./evaluation/EVALUATION_REPORT.md).
+### Cognitive Fidelity, Quarantine & Tombstone A/B (`scripts/eval_v33_suggestions_ab.py`)
+
+Deterministic offline A/B verification ([`v33_cognitive_fidelity_2026-12-09_ab_summary.json`](evaluation/results/v33_cognitive_fidelity_2026-12-09_ab_summary.json)) scores **`100%` (`1.0000`) across all 12 cognitive fidelity quality metrics** (up from `0.0000` on 8 newly defended failure modes vs. `v3.2` control, with zero regressions on benign gists, true reversals, and default dedup) while reducing **`p50` latency by `-3.5%` to `-18.8%`** (`-25.8%` to `-32.0%` `p95`) across all 5 performance tracks:
+
+| Track / Benchmark | Control (`v3.2`) | Treatment (`Unreleased`) | Delta |
+| :--- | :---: | :---: | :---: |
+| **Quality: Epistemic Fidelity, Scoped Constraints, Tombstones, Intent Dedup & Quarantine (`12` metrics)** | `0.0000` on `8` tracks (`1.0000` on `3` baseline guards) | **`1.0000` (`12 / 12` metrics)** | **`+1.0000`** on all `8` guarded tracks |
+| **Perf: Embedded SQLite Write / Read (`p50`)** | `2.46ms` / `37.01ms` | **`2.00ms`** / **`32.40ms`** | **`-18.8%`** / **`-12.4%`** (`-25.8%` / `-31.1%` `p95`) |
+| **Perf: Reranker (50) / Packet Builder (30) / Constraints (`p50`)** | `7.37ms` / `1.15ms` / `0.081ms` | **`6.76ms`** / **`1.11ms`** / **`0.074ms`** | **`-8.2%`** / **`-3.5%`** / **`-8.3%`** |
+
+> For historical `v3.0` / `v3.1` runs, cloud judge ablations (`gpt-4o + gemini-2.5-flash`, `Qwen3.5-9B + gpt-5.2`), 4-axis cognitive breakdowns, full 12-metric + 5-track A/B tables, and CLI reproduction scripts, see [docs/evaluations.md](./docs/evaluations.md) and [evaluation/EVALUATION_REPORT.md](./evaluation/EVALUATION_REPORT.md).
 
 ---
 

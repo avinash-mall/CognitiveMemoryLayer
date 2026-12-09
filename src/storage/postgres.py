@@ -3,7 +3,7 @@
 import hashlib
 from datetime import UTC, datetime
 from typing import Any, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.orm import defer
@@ -74,10 +74,10 @@ def _unconsolidated_clause():
 def _lightweight_options() -> tuple[Any, ...]:
     """Defer heavy JSONB/vector columns when caller only needs metadata/text/timestamps."""
     return (
-        defer(MemoryRecordModel.embedding),
-        defer(MemoryRecordModel.entities),
-        defer(MemoryRecordModel.relations),
-        defer(MemoryRecordModel.provenance),
+        defer(cast("Any", MemoryRecordModel.embedding)),
+        defer(cast("Any", MemoryRecordModel.entities)),
+        defer(cast("Any", MemoryRecordModel.relations)),
+        defer(cast("Any", MemoryRecordModel.provenance)),
     )
 
 
@@ -88,7 +88,24 @@ class PostgresMemoryStore(MemoryStoreBase):
         self.session_factory = session_factory
 
     async def upsert(self, record: MemoryRecordCreate) -> MemoryRecord:
-        content_hash = self._hash_content(record.text, record.tenant_id)
+        meta_dict = dict(record.metadata or {})
+        write_intent = (
+            str(meta_dict.get("write_intent") or meta_dict.get("intent") or "").strip().lower()
+        )
+        ns = str(record.namespace or "").strip()
+        actor = str(record.agent_id or meta_dict.get("actor") or "").strip()
+        base_hash = self._hash_content(record.text, record.tenant_id)
+        content_hash = (
+            base_hash
+            if (not write_intent and not ns)
+            else self._hash_content(
+                record.text,
+                record.tenant_id,
+                namespace=ns,
+                write_intent=write_intent,
+                actor=actor,
+            )
+        )
         async with self.session_factory() as session:
             # Single SELECT with OR clause — avoids a second round-trip vs the old
             # sequential key-lookup + hash-lookup pattern (BUG-06 fix preserved).
@@ -137,14 +154,44 @@ class PostgresMemoryStore(MemoryStoreBase):
                     existing_record.content_hash = content_hash
                     existing_record.embedding = record.embedding
                     # Update other fields that might have changed
-                    existing_record.meta = record.metadata
+                    existing_record.meta = meta_dict
 
                 await session.commit()
                 return cast("MemoryRecord", self._to_schema(existing_record))
 
+            new_id = uuid4()
+            eff_supersedes_id = record.supersedes_id
+            if write_intent in {"repair", "retry", "reverify", "backfill"}:
+                norm_text = record.text.lower().strip()
+                prior_res = await session.execute(
+                    select(MemoryRecordModel.id)
+                    .where(
+                        and_(
+                            MemoryRecordModel.tenant_id == record.tenant_id,
+                            MemoryRecordModel.status == MemoryStatus.ACTIVE.value,
+                            or_(
+                                MemoryRecordModel.content_hash == base_hash,
+                                func.lower(func.trim(MemoryRecordModel.text)) == norm_text,
+                            ),
+                        )
+                    )
+                    .order_by(
+                        MemoryRecordModel.written_at.desc(),
+                        MemoryRecordModel.timestamp.desc(),
+                    )
+                    .limit(1)
+                )
+                prior_id = prior_res.scalar_one_or_none()
+                if prior_id is not None and str(prior_id) != str(new_id):
+                    meta_dict["prior_episode_id"] = str(prior_id)
+                    meta_dict["write_intent"] = write_intent
+                    if write_intent == "repair" and eff_supersedes_id is None:
+                        eff_supersedes_id = prior_id
+
             ts = _naive_utc(record.timestamp or datetime.now(UTC))
             now_naive = _naive_utc(datetime.now(UTC))
             model = MemoryRecordModel(
+                id=new_id,
                 tenant_id=record.tenant_id,
                 agent_id=record.agent_id,
                 context_tags=record.context_tags or [],
@@ -156,13 +203,13 @@ class PostgresMemoryStore(MemoryStoreBase):
                 embedding=record.embedding if record.embedding else None,
                 entities=[e.model_dump() for e in record.entities],
                 relations=[r.model_dump() for r in record.relations],
-                meta=record.metadata,
+                meta=meta_dict,
                 timestamp=ts,
                 written_at=now_naive,
-                event_date=_parse_event_date(record.metadata),
+                event_date=_parse_event_date(meta_dict),
                 valid_from=_naive_utc(record.valid_from),
                 valid_to=_naive_utc(record.valid_to),
-                supersedes_id=record.supersedes_id,
+                supersedes_id=eff_supersedes_id,
                 confidence=record.confidence,
                 importance=record.importance,
                 decay_rate=record.decay_rate if record.decay_rate is not None else 0.01,
@@ -619,7 +666,7 @@ class PostgresMemoryStore(MemoryStoreBase):
 
                 hyd_q = (
                     select(MemoryRecordModel)
-                    .options(defer(MemoryRecordModel.embedding))
+                    .options(defer(cast("Any", MemoryRecordModel.embedding)))
                     .where(MemoryRecordModel.id.in_(top_ids))
                 )
                 hyd_res = await session.execute(hyd_q)
@@ -946,8 +993,108 @@ class PostgresMemoryStore(MemoryStoreBase):
             await session.commit()
             return len(rows)
 
-    def _hash_content(self, text: str, tenant_id: str) -> str:
-        content = f"{tenant_id}:{text.lower().strip()}"
+    async def propagate_tombstones(
+        self,
+        tenant_id: str,
+        forgotten_ids: list[str],
+        action: str = "delete",
+    ) -> int:
+        """Propagate deletions/invalidations to derived hippocampal records."""
+        forgotten_set = {str(fid) for fid in forgotten_ids if fid}
+        if not forgotten_set:
+            return 0
+        async with self.session_factory() as session:
+            q = (
+                select(MemoryRecordModel)
+                .options(*_lightweight_options())
+                .where(
+                    and_(
+                        MemoryRecordModel.tenant_id == tenant_id,
+                        MemoryRecordModel.status == MemoryStatus.ACTIVE.value,
+                        or_(
+                            MemoryRecordModel.key.like("chapter:%"),
+                            MemoryRecordModel.key.like("proustian:%"),
+                            MemoryRecordModel.key.like("prospective:%"),
+                            MemoryRecordModel.meta.op("->>")("conway_tier") == "chapter_gist",
+                            MemoryRecordModel.meta.op("->>")("memory_tier").in_(
+                                ("proustian_cue", "prospective_index")
+                            ),
+                        ),
+                    )
+                )
+            )
+            result = await session.execute(q)
+            rows = result.scalars().all()
+            affected = 0
+            for row in rows:
+                meta = dict(getattr(row, "meta", None) or {})
+                if meta.get("parent_episode_id"):
+                    support_ids = [str(meta["parent_episode_id"])]
+                elif meta.get("child_episode_ids"):
+                    support_ids = [str(x) for x in meta["child_episode_ids"] if x]
+                elif meta.get("prospective_source_id"):
+                    support_ids = [str(meta["prospective_source_id"])]
+                elif meta.get("parent_id"):
+                    support_ids = [str(meta["parent_id"])]
+                else:
+                    rec_key = str(getattr(row, "key", None) or "")
+                    parts = [p for p in rec_key.split(":")[1:] if p]
+                    support_ids = [p for p in parts if p in forgotten_set]
+
+                hit_ids = [sid for sid in support_ids if sid in forgotten_set]
+                if not hit_ids:
+                    continue
+
+                all_tombstoned = sorted(set(meta.get("tombstone_origin") or []) | set(hit_ids))
+                orphan_ratio = min(
+                    1.0,
+                    len(set(support_ids) & set(all_tombstoned)) / max(1, len(support_ids)),
+                )
+                meta["orphaned_provenance"] = True
+                meta["tombstone_origin"] = all_tombstoned
+                meta["orphan_ratio"] = round(orphan_ratio, 4)
+                meta["derivation_depth"] = int(meta.get("derivation_depth") or 1)
+                row.meta = meta
+
+                cur_conf = float(row.confidence if row.confidence is not None else 0.5)
+                if orphan_ratio >= 1.0:
+                    if action in ("delete", "incorrect"):
+                        row.status = MemoryStatus.DELETED.value
+                        row.confidence = 0.0
+                    elif action == "archive":
+                        row.status = MemoryStatus.ARCHIVED.value
+                        row.confidence = round(cur_conf * 0.5, 4)
+                    elif action == "silence":
+                        row.status = MemoryStatus.SILENT.value
+                        row.confidence = round(cur_conf * 0.5, 4)
+                    else:
+                        row.status = MemoryStatus.DELETED.value
+                        row.confidence = 0.0
+                else:
+                    row.confidence = round(cur_conf * (1.0 - 0.5 * orphan_ratio), 4)
+                affected += 1
+
+            if affected:
+                await session.commit()
+            return affected
+
+    def _hash_content(
+        self,
+        text: str,
+        tenant_id: str,
+        *,
+        namespace: str | None = None,
+        write_intent: str | None = None,
+        actor: str | None = None,
+    ) -> str:
+        normalized_text = text.lower().strip()
+        ns = str(namespace or "").strip()
+        intent = str(write_intent or "").strip().lower()
+        if not intent and not ns:
+            content = f"{tenant_id}:{normalized_text}"
+        else:
+            act = str(actor or "").strip()
+            content = f"{tenant_id}|{ns}|{intent}|{act}:{normalized_text}"
         return hashlib.sha256(content.encode()).hexdigest()
 
     def _to_schema(self, model: MemoryRecordModel | None) -> MemoryRecord | None:

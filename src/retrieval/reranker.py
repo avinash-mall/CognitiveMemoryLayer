@@ -9,6 +9,97 @@ from ..core.schemas import RetrievedMemory
 from ..utils.retention import retention
 from ..utils.similarity import jaccard, word_set
 
+try:
+    from ..consolidation.epistemic_fidelity import (
+        MTT_EPISTEMIC_TOKENS as _MTT_EPISTEMIC_TOKENS,
+    )
+except ImportError:
+    _MTT_EPISTEMIC_TOKENS = frozenset(
+        {
+            "not",
+            "no",
+            "never",
+            "neither",
+            "nor",
+            "none",
+            "without",
+            "cannot",
+            "cant",
+            "wont",
+            "dont",
+            "doesnt",
+            "didnt",
+            "isnt",
+            "arent",
+            "wasnt",
+            "werent",
+            "shouldnt",
+            "wouldnt",
+            "couldnt",
+            "mustnt",
+            "hold",
+            "holds",
+            "held",
+            "veto",
+            "vetoed",
+            "block",
+            "blocked",
+            "forbid",
+            "forbidden",
+            "prohibit",
+            "prohibited",
+            "ban",
+            "banned",
+            "refuse",
+            "refused",
+            "reject",
+            "rejected",
+            "deny",
+            "denied",
+            "defer",
+            "deferred",
+            "postpone",
+            "postponed",
+            "revisit",
+            "pause",
+            "paused",
+            "freeze",
+            "frozen",
+            "cancel",
+            "cancelled",
+            "canceled",
+            "revoke",
+            "revoked",
+            "suspend",
+            "suspended",
+            "abort",
+            "aborted",
+            "unless",
+            "until",
+            "except",
+            "only",
+            "might",
+            "maybe",
+            "perhaps",
+            "possibly",
+            "uncertain",
+            "unsure",
+            "unconfirmed",
+            "unverified",
+            "pending",
+            "tentative",
+            "provisional",
+            "disputed",
+            "contested",
+            "disagree",
+            "disagreed",
+            "objection",
+            "caveat",
+            "warning",
+            "caution",
+        }
+    )
+
 # Recency weights by memory type stability
 _STABLE_TYPES = {MemoryType.CONSTRAINT, MemoryType.GOTCHA}
 _STABLE_CONSTRAINT_TYPES = {"value", "policy", "identity", "causal", "gotcha"}
@@ -272,29 +363,59 @@ class MemoryReranker:
         # its gist is present in this same result set. Demote, not drop — detail that
         # survives only in the episode would otherwise become unreachable.
         gist_words_by_key: dict[str, frozenset[str]] = {}
+        gist_idx_by_key: dict[str, int] = {}
+        gist_meta_by_key: dict[str, dict[str, Any]] = {}
+        gist_has_q_by_key: dict[str, bool] = {}
         for i_g, mem in enumerate(memories):
             if mem.retrieval_source in ("facts", "constraints") and mem.record.key:
                 gist_words_by_key[mem.record.key] = word_sets.get(i_g, frozenset())
+                gist_idx_by_key[mem.record.key] = i_g
+                gist_meta_by_key[mem.record.key] = dict(mem.record.metadata or {})
+                gist_has_q_by_key[mem.record.key] = "?" in (mem.record.text or "")
 
         if gist_words_by_key:
             q_ws = word_set(query) if query else frozenset()
             q_clean = {tok.strip(".,!?;:\"'()[]{}") for tok in q_ws} - {""}
+            demoted_gists: set[int] = set()
             for idx, mem in enumerate(memories):
-                fact_key = (mem.record.metadata or {}).get("consolidated_into_fact_key")
+                ep_meta = mem.record.metadata or {}
+                fact_key = ep_meta.get("consolidated_into_fact_key")
                 if fact_key and fact_key in gist_words_by_key:
                     ep_ws = word_sets.get(idx, frozenset())
                     gist_ws = gist_words_by_key[fact_key]
+                    gist_idx = gist_idx_by_key[fact_key]
+                    gist_meta = gist_meta_by_key.get(fact_key, {})
+                    gist_has_q = gist_has_q_by_key.get(fact_key, False)
                     # Multiple-Trace Complementary Shield: preserve verbatim source
-                    # episodes carrying query-relevant tokens, temporal/numeric specificity,
-                    # or >=4 extra content tokens omitted by the consolidated gist.
+                    # episodes carrying epistemic/deontic/anomaly signals, query-relevant
+                    # tokens, temporal/numeric specificity, or >=4 extra content tokens.
                     ep_extra = ep_ws - gist_ws
                     ep_extra_clean = {tok.strip(".,!?;:\"'()[]{}") for tok in ep_extra} - {""}
+                    ep_extra_norm = {
+                        tok.replace("'", "").replace("\u2019", "") for tok in ep_extra_clean
+                    }
                     ep_extra_content = {tok for tok in ep_extra_clean if tok not in _MTT_STOPWORDS}
                     has_temporal_or_num = any(
                         any(ch.isdigit() for ch in tok) or tok in _MTT_TEMPORAL_TOKENS
                         for tok in ep_extra_clean
                     )
-                    if (
+                    has_epistemic_delta = (
+                        bool(ep_extra_norm & _MTT_EPISTEMIC_TOKENS)
+                        or any("n't" in tok or "n\u2019t" in tok for tok in ep_extra)
+                        or ("?" in (mem.record.text or "") and not gist_has_q)
+                    )
+                    has_advisory_or_drift = bool(
+                        gist_meta.get("advisory_only") or gist_meta.get("modality_drift")
+                    )
+                    has_anomaly = bool(ep_meta.get("anomaly_lane") or ep_meta.get("anomaly_flag"))
+                    if has_epistemic_delta or has_advisory_or_drift or has_anomaly:
+                        penalty = 0.0
+                        breakdowns[idx]["notes"].append("multiple_trace_epistemic_shield")
+                        if has_epistemic_delta and gist_idx not in demoted_gists:
+                            demoted_gists.add(gist_idx)
+                            base_scores[gist_idx] -= 0.22 * base_scores[gist_idx]
+                            breakdowns[gist_idx]["notes"].append("epistemic_loss_demoted")
+                    elif (
                         (q_ws & ep_extra)
                         or (q_clean & ep_extra_clean)
                         or has_temporal_or_num
@@ -393,7 +514,30 @@ class MemoryReranker:
         # These were two different functions until now, so a memory aged at one speed
         # when deciding what to delete and another when deciding what to show.
         recency = retention(age_days, getattr(memory.record, "decay_rate", None))
-        confidence = memory.record.confidence
+        meta = getattr(memory.record, "metadata", None) or {}
+        effective_conf = memory.record.confidence
+        if isinstance(meta, dict) and meta.get("confidence_ceiling") is not None:
+            try:
+                effective_conf = min(effective_conf, float(meta["confidence_ceiling"]))
+            except (TypeError, ValueError):
+                pass
+        if isinstance(meta, dict) and meta.get("orphaned_provenance"):
+            try:
+                depth = max(1, int(meta.get("derivation_depth") or 1))
+            except (TypeError, ValueError):
+                depth = 1
+            raw_ratio = meta.get("orphan_ratio")
+            try:
+                orphan_ratio = max(
+                    0.0, min(1.0, float(raw_ratio if raw_ratio is not None else 1.0))
+                )
+            except (TypeError, ValueError):
+                orphan_ratio = 1.0
+            prov_discount = (0.5**depth) * orphan_ratio + (1.0 - orphan_ratio)
+            relevance *= prov_discount
+            effective_conf *= prov_discount
+            notes.append("provenance_discounted")
+        confidence = effective_conf
         # There is deliberately no access_count term here. One was tried (the testing
         # effect: what you retrieve often should get easier to find) and removed again
         # for two reasons, neither of which is "it measurably hurt" -- see below.
@@ -443,7 +587,6 @@ class MemoryReranker:
 
         # Synaptic Co-Activation Resonance: memories reached by >1 independent retrieval
         # pathway (e.g., vector + graph index or vector + contiguity) get a convergence bonus.
-        meta = getattr(memory.record, "metadata", None) or {}
         coact_count = int(meta.get("_coactivation_count", 1) or 1)
         if coact_count > 1:
             coact_boost = min(0.18, 0.07 * (coact_count - 1))

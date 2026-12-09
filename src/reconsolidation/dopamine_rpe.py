@@ -87,15 +87,33 @@ class DopamineRPEEngine:
                 if delta >= 0.05:
                     new_conf = min(1.0, round(rec.confidence + 0.08 * delta, 4))
                     new_imp = min(1.0, round(rec.importance + 0.06 * delta, 4))
+                    meta = dict(rec.metadata or {})
+                    meta["rpe_last_delta"] = round(delta, 4)
+                    meta["rpe_surprise"] = round(
+                        max(float(meta.get("rpe_surprise") or 0.0), abs(delta)), 4
+                    )
+                    if abs(delta) >= 0.35:
+                        meta["anomaly_lane"] = True
                     await self.episodic_store.update(
                         uid,
-                        {"confidence": new_conf, "importance": new_imp, "labile": False},
+                        {
+                            "confidence": new_conf,
+                            "importance": new_imp,
+                            "labile": False,
+                            "metadata": meta,
+                        },
                         increment_version=False,
                     )
                     reinforced += 1
                 elif delta <= -0.05:
                     new_conf = max(0.15, round(rec.confidence + 0.12 * delta, 4))
                     meta = dict(rec.metadata or {})
+                    meta["rpe_last_delta"] = round(delta, 4)
+                    meta["rpe_surprise"] = round(
+                        max(float(meta.get("rpe_surprise") or 0.0), abs(delta)), 4
+                    )
+                    if abs(delta) >= 0.35:
+                        meta["anomaly_lane"] = True
                     if correction_text:
                         meta["rpe_conflict_note"] = correction_text[:240]
                     await self.episodic_store.update(
@@ -148,6 +166,9 @@ class DopamineRPEEngine:
                     importance=0.92,
                     metadata={
                         "rpe_correction": True,
+                        "rpe_last_delta": round(delta, 4),
+                        "rpe_surprise": round(abs(delta), 4),
+                        **({"anomaly_lane": True} if abs(delta) >= 0.35 else {}),
                         "supersedes_memory_ids": mem_id_strs,
                         "constraints": [
                             {

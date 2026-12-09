@@ -14,7 +14,11 @@ decides:
 
 from __future__ import annotations
 
+import base64
+import os
 from typing import Any
+
+import numpy as np
 
 from ..memory.dmn import DefaultModeNetwork
 from ..retrieval.reality_monitor import CA1RealityMonitor
@@ -136,36 +140,60 @@ class IntrinsicController:
         knn_lambda = round(min(0.45, 0.25 * gate_strength), 4) if knn_enabled else 0.0
 
         # 4. I-3 Activation Steering Interface
-        steer_vec: list[float]
-        steer_scale: float
-        steer_layers: list[int]
-        steer_source: str
+        steer_vec: list[float] = []
+        steer_scale: float = 0.0
+        steer_layers: list[int] = []
+        steer_source: str = "none"
+        steer_vectors_b64: dict[str, str] = {}
+        steer_layer_scales: dict[str, float] = {}
         if target_model is not None:
             focus = "constraint" if getattr(packet, "constraints", None) else "factual"
             target_layers = profile.resolve_steering_layers(memory_focus=focus)
-            if not profile.capabilities.supports_activation_steering:
-                steer_vec, steer_scale, steer_layers, steer_source = (
-                    [],
-                    0.0,
-                    target_layers,
-                    "none",
-                )
+            has_calibrated_projector = self.tiered_store.get_projector(target_model) is not None
+            if not (profile.capabilities.supports_activation_steering or has_calibrated_projector):
+                steer_layers = target_layers
                 skipped_depths[IntrinsicDepth.ACTIVATION.value] = (
                     f"{profile.backend.value}_no_activation_hook_access"
                 )
             else:
-                steer_vec, steer_scale, steer_layers, steer_source = (
-                    self.activation_engine.synthesize_steering_vector(
+                by_layer, steer_scale, steer_layers, steer_source = (
+                    self.activation_engine.synthesize_steering_vectors_by_layer(
                         packet,
                         gate_strength=gate_strength,
-                        target_dim=target_hidden_dim,
                         target_model=target_model,
                         tiered_store=self.tiered_store,
                         caa_vectors=caa_vectors,
                         layer_indices=target_layers,
                     )
                 )
-                if not steer_vec:
+                if by_layer:
+                    steer_vec = next(iter(by_layer.values()))
+                    projector = self.tiered_store.get_projector(target_model)
+                    try:
+                        rho = float(os.environ.get("CML_STEERING_RHO", "0.035"))
+                    except ValueError:
+                        rho = 0.035
+                    for layer_idx, unit_vec in by_layer.items():
+                        layer_rms = 1.0
+                        if projector is not None and projector.layers:
+                            if layer_idx in projector.layers:
+                                layer_rms = float(projector.layers[layer_idx][3])
+                            else:
+                                nearest_idx = min(
+                                    projector.layers.keys(),
+                                    key=lambda k: abs(k - layer_idx),
+                                )
+                                layer_rms = float(projector.layers[nearest_idx][3])
+                        eff_scale = round(
+                            min(4.0, max(0.05, rho * gate_strength * layer_rms)),
+                            4,
+                        )
+                        scaled_arr = np.asarray(unit_vec, dtype=np.float32) * eff_scale
+                        steer_vectors_b64[str(layer_idx)] = base64.b64encode(
+                            scaled_arr.astype("<f2").tobytes()
+                        ).decode("ascii")
+                        steer_layer_scales[str(layer_idx)] = eff_scale
+                else:
                     skipped_depths[IntrinsicDepth.ACTIVATION.value] = (
                         "uncalibrated_projector_and_no_caa"
                     )
@@ -250,6 +278,8 @@ class IntrinsicController:
             steering_vector=steer_vec,
             steering_scale=steer_scale,
             steering_source=steer_source,
+            steering_vectors_b64=steer_vectors_b64,
+            steering_layer_scales=steer_layer_scales,
             synaptic_prefix_hash=prefix_hash or None,
             canonical_kv_prefix=canonical_prefix or None,
             kv_engram_ids=engram_ids,

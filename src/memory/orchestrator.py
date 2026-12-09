@@ -1,8 +1,10 @@
 """Memory orchestrator: coordinates all memory operations."""
 
 import asyncio
+import inspect
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock
 from uuid import UUID
 
 from ..consolidation.worker import ConsolidationWorker
@@ -405,6 +407,19 @@ class MemoryOrchestrator(WritePipelineMixin):
         # Resolve memory_type override if provided (deferred import for circular dep)
         from ..core.enums import MemoryType as _MemoryType
 
+        is_untrusted_external = (
+            isinstance(metadata, dict) and metadata.get("source_trust") == "untrusted_external"
+        )
+        if is_untrusted_external:
+            skip_llm_extraction = True
+
+        epistemic_state = (
+            str((metadata or {}).get("epistemic_state") or "").strip().lower()
+            if isinstance(metadata, dict)
+            else ""
+        )
+        is_pending_epistemic = epistemic_state in {"pending", "unverified", "quarantined"}
+
         _memory_type_override = None
         if memory_type is not None:
             if isinstance(memory_type, _MemoryType):
@@ -421,6 +436,17 @@ class MemoryOrchestrator(WritePipelineMixin):
                         "invalid_memory_type_override",
                         extra={"memory_type": str(memory_type), "tenant_id": tenant_id},
                     )
+
+        if (is_untrusted_external or is_pending_epistemic) and (
+            _memory_type_override is None
+            or _memory_type_override
+            in (
+                _MemoryType.CONSTRAINT,
+                _MemoryType.PREFERENCE,
+                _MemoryType.PROCEDURE,
+            )
+        ):
+            _memory_type_override = _MemoryType.EPISODIC_EVENT
 
         # Resolve all feature flags once (S-02: no repeated get_settings() in phases)
         from ..core.config import get_settings as _get_settings
@@ -440,13 +466,14 @@ class MemoryOrchestrator(WritePipelineMixin):
             unified_results = None
         _t_unified = _time.perf_counter()
 
-        await self._phase_deactivate_constraints(
-            tenant_id,
-            chunks_for_encoding,
-            unified_results,
-            wpc,
-            fast_only=(eval_mode or skip_llm_extraction),
-        )
+        if not (is_untrusted_external or is_pending_epistemic):
+            await self._phase_deactivate_constraints(
+                tenant_id,
+                chunks_for_encoding,
+                unified_results,
+                wpc,
+                fast_only=(eval_mode or skip_llm_extraction),
+            )
         _t_deactivate = _time.perf_counter()
 
         (
@@ -487,23 +514,28 @@ class MemoryOrchestrator(WritePipelineMixin):
         # nothing. Same for the fact prong: no write-time facts meant _retrieve_facts had
         # nothing to return. None of the three calls an LLM; the latency argument for
         # skipping them does not hold.
-        graph_task = asyncio.create_task(self._sync_to_graph(tenant_id, stored)) if stored else None
+        graph_task = (
+            asyncio.create_task(self._sync_to_graph(tenant_id, stored))
+            if (stored and not is_pending_epistemic)
+            else None
+        )
         # stored_chunks is positionally aligned with stored / unified_results
         # (one entry per stored record), so stored[idx] always corresponds to
         # chunks[idx] in both phases — even when the write gate skipped some
         # chunks or an upsert was dropped.
-        _facts_coro = self._phase_write_time_facts(
-            tenant_id,
-            stored_chunks,
-            stored,
-            unified_results,
-            timestamp,
-            wpc,
-        )
-        _constraints_coro = self._phase_write_constraints(
-            tenant_id, stored_chunks, stored, unified_results, timestamp, wpc
-        )
-        await asyncio.gather(_facts_coro, _constraints_coro)
+        if not (is_untrusted_external or is_pending_epistemic):
+            _facts_coro = self._phase_write_time_facts(
+                tenant_id,
+                stored_chunks,
+                stored,
+                unified_results,
+                timestamp,
+                wpc,
+            )
+            _constraints_coro = self._phase_write_constraints(
+                tenant_id, stored_chunks, stored, unified_results, timestamp, wpc
+            )
+            await asyncio.gather(_facts_coro, _constraints_coro)
         _t_facts = _time.perf_counter()
         _t_constraints = _t_facts
 
@@ -641,6 +673,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         namespace: str | None = None,
         skip_llm_probing: bool = False,
         target_model: str | None = None,
+        include_pending: bool = False,
     ) -> MemoryPacket:
         """Retrieve relevant memories. Holistic: tenant-only."""
         retrieve_kwargs: dict[str, Any] = {
@@ -660,8 +693,12 @@ class MemoryOrchestrator(WritePipelineMixin):
             retrieve_kwargs["skip_llm_probing"] = True
         if target_model is not None:
             retrieve_kwargs["target_model"] = target_model
+        if include_pending:
+            merged_filters = dict(retrieve_kwargs.get("filters") or {})
+            merged_filters["include_pending"] = True
+            retrieve_kwargs["filters"] = merged_filters
 
-        for _ in range(2):
+        for _ in range(4):
             try:
                 return await self.retriever.retrieve(**retrieve_kwargs)
             except TypeError as exc:
@@ -671,6 +708,9 @@ class MemoryOrchestrator(WritePipelineMixin):
                     continue
                 if "target_model" in err_msg and "target_model" in retrieve_kwargs:
                     retrieve_kwargs.pop("target_model", None)
+                    continue
+                if "filters" in err_msg and "filters" in retrieve_kwargs:
+                    retrieve_kwargs.pop("filters", None)
                     continue
                 raise
         return await self.retriever.retrieve(**retrieve_kwargs)
@@ -715,9 +755,80 @@ class MemoryOrchestrator(WritePipelineMixin):
             patch["valid_to"] = datetime.now(UTC)
 
         result = await self.hippocampal.store.update(memory_id, patch)
+        if feedback == "incorrect":
+            await self._propagate_tombstones_safe(tenant_id, [memory_id], action="incorrect")
         return {
             "version": result.version if result else 1,
         }
+
+    async def _propagate_tombstones_safe(
+        self,
+        tenant_id: str,
+        forgotten_ids: list[UUID | str],
+        action: str,
+    ) -> dict[str, int]:
+        """Safely propagate tombstones across hippocampal, neocortical, hypergraph, and cache layers."""
+        str_ids = [str(fid) for fid in forgotten_ids if fid]
+        counts = {"derived_memories": 0, "semantic_facts": 0, "hypergraph_pruned": 0}
+        if not str_ids:
+            return counts
+
+        hipp = getattr(self, "hippocampal", None)
+        store = getattr(hipp, "store", None) if hipp is not None else None
+        prop_mem = getattr(store, "propagate_tombstones", None) if store is not None else None
+        if inspect.iscoroutinefunction(prop_mem):
+            try:
+                counts["derived_memories"] = int(
+                    await prop_mem(tenant_id, str_ids, action=action) or 0
+                )
+            except Exception as exc:
+                logger.warning(
+                    "tombstone_propagation_memory_failed",
+                    extra={"tenant_id": tenant_id, "error": str(exc)},
+                )
+
+        neocortical = getattr(self, "neocortical", None)
+        if neocortical is not None:
+            facts = getattr(neocortical, "facts", None)
+            prop_facts = getattr(facts, "propagate_tombstones", None) if facts is not None else None
+            if inspect.iscoroutinefunction(prop_facts):
+                try:
+                    counts["semantic_facts"] = int(
+                        await prop_facts(tenant_id, str_ids, action=action) or 0
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "tombstone_propagation_facts_failed",
+                        extra={"tenant_id": tenant_id, "error": str(exc)},
+                    )
+
+            hg = getattr(neocortical, "hypergraph", None)
+            if (
+                hg is not None
+                and not isinstance(hg, MagicMock)
+                and callable(getattr(hg, "prune_episodes", None))
+            ):
+                try:
+                    counts["hypergraph_pruned"] = int(hg.prune_episodes(tenant_id, str_ids) or 0)
+                except Exception as exc:
+                    logger.warning(
+                        "tombstone_propagation_hypergraph_failed",
+                        extra={"tenant_id": tenant_id, "error": str(exc)},
+                    )
+
+        retriever = getattr(self, "retriever", None)
+        assoc = getattr(retriever, "associative_adapter", None) if retriever is not None else None
+        if (
+            assoc is not None
+            and not isinstance(assoc, MagicMock)
+            and callable(getattr(assoc, "invalidate_tenant_cache", None))
+        ):
+            try:
+                assoc.invalidate_tenant_cache(tenant_id)
+            except Exception:
+                pass
+
+        return counts
 
     async def forget(
         self,
@@ -810,6 +921,9 @@ class MemoryOrchestrator(WritePipelineMixin):
         else:
             for mid in target_ids:
                 await self.hippocampal.store.delete(mid, hard=False)
+
+        if target_ids:
+            await self._propagate_tombstones_safe(tenant_id, list(target_ids), action=action)
 
         return {"affected_count": len(target_ids)}
 

@@ -713,3 +713,76 @@ class SQLiteFactStore:
         )
         await db.commit()
         return (cur.rowcount or 0) > 0
+
+    async def propagate_tombstones(
+        self,
+        tenant_id: str,
+        forgotten_ids: list[str],
+        action: str = "delete",
+    ) -> int:
+        """Propagate forgotten/invalidated episode tombstones to semantic facts."""
+        forgotten_set = {str(fid) for fid in forgotten_ids if fid}
+        if not forgotten_set:
+            return 0
+        db = await self._db()
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM semantic_facts WHERE tenant_id = ? AND is_current = 1",
+            (tenant_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+
+        now_iso = datetime.now(UTC).isoformat()
+        affected = 0
+        for row in rows:
+            orig_ev = [str(x) for x in json.loads(row["evidence_ids"] or "[]") if x]
+            if not (set(orig_ev) & forgotten_set):
+                continue
+            remaining_ev = [x for x in orig_ev if x not in forgotten_set]
+            orphan_ratio = (
+                1.0
+                if not remaining_ev
+                else (len(orig_ev) - len(remaining_ev)) / max(1, len(orig_ev))
+            )
+            if not remaining_ev and action in ("delete", "incorrect"):
+                await db.execute(
+                    """
+                    UPDATE semantic_facts
+                    SET is_current = 0, valid_to = ?, evidence_ids = '[]', evidence_count = 0, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now_iso, now_iso, row["id"]),
+                )
+            else:
+                cur_conf = float(row["confidence"] if row["confidence"] is not None else 0.8)
+                new_conf = round(
+                    cur_conf * (0.5 if not remaining_ev else (1.0 - 0.5 * orphan_ratio)),
+                    4,
+                )
+                tags = [
+                    str(t)
+                    for t in json.loads(row["context_tags"] or "[]")
+                    if not str(t).startswith("tombstone:ratio:") and str(t) != "tombstone:orphaned"
+                ]
+                tags.append("tombstone:orphaned")
+                tags.append(f"tombstone:ratio:{orphan_ratio:.2f}")
+                await db.execute(
+                    """
+                    UPDATE semantic_facts
+                    SET evidence_ids = ?, evidence_count = ?, confidence = ?, context_tags = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        json.dumps(remaining_ev),
+                        len(remaining_ev),
+                        new_conf,
+                        json.dumps(tags),
+                        now_iso,
+                        row["id"],
+                    ),
+                )
+            affected += 1
+
+        if affected:
+            await db.commit()
+        return affected

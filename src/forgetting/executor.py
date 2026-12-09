@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 
+from ..consolidation.epistemic_fidelity import evaluate_compaction_fidelity
 from ..core.enums import MemorySource, MemoryStatus
 from ..core.schemas import MemoryRecord, MemoryRecordCreate, Provenance
 from ..storage.base import MemoryStoreBase
@@ -45,12 +46,14 @@ class ForgettingExecutor:
                 if dry_run:
                     self._count_action(result, op.action)
                     result.operations_applied += 1
+                    result.eviction_receipts.append(self._build_receipt(op, dry_run=True))
                     continue
 
                 success, skip_reason = await self._execute_operation(op)
                 if success:
                     self._count_action(result, op.action)
                     result.operations_applied += 1
+                    result.eviction_receipts.append(self._build_receipt(op, dry_run=False))
                 else:
                     msg = skip_reason or f"Failed to execute {op.action} on {op.memory_id}"
                     if result.errors is not None:
@@ -122,11 +125,27 @@ class ForgettingExecutor:
             )
         else:
             compressed = record.text[: self.compression_max_chars]
-            if len(record.text) > self.compression_max_chars:
-                compressed = record.text[: self.compression_max_chars - 3] + "..."
-        meta = dict(record.metadata)
+
+        meta = dict(record.metadata or {})
+        prev_lineage = meta.get("compaction_lineage")
+        prev_gen = int(prev_lineage.get("generation", 0)) if isinstance(prev_lineage, dict) else 0
+        fidelity = evaluate_compaction_fidelity(
+            [record.text],
+            compressed,
+            source_ids=[str(record.id)],
+            source_confidences=[record.confidence],
+            base_target_confidence=record.confidence,
+            transform_type="forgetting_compress",
+            generation=prev_gen + 1,
+        )
         meta["compressed_at"] = datetime.now(UTC).isoformat()
         meta["original_length"] = len(record.text)
+        meta["compaction_lineage"] = fidelity["compaction_lineage"]
+        meta["loss_profile"] = fidelity["loss_profile"]
+        meta["advisory_only"] = fidelity["advisory_only"]
+        meta["confidence_ceiling"] = fidelity["confidence_ceiling"]
+        meta["preserved_decision_spans"] = fidelity["preserved_decision_spans"]
+        meta["fidelity_watermark"] = fidelity["fidelity_watermark"]
         patch: dict[str, object] = {
             "text": compressed,
             "status": MemoryStatus.COMPRESSED.value,
@@ -135,8 +154,22 @@ class ForgettingExecutor:
             "relations": [],
             "metadata": meta,
         }
+        if fidelity["advisory_only"]:
+            patch["confidence"] = fidelity["confidence_ceiling"]
         result = await self.store.update(op.memory_id, patch)
         return result is not None
+
+    @staticmethod
+    def _build_receipt(op: ForgettingOperation, *, dry_run: bool) -> dict[str, object]:
+        return {
+            "memory_id": str(op.memory_id),
+            "action": op.action.value,
+            "role": op.role,
+            "relevance_score": round(op.relevance_score, 4),
+            "reason": op.reason,
+            "dry_run": dry_run,
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
 
     def _record_to_create_schema(self, record: MemoryRecord) -> MemoryRecordCreate:
         """Convert MemoryRecord to MemoryRecordCreate for archive upsert.

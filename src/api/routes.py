@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import inspect
 import json
 import os
 import traceback
@@ -215,6 +216,23 @@ async def process_turn(
         raise HTTPException(status_code=500, detail=_safe_500_detail(e))
 
 
+def _maybe_add_include_pending(
+    kwargs: dict[str, Any], body: ReadMemoryRequest, orchestrator: Any
+) -> None:
+    """Forward include_pending to orchestrator.read when supported by its signature."""
+    inc = bool(getattr(body, "include_pending", False))
+    try:
+        sig = inspect.signature(orchestrator.read)
+        params = sig.parameters
+        has_explicit = "include_pending" in params
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        has_explicit = False
+        has_var_kw = False
+    if has_explicit or (inc and has_var_kw):
+        kwargs["include_pending"] = inc
+
+
 async def _execute_read_memory(
     *,
     tenant_id: str,
@@ -247,6 +265,7 @@ async def _execute_read_memory(
         read_kwargs["skip_llm_probing"] = True
     if getattr(body, "target_model", None) is not None:
         read_kwargs["target_model"] = body.target_model
+    _maybe_add_include_pending(read_kwargs, body, orchestrator)
     packet = await orchestrator.read(**read_kwargs)
     elapsed_ms = (datetime.now(UTC) - start).total_seconds() * 1000
 
@@ -641,6 +660,7 @@ async def read_memory_stream(
                 stream_kwargs["skip_llm_probing"] = True
             if getattr(body, "target_model", None) is not None:
                 stream_kwargs["target_model"] = body.target_model
+            _maybe_add_include_pending(stream_kwargs, body, orchestrator)
             packet = await orchestrator.read(**stream_kwargs)
             for mem in packet.all_memories:
                 item = _to_memory_item(mem)

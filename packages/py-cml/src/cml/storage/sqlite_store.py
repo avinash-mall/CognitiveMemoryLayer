@@ -92,6 +92,12 @@ class SQLiteMemoryStore(MemoryStoreBase):
         await self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_tenant_status ON memories(tenant_id, status)"
         )
+        await self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_tenant_hash ON memories(tenant_id, content_hash, status)"
+        )
+        await self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_tenant_key ON memories(tenant_id, key, status)"
+        )
         # Dentate Gyrus SQLite FTS5 sparse lexical index + sync triggers
         self._fts5_enabled = False
         try:
@@ -245,8 +251,23 @@ class SQLiteMemoryStore(MemoryStoreBase):
             await self._db.close()
             self._db = None
 
-    def _hash_content(self, text: str, tenant_id: str) -> str:
-        content = f"{tenant_id}:{text.lower().strip()}"
+    def _hash_content(
+        self,
+        text: str,
+        tenant_id: str,
+        *,
+        namespace: str | None = None,
+        write_intent: str | None = None,
+        actor: str | None = None,
+    ) -> str:
+        normalized_text = text.lower().strip()
+        ns = str(namespace or "").strip()
+        intent = str(write_intent or "").strip().lower()
+        if not intent and not ns:
+            content = f"{tenant_id}:{normalized_text}"
+        else:
+            act = str(actor or "").strip()
+            content = f"{tenant_id}|{ns}|{intent}|{act}:{normalized_text}"
         return hashlib.sha256(content.encode()).hexdigest()
 
     def _dt_iso(self, dt: datetime | None) -> str | None:
@@ -322,7 +343,24 @@ class SQLiteMemoryStore(MemoryStoreBase):
         return query, params
 
     async def upsert(self, record: MemoryRecordCreate) -> MemoryRecord:
-        content_hash = self._hash_content(record.text, record.tenant_id)
+        meta_dict = dict(record.metadata or {})
+        write_intent = (
+            str(meta_dict.get("write_intent") or meta_dict.get("intent") or "").strip().lower()
+        )
+        ns = str(record.namespace or "").strip()
+        actor = str(record.agent_id or meta_dict.get("actor") or "").strip()
+        base_hash = self._hash_content(record.text, record.tenant_id)
+        content_hash = (
+            base_hash
+            if (not write_intent and not ns)
+            else self._hash_content(
+                record.text,
+                record.tenant_id,
+                namespace=ns,
+                write_intent=write_intent,
+                actor=actor,
+            )
+        )
         if self._db is None:
             await self.initialize()
         assert self._db is not None
@@ -344,14 +382,14 @@ class SQLiteMemoryStore(MemoryStoreBase):
             row = None
             if record.key:
                 async with self._db.execute(
-                    "SELECT id FROM memories WHERE tenant_id = ? AND key = ? AND status = ? LIMIT 1",
-                    (record.tenant_id, record.key, MemoryStatus.ACTIVE.value),
+                    "SELECT id FROM memories WHERE tenant_id = ? AND status = ? AND (key = ? OR content_hash = ?) LIMIT 1",
+                    (record.tenant_id, MemoryStatus.ACTIVE.value, record.key, content_hash),
                 ) as cur_k:
                     row = await cur_k.fetchone()
-            if row is None:
+            else:
                 async with self._db.execute(
-                    "SELECT id FROM memories WHERE tenant_id = ? AND content_hash = ? LIMIT 1",
-                    (record.tenant_id, content_hash),
+                    "SELECT id FROM memories WHERE tenant_id = ? AND content_hash = ? AND status = ? LIMIT 1",
+                    (record.tenant_id, content_hash, MemoryStatus.ACTIVE.value),
                 ) as cursor:
                     row = await cursor.fetchone()
             if row is not None:
@@ -376,7 +414,7 @@ class SQLiteMemoryStore(MemoryStoreBase):
                         json.dumps(record.embedding) if record.embedding else None,
                         json.dumps([e.model_dump() for e in record.entities]),
                         json.dumps([r.model_dump() for r in record.relations]),
-                        json.dumps(record.metadata or {}),
+                        json.dumps(meta_dict),
                         json.dumps(record.context_tags or []),
                         record.confidence,
                         record.importance,
@@ -397,6 +435,25 @@ class SQLiteMemoryStore(MemoryStoreBase):
                 target_id = existing_id
             else:
                 record_id = uuid4()
+                if write_intent in {"repair", "retry", "reverify", "backfill"}:
+                    norm_text = record.text.lower().strip()
+                    async with self._db.execute(
+                        """
+                        SELECT id FROM memories
+                        WHERE tenant_id = ? AND status = ?
+                          AND (content_hash = ? OR lower(trim(text)) = ?)
+                        ORDER BY written_at DESC, timestamp DESC
+                        LIMIT 1
+                        """,
+                        (record.tenant_id, MemoryStatus.ACTIVE.value, base_hash, norm_text),
+                    ) as prior_cur:
+                        prior_row = await prior_cur.fetchone()
+                    if prior_row is not None and str(prior_row[0]) != str(record_id):
+                        prior_id = str(prior_row[0])
+                        meta_dict["prior_episode_id"] = prior_id
+                        meta_dict["write_intent"] = write_intent
+                        if write_intent == "repair" and not sup_id_str:
+                            sup_id_str = prior_id
                 await self._db.execute(
                     """
                     INSERT INTO memories (
@@ -418,7 +475,7 @@ class SQLiteMemoryStore(MemoryStoreBase):
                         json.dumps(record.embedding) if record.embedding else None,
                         json.dumps([e.model_dump() for e in record.entities]),
                         json.dumps([r.model_dump() for r in record.relations]),
-                        json.dumps(record.metadata or {}),
+                        json.dumps(meta_dict),
                         json.dumps(record.context_tags or []),
                         record.confidence,
                         record.importance,
@@ -1097,3 +1154,93 @@ class SQLiteMemoryStore(MemoryStoreBase):
                 }
             )
         return out
+
+    async def propagate_tombstones(
+        self,
+        tenant_id: str,
+        forgotten_ids: list[str],
+        action: str = "delete",
+    ) -> int:
+        """Propagate deletions/invalidations to derived hippocampal records."""
+        forgotten_set = {str(fid) for fid in forgotten_ids if fid}
+        if not forgotten_set:
+            return 0
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        async with self._lock:
+            self._db.row_factory = aiosqlite.Row
+            async with self._db.execute(
+                """
+                SELECT id, key, metadata, confidence FROM memories
+                WHERE tenant_id = ? AND status = ?
+                  AND (
+                    key LIKE 'chapter:%'
+                    OR key LIKE 'proustian:%'
+                    OR key LIKE 'prospective:%'
+                    OR metadata LIKE '%chapter_gist%'
+                    OR metadata LIKE '%proustian_cue%'
+                    OR metadata LIKE '%prospective_index%'
+                  )
+                """,
+                (tenant_id, MemoryStatus.ACTIVE.value),
+            ) as cur:
+                rows = await cur.fetchall()
+
+            affected = 0
+            for row in rows:
+                meta = json.loads(row["metadata"] or "{}") if row["metadata"] else {}
+                if meta.get("parent_episode_id"):
+                    support_ids = [str(meta["parent_episode_id"])]
+                elif meta.get("child_episode_ids"):
+                    support_ids = [str(x) for x in meta["child_episode_ids"] if x]
+                elif meta.get("prospective_source_id"):
+                    support_ids = [str(meta["prospective_source_id"])]
+                elif meta.get("parent_id"):
+                    support_ids = [str(meta["parent_id"])]
+                else:
+                    rec_key = str(row["key"] or "")
+                    parts = [p for p in rec_key.split(":")[1:] if p]
+                    support_ids = [p for p in parts if p in forgotten_set]
+
+                hit_ids = [sid for sid in support_ids if sid in forgotten_set]
+                if not hit_ids:
+                    continue
+
+                all_tombstoned = sorted(set(meta.get("tombstone_origin") or []) | set(hit_ids))
+                orphan_ratio = min(
+                    1.0,
+                    len(set(support_ids) & set(all_tombstoned)) / max(1, len(support_ids)),
+                )
+                meta["orphaned_provenance"] = True
+                meta["tombstone_origin"] = all_tombstoned
+                meta["orphan_ratio"] = round(orphan_ratio, 4)
+                meta["derivation_depth"] = int(meta.get("derivation_depth") or 1)
+
+                cur_conf = float(row["confidence"] if row["confidence"] is not None else 0.5)
+                if orphan_ratio >= 1.0:
+                    if action in ("delete", "incorrect"):
+                        new_status = MemoryStatus.DELETED.value
+                        new_conf = 0.0
+                    elif action == "archive":
+                        new_status = MemoryStatus.ARCHIVED.value
+                        new_conf = round(cur_conf * 0.5, 4)
+                    elif action == "silence":
+                        new_status = MemoryStatus.SILENT.value
+                        new_conf = round(cur_conf * 0.5, 4)
+                    else:
+                        new_status = MemoryStatus.DELETED.value
+                        new_conf = 0.0
+                else:
+                    new_status = MemoryStatus.ACTIVE.value
+                    new_conf = round(cur_conf * (1.0 - 0.5 * orphan_ratio), 4)
+
+                await self._db.execute(
+                    "UPDATE memories SET status = ?, confidence = ?, metadata = ? WHERE id = ?",
+                    (new_status, new_conf, json.dumps(meta), row["id"]),
+                )
+                affected += 1
+
+            if affected:
+                await self._db.commit()
+            return affected

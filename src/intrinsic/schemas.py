@@ -48,6 +48,8 @@ class IntrinsicInjectionSpec:
         "none"  # "projector" | "caa" | "hybrid_caa_projector" | "legacy_centroid" | "none"
     )
     steering_decay_gamma: float = 0.85
+    steering_vectors_b64: dict[str, str] = field(default_factory=dict)
+    steering_layer_scales: dict[str, float] = field(default_factory=dict)
 
     # I-4: Synaptic KV-cache / Deterministic Prefix Cache (vLLM APC, Anthropic, Gemini, HF)
     synaptic_prefix_hash: str | None = None

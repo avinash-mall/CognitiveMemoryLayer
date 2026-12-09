@@ -183,6 +183,7 @@ class HippocampalStore:
                 _gate = _wg.evaluate(
                     _chunk,
                     existing_memories=existing_dicts,
+                    context=request_metadata,
                     unified_result=_ur,
                     precomputed_novelty=_novelties[_idx],
                 )
@@ -398,12 +399,27 @@ class HippocampalStore:
             ):
                 memory_type = MemoryType.CONSTRAINT
 
+            write_intent = (
+                str(
+                    (request_metadata or {}).get("write_intent")
+                    or (request_metadata or {}).get("intent")
+                    or (getattr(chunk, "metadata", None) or {}).get("write_intent")
+                    or (getattr(chunk, "metadata", None) or {}).get("intent")
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
             if memory_type == MemoryType.CONSTRAINT and extracted_constraints:
                 from ...extraction.constraint_extractor import ConstraintExtractor
 
                 key = ConstraintExtractor.constraint_fact_key(extracted_constraints[0])
+                if key and write_intent:
+                    key = f"{key}:intent:{write_intent}"[:190]
             else:
-                key = self._generate_key(chunk, memory_type) or ""
+                key = (
+                    self._generate_key(chunk, memory_type, request_metadata=request_metadata) or ""
+                )
 
             importance = gate_result.importance
             if (
@@ -562,7 +578,13 @@ class HippocampalStore:
         # Deliberately after the aligned lists are built and NOT appended to `results`:
         # that list feeds graph sync, the write-time facts/constraints phases and the
         # write response's memory_id, none of which should see synthetic rows.
-        await self._store_prospective_indexes(results, aligned_unified)
+        _ep_state = (
+            str((request_metadata or {}).get("epistemic_state") or "").strip().lower()
+            if isinstance(request_metadata, dict)
+            else ""
+        )
+        if _ep_state not in {"pending", "unverified", "quarantined"}:
+            await self._store_prospective_indexes(results, aligned_unified)
 
         structlog.get_logger("encode_timing").info(
             "encode_batch_full_timing",
@@ -685,6 +707,9 @@ class HippocampalStore:
 
         pairs: list[tuple[MemoryRecord, str]] = []
         for record, unified in zip(records, unified_results, strict=False):
+            rec_ep = str((record.metadata or {}).get("epistemic_state") or "").strip().lower()
+            if rec_ep in {"pending", "unverified", "quarantined"}:
+                continue
             implications = getattr(unified, "prospective_implications", None) if unified else None
             if not implications:
                 from ..prospective import ProspectiveMemoryEngine
@@ -746,7 +771,12 @@ class HippocampalStore:
             ),
         )
 
-    def _generate_key(self, chunk: SemanticChunk, memory_type: MemoryType) -> str | None:
+    def _generate_key(
+        self,
+        chunk: SemanticChunk,
+        memory_type: MemoryType,
+        request_metadata: dict[str, Any] | None = None,
+    ) -> str | None:
         """Generate a stable, unique key for deduplication.
 
         Uses a content-based hash so that distinct facts sharing the same
@@ -768,4 +798,18 @@ class HippocampalStore:
         if chunk.entities:
             entity_prefix = chunk.entities[0].lower().replace(" ", "_") + ":"
 
-        return f"{memory_type.value}:{entity_prefix}{content_hash}"
+        base_key = f"{memory_type.value}:{entity_prefix}{content_hash}"
+        write_intent = (
+            str(
+                (request_metadata or {}).get("write_intent")
+                or (request_metadata or {}).get("intent")
+                or (getattr(chunk, "metadata", None) or {}).get("write_intent")
+                or (getattr(chunk, "metadata", None) or {}).get("intent")
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+        if write_intent:
+            return f"{base_key}:intent:{write_intent}"[:190]
+        return base_key

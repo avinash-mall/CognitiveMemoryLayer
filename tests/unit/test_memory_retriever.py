@@ -111,10 +111,21 @@ async def test_retrieve_propagates_retrieval_meta(mock_embeddings):
     retriever.packet_builder.build = MagicMock(return_value=MemoryPacket(query="q"))
 
     packet = await retriever.retrieve("tenant-1", "q")
-    assert packet.retrieval_meta == {
-        "sources_completed": ["vector"],
-        "sources_timed_out": [],
-        "total_elapsed_ms": 12.3,
+    assert packet.retrieval_meta is not None
+    assert packet.retrieval_meta["sources_completed"] == ["vector"]
+    assert packet.retrieval_meta["sources_timed_out"] == []
+    assert packet.retrieval_meta["total_elapsed_ms"] == 12.3
+    assert isinstance(packet.retrieval_meta["pathway_diagnostics"], dict)
+    assert packet.retrieval_meta["pathway_diagnostics"]["vector"] == "MISS:NO_HITS"
+    assert packet.retrieval_meta["quarantine"] == {
+        "excluded_count": 0,
+        "include_pending": False,
+    }
+    assert packet.retrieval_meta["exclusion_summary"] == {
+        "candidates_considered": 0,
+        "quarantined": 0,
+        "injected": 0,
+        "dropped_by_budget_or_rank": 0,
     }
 
 

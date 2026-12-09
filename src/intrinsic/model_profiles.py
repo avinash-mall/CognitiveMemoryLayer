@@ -103,6 +103,12 @@ _QWEN_SHORT_MAP: dict[str, str] = {
     "qwen4-35b-a3b": "Qwen/Qwen4-35B-A3B",
 }
 
+# Known deployed architecture geometries (num_layers, hidden_size) for HTTP backends
+_KNOWN_ARCHITECTURE_GEOMETRY: dict[str, tuple[int, int]] = {
+    "qwen4-35b-a3b": (40, 2048),
+    "qwen/qwen4-35b-a3b": (40, 2048),
+}
+
 _LORA_TARGETS_BY_FAMILY: dict[ModelFamily, tuple[str, ...]] = {
     ModelFamily.QWEN: ("q_proj", "v_proj"),
     ModelFamily.LLAMA: ("q_proj", "v_proj"),
@@ -299,11 +305,18 @@ class ModelProfileRegistry:
                 BackendKind.OPENROUTER,
             )
             is_hf = backend == BackendKind.HF_WHITEBOX
+            geom = _KNOWN_ARCHITECTURE_GEOMETRY.get(lower_id) or _KNOWN_ARCHITECTURE_GEOMETRY.get(
+                bare_lower
+            )
+            geom_layers = geom[0] if geom is not None else None
+            geom_hidden = geom[1] if geom is not None else None
             return ModelProfile(
                 model_id=clean_id,
                 family=family,
                 backend=backend,
                 tokenizer_id=canonical_tok_id,
+                hidden_size=geom_hidden,
+                num_layers=geom_layers,
                 target_lora_modules=_LORA_TARGETS_BY_FAMILY.get(family, ("q_proj", "v_proj")),
                 capabilities=ModelCapabilities(
                     supports_logit_bias=True,

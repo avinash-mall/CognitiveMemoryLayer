@@ -18,8 +18,51 @@ this module performs structural presupposition verification:
 from __future__ import annotations
 
 import re
+import threading
+from collections import deque
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
+
+_CONTRADICTION_JOURNAL_LOCK = threading.Lock()
+CONTRADICTION_JOURNAL: deque[dict[str, Any]] = deque(maxlen=256)
+
+
+def record_contradiction(
+    tenant_id: str | None,
+    query: str,
+    conflict_type: str,
+    detail: str,
+    memory_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Append a bounded, zero-IO contradiction entry to the in-memory journal."""
+    entry = {
+        "timestamp": datetime.now(UTC).isoformat(),
+        "tenant_id": tenant_id or "",
+        "query": (query or "")[:200],
+        "conflict_type": conflict_type,
+        "detail": (detail or "")[:300],
+        "memory_ids": [str(mid) for mid in (memory_ids or [])[:10]],
+    }
+    with _CONTRADICTION_JOURNAL_LOCK:
+        CONTRADICTION_JOURNAL.append(entry)
+    return entry
+
+
+def get_recent_contradictions(
+    tenant_id: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Return recent contradiction entries (newest first), optionally filtered by tenant_id."""
+    if limit <= 0:
+        return []
+    with _CONTRADICTION_JOURNAL_LOCK:
+        items = list(CONTRADICTION_JOURNAL)
+    if tenant_id is not None:
+        items = [e for e in items if e.get("tenant_id") == tenant_id]
+    items.reverse()
+    return items[:limit]
+
 
 # Question words and sentence-initial auxiliaries that are capitalized by position
 # rather than because they are proper-noun entities.

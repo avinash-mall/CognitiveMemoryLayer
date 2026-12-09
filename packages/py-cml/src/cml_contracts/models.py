@@ -600,6 +600,7 @@ class ReadMemoryRequest(BaseModel):
     )
     namespace: str | None = None
     fast_mode: bool = False
+    include_pending: bool = False
     target_model: str | None = Field(
         default=None,
         description="Optional target LLM model ID (e.g. 'Qwen/Qwen3.5-9B', 'gpt-4o', 'claude-sonnet-4-5') for model-specific ActiveCML intrinsic memory synthesis.",

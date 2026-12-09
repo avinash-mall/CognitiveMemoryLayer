@@ -13,6 +13,7 @@ This document preserves the complete **cross-version benchmark history** (`v2.1`
 - [LongMemEval-V2 Benchmark History (`451` Questions)](#longmemeval-v2-benchmark-history-451-questions)
 - [LongMemEval-V2 Ability Pillar Breakdown (`451` Questions)](#longmemeval-v2-ability-pillar-breakdown-451-questions)
 - [Multi-Model ActiveCML Empirical A/B/C Evaluation (`2026-12-06`)](#multi-model-activecml-empirical-abc-evaluation-2026-12-06)
+- [Cognitive Fidelity, Quarantine & Tombstone A/B Evaluation (`scripts/eval_v33_suggestions_ab.py`)](#cognitive-fidelity-quarantine--tombstone-ab-evaluation-scriptseval_v33_suggestions_abpy)
 - [Retrieval Latency & Throughput Benchmarks (`v3.2`)](#retrieval-latency--throughput-benchmarks-v32)
 - [CLI Reproduction Commands](#cli-reproduction-commands)
 
@@ -128,6 +129,69 @@ Paired comparison over pre-ingested PostgreSQL `tsvector` BM25 + `semantic_facts
 python scripts/eval_active_cml_live_benchmarks_ab.py --locomo-n 30 --lme-per-domain-pillar 2
 EMBEDDING_INTERNAL__PROVIDER=mock FEATURES__USE_LLM_ENABLED=false python scripts/benchmark_active_cml.py
 EMBEDDING_INTERNAL__PROVIDER=mock FEATURES__USE_LLM_ENABLED=false python scripts/eval_active_cml_whitebox_ab.py --model-filter SmolLM2
+```
+
+---
+
+## Cognitive Fidelity, Quarantine & Tombstone A/B Evaluation (`scripts/eval_v33_suggestions_ab.py`)
+
+Deterministic offline A/B comparison between the `v3.2` baseline (`control_v32`) and the post-`3.2.0` Unreleased cognitive fidelity & SQLite index optimizations (`treatment_v33`) under `EMBEDDING_INTERNAL__PROVIDER=mock` and `FEATURES__USE_LLM_ENABLED=false` ([Summary JSON](../evaluation/results/v33_cognitive_fidelity_2026-12-09_ab_summary.json)).
+
+### 1. Quality Tracks (12 Metrics Across 5 Tracks)
+
+| Track | Metric | `control_v32` | `treatment_v33` | Delta |
+| :--- | :--- | :---: | :---: | :---: |
+| `track1_epistemic_fidelity` | `caveat_top1_retention_rate` | `0.0000` (`0/15`) | **`1.0000` (`15/15`)** | **`+1.0000`** |
+| `track1_epistemic_fidelity` | `benign_gist_demotion_rate` | `1.0000` (`5/5`) | **`1.0000` (`5/5`)** | `+0.0000` |
+| `track1_epistemic_fidelity` | `compression_lineage_preservation_rate` | `0.0000` (`0/5`) | **`1.0000` (`5/5`)** | **`+1.0000`** |
+| `track2_scoped_constraints` | `global_constraint_survival_rate` | `0.0000` (`0/12`) | **`1.0000` (`12/12`)** | **`+1.0000`** |
+| `track2_scoped_constraints` | `true_reversal_supersession_rate` | `1.0000` (`8/8`) | **`1.0000` (`8/8`)** | `+0.0000` |
+| `track3_tombstone_propagation` | `post_delete_derived_clean_rate` | `0.0000` (`0/6`) | **`1.0000` (`6/6`)** | **`+1.0000`** |
+| `track4_intent_dedup` | `repair_history_preservation_rate` | `0.0000` (`0/10`) | **`1.0000` (`10/10`)** | **`+1.0000`** |
+| `track4_intent_dedup` | `default_dedup_preservation_rate` | `1.0000` (`6/6`) | **`1.0000` (`6/6`)** | `+0.0000` |
+| `track5_rpe_eviction_quarantine` | `rpe_anomaly_survival_rate` | `0.0000` (`0/5`) | **`1.0000` (`5/5`)** | **`+1.0000`** |
+| `track5_rpe_eviction_quarantine` | `eviction_receipt_rate` | `0.0000` (`0/5`) | **`1.0000` (`5/5`)** | **`+1.0000`** |
+| `track5_rpe_eviction_quarantine` | `pending_quarantine_rate` | `0.0000` (`0/10`) | **`1.0000` (`10/10`)** | **`+1.0000`** |
+| `track5_rpe_eviction_quarantine` | `pending_opt_in_recall_rate` | `n/a` | **`1.0000` (`10/10`)** | `n/a` |
+
+### 2. Performance Tracks (`p50`, `p95`, `p99`, `mean` Latency in ms)
+
+| Benchmark | Metric | `control_v32` | `treatment_v33` | Delta (ms) | Delta (%) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `reranker_50_candidates_ms` (`n=200`) | `p50_ms` | `7.3673` | **`6.7620`** | `-0.6053` | **`-8.2%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `p95_ms` | `9.7592` | **`6.9571`** | `-2.8021` | **`-28.7%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `p99_ms` | `10.3321` | **`7.1749`** | `-3.1572` | **`-30.6%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `mean_ms` | `7.7474` | **`6.7612`** | `-0.9862` | **`-12.7%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p50_ms` | `1.1519` | **`1.1116`** | `-0.0403` | **`-3.5%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p95_ms` | `1.6770` | **`1.1404`** | `-0.5366` | **`-32.0%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p99_ms` | `1.7413` | **`1.1557`** | `-0.5856` | **`-33.6%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `mean_ms` | `1.2287` | **`1.1162`** | `-0.1125` | **`-9.2%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p50_ms` | `0.0808` | **`0.0741`** | `-0.0067` | **`-8.3%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p95_ms` | `0.1182` | **`0.0808`** | `-0.0374` | **`-31.6%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p99_ms` | `0.1282` | **`0.0824`** | `-0.0458` | **`-35.7%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `mean_ms` | `0.0864` | **`0.0747`** | `-0.0117` | **`-13.5%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `p50_ms` | `2.4592` | **`1.9962`** | `-0.4630` | **`-18.8%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `p95_ms` | `3.2668` | **`2.4245`** | `-0.8423` | **`-25.8%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `p99_ms` | `3.6431` | **`2.6824`** | `-0.9607` | **`-26.4%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `mean_ms` | `2.4831` | **`2.0422`** | `-0.4409` | **`-17.8%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `p50_ms` | `37.0085` | **`32.4020`** | `-4.6065` | **`-12.4%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `p95_ms` | `57.7695` | **`39.7984`** | `-17.9711` | **`-31.1%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `p99_ms` | `63.8383` | **`46.6113`** | `-17.2270` | **`-27.0%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `mean_ms` | `41.3572` | **`33.6304`** | `-7.7268` | **`-18.7%`** |
+
+### 3. CLI Reproduction
+
+```bash
+# Record treatment metrics offline
+EMBEDDING_INTERNAL__PROVIDER=mock FEATURES__USE_LLM_ENABLED=false \
+  python scripts/eval_v33_suggestions_ab.py --mode record --label treatment_v33 --output treatment_v33.json
+
+# Compare against control JSON (committed summary: evaluation/results/v33_cognitive_fidelity_2026-12-09_ab_summary.json)
+python scripts/eval_v33_suggestions_ab.py \
+  --mode compare \
+  --control control_v32.json \
+  --treatment treatment_v33.json \
+  --report ab_report.md
 ```
 
 ---

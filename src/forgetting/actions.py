@@ -1,7 +1,8 @@
 """Forgetting actions and policy engine."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Any
 from uuid import UUID
 
 from .scorer import RelevanceScore
@@ -28,6 +29,7 @@ class ForgettingOperation:
     compressed_text: str | None = None
     reason: str = ""
     relevance_score: float = 0.0
+    role: str = "narrative"
 
 
 @dataclass
@@ -43,6 +45,7 @@ class ForgettingResult:
     archived: int = 0
     deleted: int = 0
     errors: list[str] | None = None
+    eviction_receipts: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.errors is None:
@@ -84,6 +87,7 @@ class ForgettingPolicyEngine:
                 memory_id=UUID(score.memory_id),
                 relevance_score=score.total_score,
                 reason=f"Score {score.total_score:.2f} below threshold",
+                role=getattr(score, "epistemic_role", "narrative"),
             )
 
             if action == ForgettingAction.DECAY:

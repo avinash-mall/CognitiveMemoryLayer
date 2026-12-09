@@ -2,11 +2,12 @@
 
 import asyncio
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..utils.llm import LLMClient
 from .clusterer import EpisodeCluster
+from .epistemic_fidelity import evaluate_compaction_fidelity
 
 GIST_EXTRACTION_PROMPT = """Analyze these related memories and extract the key semantic information.
 
@@ -115,6 +116,7 @@ class ExtractedGist:
     predicate: str | None = None
     value: Any | None = None
     source_memory_types: list[str] | None = None
+    fidelity_meta: dict[str, Any] = field(default_factory=dict)
 
 
 class GistExtractor:
@@ -165,6 +167,41 @@ class GistExtractor:
         return self._gists_from_objects(data, cluster, source_types)
 
     @staticmethod
+    def _build_extracted_gist(
+        gd: Any,
+        cluster: EpisodeCluster,
+        source_types: list[str],
+    ) -> ExtractedGist | None:
+        if not isinstance(gd, dict):
+            return None
+        gist_text = str(gd.get("gist", "")).strip()
+        if not gist_text:
+            return None
+        gist_type = str(gd.get("type", "summary")).strip().lower() or "summary"
+        raw_conf = float(gd.get("confidence", 0.7)) * cluster.avg_confidence
+        fidelity = evaluate_compaction_fidelity(
+            [ep.text or "" for ep in cluster.episodes],
+            gist_text,
+            source_ids=[str(ep.id) for ep in cluster.episodes],
+            source_confidences=[float(ep.confidence) for ep in cluster.episodes],
+            base_target_confidence=raw_conf,
+            transform_type="gist_extract",
+        )
+        confidence = min(raw_conf, fidelity["confidence_ceiling"])
+        return ExtractedGist(
+            text=gist_text,
+            gist_type=gist_type,
+            confidence=confidence,
+            supporting_episode_ids=[str(ep.id) for ep in cluster.episodes],
+            key=gd.get("key"),
+            subject=gd.get("subject"),
+            predicate=gd.get("predicate"),
+            value=gd.get("value"),
+            source_memory_types=source_types,
+            fidelity_meta=fidelity,
+        )
+
+    @staticmethod
     def _gists_from_objects(
         data: Any,
         cluster: EpisodeCluster,
@@ -174,26 +211,9 @@ class GistExtractor:
         which return the same object shape."""
         gists: list[ExtractedGist] = []
         for gd in data if isinstance(data, list) else [data]:
-            if not isinstance(gd, dict):
-                continue
-            gist_text = str(gd.get("gist", "")).strip()
-            if not gist_text:
-                continue
-            gist_type = str(gd.get("type", "summary")).strip().lower() or "summary"
-            confidence = float(gd.get("confidence", 0.7)) * cluster.avg_confidence
-            gists.append(
-                ExtractedGist(
-                    text=gist_text,
-                    gist_type=gist_type,
-                    confidence=confidence,
-                    supporting_episode_ids=[str(ep.id) for ep in cluster.episodes],
-                    key=gd.get("key"),
-                    subject=gd.get("subject"),
-                    predicate=gd.get("predicate"),
-                    value=gd.get("value"),
-                    source_memory_types=source_types,
-                )
-            )
+            built = GistExtractor._build_extracted_gist(gd, cluster, source_types)
+            if built is not None:
+                gists.append(built)
 
         return gists
 
@@ -347,26 +367,9 @@ class GistExtractor:
                 continue
 
             for gd in gists_data:
-                if not isinstance(gd, dict):
-                    continue
-                gist_text = str(gd.get("gist", "")).strip()
-                if not gist_text:
-                    continue
-                gist_type = str(gd.get("type", "summary")).strip().lower() or "summary"
-                confidence = float(gd.get("confidence", 0.7)) * cluster.avg_confidence
-                out.append(
-                    ExtractedGist(
-                        text=gist_text,
-                        gist_type=gist_type,
-                        confidence=confidence,
-                        supporting_episode_ids=[str(ep.id) for ep in cluster.episodes],
-                        key=gd.get("key"),
-                        subject=gd.get("subject"),
-                        predicate=gd.get("predicate"),
-                        value=gd.get("value"),
-                        source_memory_types=source_types,
-                    )
-                )
+                built = self._build_extracted_gist(gd, cluster, source_types)
+                if built is not None:
+                    out.append(built)
 
         return out or None
 

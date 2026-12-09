@@ -467,11 +467,29 @@ class RetrievalAugmentersMixin:
             return cleaned_candidates
 
         try:
+            from datetime import UTC, datetime
+
+            from ..core.enums import MemoryStatus
+            from ..storage.utils import naive_utc
+
+            now_utc = naive_utc(datetime.now(UTC))
             fetched = await store.get_by_ids_batch(missing_uuids)
             resolved_list: list[RetrievedMemory] = []
             for rec in fetched:
+                rec_status = getattr(rec, "status", MemoryStatus.ACTIVE)
+                status_val = str(getattr(rec_status, "value", rec_status)).lower()
+                if status_val != MemoryStatus.ACTIVE.value:
+                    continue
+                rec_valid_to = naive_utc(getattr(rec, "valid_to", None))
+                if rec_valid_to is not None and now_utc is not None and rec_valid_to <= now_utc:
+                    continue
+                rec_meta = getattr(rec, "metadata", None) or {}
+                ep_state = str(rec_meta.get("epistemic_state") or "").strip().lower()
+                if ep_state in {"pending", "unverified", "quarantined"}:
+                    continue
+
                 pscore = parent_scores.get(str(rec.id), 0.85)
-                rmeta = dict(rec.metadata or {})
+                rmeta = dict(rec_meta)
                 rmeta["_proustian_promoted"] = True
                 if is_cognitive_cue:
                     rmeta["_hyde_promoted"] = True

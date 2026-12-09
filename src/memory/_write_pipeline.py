@@ -199,6 +199,11 @@ class WritePipelineMixin:
                         subject="user",
                         description=str(old.value),
                         scope=getattr(old, "context_tags", None) or [],
+                        activation=(
+                            ConstraintExtractor.extract_activation(str(old.value))
+                            if hasattr(ConstraintExtractor, "extract_activation")
+                            else ""
+                        ),
                     )
                     if await ConstraintExtractor.detect_supersession(
                         old_obj,

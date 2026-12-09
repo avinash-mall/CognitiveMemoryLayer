@@ -1,4 +1,4 @@
-﻿# cognitive-memory-layer - Documentation
+# cognitive-memory-layer - Documentation
 
 Documentation for the Python SDK for the Cognitive Memory Layer.
 
@@ -9,7 +9,7 @@ Documentation for the Python SDK for the Cognitive Memory Layer.
 - [Configuration](configuration.md) - env vars and embedded mode config
 - [Examples](examples.md) - integration examples
 - [Temporal Fidelity](temporal-fidelity.md) - historical timestamp usage
-- [Evaluation Module](evaluation.md) - `cml.eval` APIs and `cml-eval` CLI
+- [Evaluation Module](evaluation.md) - `cml.eval` APIs, `cml-eval` CLI, and `scripts/eval_v33_suggestions_ab.py` embedded A/B verification
 
 ## Quick links
 
