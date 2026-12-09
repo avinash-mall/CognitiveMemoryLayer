@@ -407,7 +407,11 @@ class MemoryReranker:
                     has_advisory_or_drift = bool(
                         gist_meta.get("advisory_only") or gist_meta.get("modality_drift")
                     )
-                    has_anomaly = bool(ep_meta.get("anomaly_lane") or ep_meta.get("anomaly_flag"))
+                    has_anomaly = bool(
+                        ep_meta.get("anomaly_lane")
+                        or ep_meta.get("anomaly_flag")
+                        or ep_meta.get("exception_flag")
+                    )
                     if has_epistemic_delta or has_advisory_or_drift or has_anomaly:
                         penalty = 0.0
                         breakdowns[idx]["notes"].append("multiple_trace_epistemic_shield")

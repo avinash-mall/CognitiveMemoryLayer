@@ -99,7 +99,11 @@ class ForgettingWorker:
             str(m.id)
             for m in memories
             if isinstance(m.metadata, dict)
-            and (m.metadata.get("anomaly_lane") or m.metadata.get("anomaly_flag"))
+            and (
+                m.metadata.get("anomaly_lane")
+                or m.metadata.get("anomaly_flag")
+                or m.metadata.get("exception_flag")
+            )
         }
         dup_operations = self._plan_duplicate_resolution(
             duplicates, mem_types_by_id=mem_types_by_id, exempt_ids=anomaly_ids

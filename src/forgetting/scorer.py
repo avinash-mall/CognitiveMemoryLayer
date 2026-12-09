@@ -137,6 +137,7 @@ class RelevanceScorer:
         elif (
             bool(rec_meta.get("anomaly_lane"))
             or bool(rec_meta.get("anomaly_flag"))
+            or bool(rec_meta.get("exception_flag"))
             or rpe_surprise >= 0.35
         ):
             epistemic_role = "anomaly"
@@ -160,6 +161,7 @@ class RelevanceScorer:
                 "namespace": record.namespace,
                 "anomaly_lane": bool(rec_meta.get("anomaly_lane")),
                 "anomaly_flag": bool(rec_meta.get("anomaly_flag")),
+                "exception_flag": bool(rec_meta.get("exception_flag")),
                 "rpe_surprise": rpe_surprise,
                 "constraints": rec_meta.get("constraints"),
                 "epistemic_role": epistemic_role,
@@ -225,6 +227,7 @@ class RelevanceScorer:
             meta.get("epistemic_role") in ("constraint", "anomaly")
             or bool(meta.get("anomaly_lane"))
             or bool(meta.get("anomaly_flag"))
+            or bool(meta.get("exception_flag"))
             or rpe_surprise >= 0.35
             or bool(meta.get("constraints"))
         ):

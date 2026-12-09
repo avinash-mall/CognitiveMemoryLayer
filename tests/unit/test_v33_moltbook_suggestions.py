@@ -1050,3 +1050,131 @@ async def test_unverified_epistemic_state_enforced_by_reader_regardless_of_confi
         )
     finally:
         await store.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Dissent Ledger (#08), Drift Polarities (#68), & exception_flag Alias (#29)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_dissent_preservation_drift_polarities_and_exception_flag() -> None:
+    # #08 & #68: Dissent clauses are preserved with modality="dissent", flagged in
+    # dropped_dissent, and classified into typed drift_polarities.
+    src_dissent = (
+        "Team agreed to target Friday release. "
+        "Alice dissented on 3 checks; "
+        "Do not bypass staging? "
+        "Hold until audit? "
+        "Bob offered a counterproposal."
+    )
+    tgt_inflated = "Team agreed to release Friday."
+    res = evaluate_compaction_fidelity(
+        [src_dissent],
+        tgt_inflated,
+        source_confidences=[0.60],
+        base_target_confidence=0.90,
+    )
+    loss = res["loss_profile"]
+    assert loss["dropped_dissent"] >= 2
+    assert res["advisory_only"] is True
+    assert any(
+        s["modality"] == "dissent" and "Alice dissented" in s["verbatim_text"]
+        for s in res["preserved_decision_spans"]
+    )
+    assert set(loss["drift_polarities"]) >= {
+        "COMPRESSED",
+        "SOFTENED",
+        "INFLATED",
+        "RESOLVED_AMBIGUITY",
+    }
+
+    # #29: exception_flag behaves identically to anomaly_flag across Scorer, Worker, and Reranker.
+    aged_ts = datetime.now(UTC) - timedelta(days=150)
+    exc_rec = _make_record(
+        text="Rare timeout spike during failover window.",
+        memory_type=MemoryType.EPISODIC_EVENT,
+        confidence=0.25,
+        importance=0.20,
+        decay_rate=0.20,
+        age_days=150,
+        metadata={"exception_flag": True},
+    )
+    scorer = RelevanceScorer()
+    scored = scorer.score(exc_rec)
+    assert scored.epistemic_role == "anomaly"
+    assert scored.suggested_action == "keep"
+
+    store = SQLiteMemoryStore(db_path=":memory:")
+    await store.initialize()
+    emb = MockEmbeddingClient()
+    try:
+        dup_text = "Duplicate exception event: transient TLS handshake reset."
+        dup_emb = (await emb.embed(dup_text)).embedding
+        await store.upsert(
+            MemoryRecordCreate(
+                tenant_id="t-exception-flag",
+                type=MemoryType.EPISODIC_EVENT,
+                text=dup_text,
+                embedding=dup_emb,
+                timestamp=aged_ts,
+                importance=0.9,
+                confidence=0.9,
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        exc_dup = await store.upsert(
+            MemoryRecordCreate(
+                tenant_id="t-exception-flag",
+                type=MemoryType.EPISODIC_EVENT,
+                text="Duplicate exception event: transient TLS handshake reset observed.",
+                embedding=dup_emb,
+                timestamp=aged_ts - timedelta(days=5),
+                importance=0.2,
+                confidence=0.2,
+                metadata={"exception_flag": True},
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        worker = ForgettingWorker(store)
+        report = await worker.run_forgetting("t-exception-flag", "user-1")
+        assert report.duplicates_found >= 1
+        assert report.duplicates_resolved == 0
+        still_active = await store.get_by_id(exc_dup.id)
+        assert still_active is not None
+        assert still_active.status == MemoryStatus.ACTIVE
+    finally:
+        await store.close()
+
+    reranker = MemoryReranker()
+    fact_key = "user:ops:timeout_summary"
+    ep_exc = RetrievedMemory(
+        record=_make_record(
+            text="I observed the exception event",
+            memory_type=MemoryType.EPISODIC_EVENT,
+            confidence=0.80,
+            metadata={
+                "consolidated": True,
+                "consolidated_into_fact_key": fact_key,
+                "exception_flag": True,
+            },
+        ),
+        relevance_score=0.90,
+        retrieval_source="vector",
+    )
+    gist = RetrievedMemory(
+        record=_make_record(
+            text="observed exception event",
+            memory_type=MemoryType.SEMANTIC_FACT,
+            key=fact_key,
+            confidence=0.85,
+        ),
+        relevance_score=0.72,
+        retrieval_source="facts",
+    )
+    ranked, breakdowns = await reranker.rerank_with_breakdown(
+        [ep_exc, gist], "observed exception event", max_results=2, skip_cross_encoder=True
+    )
+    assert ranked[0].record.id == ep_exc.record.id
+    ep_bd = next(b for b in breakdowns if b["id"] == ep_exc.record.id)
+    assert "multiple_trace_epistemic_shield" in ep_bd["notes"]

@@ -109,7 +109,25 @@ _HEDGE_TOKENS: frozenset[str] = frozenset(
     }
 )
 
-MTT_EPISTEMIC_TOKENS: frozenset[str] = _NEGATION_TOKENS | _HOLD_DEONTIC_TOKENS | _HEDGE_TOKENS
+_DISSENT_TOKENS: frozenset[str] = frozenset(
+    {
+        "disputed",
+        "contested",
+        "disagree",
+        "disagreed",
+        "objection",
+        "dissent",
+        "dissented",
+        "veto",
+        "vetoed",
+        "counterproposal",
+        "pushback",
+    }
+)
+
+MTT_EPISTEMIC_TOKENS: frozenset[str] = (
+    _NEGATION_TOKENS | _HOLD_DEONTIC_TOKENS | _HEDGE_TOKENS | _DISSENT_TOKENS
+)
 
 _CONTRACTION_RE = re.compile(r"([a-z])['\u2019]t\b")
 _WORD_RE = re.compile(r"[a-z0-9]+")
@@ -120,6 +138,10 @@ _OPEN_QUESTION_RE = re.compile(
 )
 _EXIT_CONDITION_RE = re.compile(
     r"\b(?:until\s+[^.,;!?]{3,60}|revert\s+(?:when|after|if)\s+[^.,;!?]{3,60}|expires?\s+(?:when|after|at|on)\s+[^.,;!?]{3,60}|temporary\b[^.,;!?]{0,40}\b(?:until|while|for)\b[^.,;!?]{3,60})",
+    re.IGNORECASE,
+)
+_DISSENT_RE = re.compile(
+    r"\b(?:disputed|contested|disagreed?|objection|dissented?|dissent|pushback|counterproposal|refused\s+to\s+agree)\b",
     re.IGNORECASE,
 )
 _EXIT_TRIGGER_TOKENS: frozenset[str] = frozenset(
@@ -270,6 +292,7 @@ def evaluate_compaction_fidelity(
     dropped_numbers = len(src_digits - tgt_digits)
     dropped_open_questions = len(src_q_cues - tgt_q_cues)
     dropped_exit_conditions = _count_dropped_exit_conditions(clean_sources, tgt_tokens)
+    dropped_dissent = len(dropped_tokens & _DISSENT_TOKENS)
 
     modality_drift = any(m in _STRONG_MODALITIES for m in source_modalities) and (
         target_modality in _WEAK_MODALITIES
@@ -281,6 +304,7 @@ def evaluate_compaction_fidelity(
         or dropped_hedges > 0
         or dropped_open_questions > 0
         or dropped_exit_conditions > 0
+        or dropped_dissent > 0
         or modality_drift
     )
 
@@ -296,6 +320,7 @@ def evaluate_compaction_fidelity(
         + 0.15 * bool(dropped_deontic_holds)
         + 0.12 * bool(modality_drift)
         + 0.12 * bool(dropped_exit_conditions)
+        + 0.10 * bool(dropped_dissent)
         + 0.08 * bool(dropped_hedges)
         + 0.05 * bool(dropped_open_questions),
     )
@@ -326,7 +351,10 @@ def evaluate_compaction_fidelity(
             if not clause:
                 continue
             mod = classify_deontic_modality(clause)
-            if mod in _PRESERVABLE_MODALITIES:
+            if _DISSENT_RE.search(clause):
+                span_mod = "dissent"
+                span_prio = 1
+            elif mod in _PRESERVABLE_MODALITIES:
                 span_mod = mod
                 span_prio = modality_priority.get(mod, 9)
             elif _EXIT_CONDITION_RE.search(clause):
@@ -378,6 +406,16 @@ def evaluate_compaction_fidelity(
     span_hash = hashlib.sha256(tgt_str.encode("utf-8")).hexdigest()[:16]
     total_src_chars = max(1, sum(len(s) for s in clean_sources))
 
+    drift_polarities: list[str] = []
+    if (dropped_hedges + dropped_numbers + dropped_negations) > 0:
+        drift_polarities.append("COMPRESSED")
+    if modality_drift or dropped_deontic_holds > 0 or dropped_exit_conditions > 0:
+        drift_polarities.append("SOFTENED")
+    if base_target_confidence > max_src + 0.02:
+        drift_polarities.append("INFLATED")
+    if (dropped_open_questions + dropped_dissent) > 0:
+        drift_polarities.append("RESOLVED_AMBIGUITY")
+
     loss_profile: dict[str, Any] = {
         "dropped_negations": dropped_negations,
         "dropped_hedges": dropped_hedges,
@@ -385,7 +423,9 @@ def evaluate_compaction_fidelity(
         "dropped_numbers": dropped_numbers,
         "dropped_open_questions": dropped_open_questions,
         "dropped_exit_conditions": dropped_exit_conditions,
+        "dropped_dissent": dropped_dissent,
         "modality_drift": modality_drift,
+        "drift_polarities": drift_polarities,
         "source_modalities": source_modalities,
         "target_modality": target_modality,
         "over_pinning_capped": over_pinning_capped,
