@@ -1,6 +1,6 @@
 # Cognitive Memory Layer Examples
 
-Runnable examples for CML v3.2 live in:
+Runnable examples for CML v3.3+ live in:
 
 - `examples/`
 - `packages/py-cml/examples/`
@@ -92,6 +92,16 @@ python packages/py-cml/examples/temporal_fidelity.py
 bash examples/api_curl_examples.sh
 streamlit run examples/streamlit_app.py
 ```
+
+## Agent & OpenClaw Provenance / Safety Best Practices
+
+When building autonomous or OpenClaw agents on CML v3.3+ (server or `EmbeddedCognitiveMemoryLayer`):
+
+- **Intentional rollbacks (`write_intent="revert"`)**: Always set `metadata={"write_intent": "revert"}` (or `"deliberate_revert"` / `"restore"`) when intentionally re-writing retired/deleted facts; unattributed replays of retired content hashes automatically quarantine (`epistemic_state="quarantined"`, `resurrection_detected=True`).
+- **Addressable cited claims (`cited=True` + `source_ref`)**: Pass a verifiable `source_ref` (URI, file path, hash, or typed ID) whenever `cited=True`; unaddressable prose citations are demoted to `provenance_kind="reconstructed"` (`advisory_only=True`).
+- **Task-completion evidence & witness lineage (`evidence_kind`)**: Tag completion writes with `evidence_kind` (`"artifact_read"` | `"external_receipt"` | `"silence_inference"`), optional `verification_pin`, and distinct `actor_lineage` / `verifier_lineage` (avoiding same-lineage `echo_verified`).
+- **Attempt-scoped retries (`logical_id`, `attempt_id`)**: Scope retried actions with `logical_id`, `attempt_id`, `worker_id`, and `outcome` so retries do not collapse onto a single dedup key and `CONFLICT:ATTEMPT_IDENTITY` collisions are caught during consolidation.
+- **Read-time gate checks**: Inspect `result.retrieval_meta["typed_constraints"]` (`mandatory` vs `advisory`), `result.retrieval_meta["completeness_manifest"]` (`run_id`, `probe_ts`, `scope_hash`), and each item's `metadata.get("serve_status_marker")` before executing consequential actions.
 
 ## Troubleshooting
 

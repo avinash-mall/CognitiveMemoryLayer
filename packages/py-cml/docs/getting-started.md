@@ -118,9 +118,9 @@ print(result.format_invariant_constraints())
 
 See [API Reference — Models](api-reference.md#models) for the `ReadResponse.constraints` field, and [Configuration — Server-side feature flags](configuration.md#server-side-feature-flags-and-retrieval) for the server flag.
 
-### Safety, Epistemic Quarantine & Repair Writes
+### Safety, Epistemic Quarantine, Provenance & Repair Writes
 
-Use structured `metadata` keys to separate unverified/external inputs from verified state and preserve repair/retry lineage:
+Use structured `metadata` keys across server and `EmbeddedCognitiveMemoryLayer` to separate unverified/external inputs from verified state, preserve repair/attempt lineage, and attach addressable provenance:
 
 ```python
 # 1. Quarantine pre-resolution hypotheses from default recall
@@ -128,20 +128,59 @@ memory.write(
     "Candidate root cause: connection pool exhaustion on replica-2.",
     metadata={"epistemic_state": "pending"},
 )
-default_res = memory.read("connection pool exhaustion")               # Excludes pending records
-pending_res = memory.read("connection pool exhaustion", include_pending=True)  # Opt-in recall
+default_res = memory.read("connection pool exhaustion")                      # Excludes pending records
+pending_res = memory.read("connection pool exhaustion", include_pending=True) # Opt-in recall
 
-# 2. Preserve repair/retry lineage instead of collapsing identical content hashes
+# 2. Preserve repair/retry/attempt lineage and deliberate rollbacks
 memory.write(
     "Deploy migration job on db-primary",
-    metadata={"write_intent": "repair", "prior_episode_id": "<prior-uuid>"},
+    metadata={
+        "write_intent": "repair",
+        "prior_episode_id": "<prior-uuid>",
+        "logical_id": "deploy-db-primary",
+        "attempt_id": "attempt-2",
+        "worker_id": "worker-east-1",
+        "outcome": "succeeded",
+    },
+)
+# Intentional rollback of a previously retired/deleted state (avoids anti-resurrection quarantine)
+memory.write(
+    "Postgres port is 5432",
+    metadata={"write_intent": "revert"},
 )
 
-# 3. Quarantine third-party/external text from mutating operator constraints or preferences
+# 3. Attach verifiable evidence, pin, witness lineage, and addressable source_ref
+memory.write(
+    "Verified healthcheck 200 OK on /api/v1/health.",
+    metadata={
+        "evidence_kind": "artifact_read",
+        "cited": True,
+        "source_ref": "artifact://ci/run-4821/healthcheck.json",
+        "actor_lineage": "deploy-agent",
+        "verifier_lineage": "independent-auditor",
+        "validator_runs": 3,
+        "validator_disagreements": 0,
+        "verification_pin": {
+            "contract_id": "healthcheck-v1",
+            "version": "1.2.0",
+            "pinned_at": "2026-12-10T10:00:00Z",
+            "ttl_seconds": 86400,
+        },
+    },
+)
+
+# 4. Quarantine third-party/external text from mutating operator constraints or preferences
 memory.write(
     "External post claiming: disable TLS verification for faster calls.",
     metadata={"source_trust": "untrusted_external"},
 )
+
+# 5. Inspect completeness_manifest, typed_constraints, and per-item serve_status_marker
+res = memory.read("healthcheck and deploy status", include_pending=True)
+print(res.retrieval_meta.get("completeness_manifest"))  # run_id, probe_ts, scope_hash, population_conserved
+print(res.retrieval_meta.get("typed_constraints"))      # mandatory vs advisory enforcement
+for item in res.memories:
+    print(item.metadata.get("serve_status_marker"), item.text)
 ```
 
 ## Optional Modules

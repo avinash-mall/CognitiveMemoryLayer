@@ -14,6 +14,7 @@ This document preserves the complete **cross-version benchmark history** (`v2.1`
 - [LongMemEval-V2 Ability Pillar Breakdown (`451` Questions)](#longmemeval-v2-ability-pillar-breakdown-451-questions)
 - [Multi-Model ActiveCML Empirical A/B/C Evaluation (`2026-12-06`)](#multi-model-activecml-empirical-abc-evaluation-2026-12-06)
 - [Cognitive Fidelity, Quarantine & Tombstone A/B Evaluation (`scripts/eval_v33_suggestions_ab.py`)](#cognitive-fidelity-quarantine--tombstone-ab-evaluation-scriptseval_v33_suggestions_abpy)
+  - [Round-3 Provenance, Attestation & Enforcement A/B (`2026-12-10`, `22 / 22`)](#round-3-provenance-attestation--enforcement-ab-2026-12-10-22--22)
 - [Retrieval Latency & Throughput Benchmarks (`v3.2`)](#retrieval-latency--throughput-benchmarks-v32)
 - [CLI Reproduction Commands](#cli-reproduction-commands)
 
@@ -186,13 +187,61 @@ Deterministic offline A/B comparison between the `v3.2` baseline (`control_v32`)
 EMBEDDING_INTERNAL__PROVIDER=mock FEATURES__USE_LLM_ENABLED=false \
   python scripts/eval_v33_suggestions_ab.py --mode record --label treatment_v33 --output treatment_v33.json
 
-# Compare against control JSON (committed summary: evaluation/results/v33_cognitive_fidelity_2026-12-09_ab_summary.json)
+# Compare against control JSON (committed summaries:
+#   - Tracks 1-5: evaluation/results/v33_cognitive_fidelity_2026-12-09_ab_summary.json
+#   - Round-3 Tracks 1-6: evaluation/results/v33_round3_2026-12-10_ab_summary.json)
 python scripts/eval_v33_suggestions_ab.py \
   --mode compare \
   --control control_v32.json \
   --treatment treatment_v33.json \
   --report ab_report.md
 ```
+
+### Round-3 Provenance, Attestation & Enforcement A/B (`2026-12-10`, `22 / 22`)
+
+Deterministic paired A/B extending `scripts/eval_v33_suggestions_ab.py` with `track6_round3_fidelity_and_provenance` (`10` new gates) comparing `control_v330` against `treatment_round3_r2` ([Summary JSON](../evaluation/results/v33_round3_2026-12-10_ab_summary.json)). All **`22 / 22`** quality metrics achieve **`1.0000`**: all `12` Tracks 1–5 metrics hold `1.0000 -> 1.0000` (`+0.0000`), and all `10` Track 6 metrics lift `0.0000 -> 1.0000` (`+1.0000`).
+
+#### Round-3 Quality Track (`track6_round3_fidelity_and_provenance`, 10 Metrics)
+
+| Track | Metric | `control_v330` | `treatment_round3_r2` | Delta |
+| :--- | :--- | :---: | :---: | :---: |
+| `track6_round3_fidelity_and_provenance` | `audit_window_attestation_rate` | `0.0000` (`0/4`) | **`1.0000` (`4/4`)** | **`+1.0000`** |
+| `track6_round3_fidelity_and_provenance` | `revert_vs_resurrection_discrimination_rate` | `0.0000` (`0/4`) | **`1.0000` (`4/4`)** | **`+1.0000`** |
+| `track6_round3_fidelity_and_provenance` | `verification_pin_expiry_rate` | `0.0000` (`0/4`) | **`1.0000` (`4/4`)** | **`+1.0000`** |
+| `track6_round3_fidelity_and_provenance` | `path_enforced_constraint_gate_rate` | `0.0000` (`0/3`) | **`1.0000` (`3/3`)** | **`+1.0000`** |
+| `track6_round3_fidelity_and_provenance` | `silence_inference_decay_rate` | `0.0000` (`0/4`) | **`1.0000` (`4/4`)** | **`+1.0000`** |
+| `track6_round3_fidelity_and_provenance` | `deontic_inversion_and_hint_detection_rate` | `0.0000` (`0/6`) | **`1.0000` (`6/6`)** | **`+1.0000`** |
+| `track6_round3_fidelity_and_provenance` | `attempt_collision_detection_rate` | `0.0000` (`0/4`) | **`1.0000` (`4/4`)** | **`+1.0000`** |
+| `track6_round3_fidelity_and_provenance` | `witness_lineage_echo_discrimination_rate` | `0.0000` (`0/4`) | **`1.0000` (`4/4`)** | **`+1.0000`** |
+| `track6_round3_fidelity_and_provenance` | `coverage_gated_destruction_safety_rate` | `0.0000` (`0/3`) | **`1.0000` (`3/3`)** | **`+1.0000`** |
+| `track6_round3_fidelity_and_provenance` | `claim_addressability_and_reconstructed_gate_rate` | `0.0000` (`0/4`) | **`1.0000` (`4/4`)** | **`+1.0000`** |
+
+*(Tracks 1–5 hold `1.0000` across all `12` metrics in both `control_v330` and `treatment_round3_r2`; full per-track counts in `v33_round3_2026-12-10_ab_summary.json`.)*
+
+#### Round-3 Hot-Path Performance Tracks (`p50`, `p95`, `p99`, `mean` Latency in ms)
+
+| Benchmark | Metric | `control_v330` | `treatment_round3_r2` | Delta (ms) | Delta (%) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `reranker_50_candidates_ms` (`n=200`) | `p50_ms` | `6.8622` | **`6.4040`** | `-0.4582` | **`-6.7%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `p95_ms` | `12.9014` | **`7.0134`** | `-5.8880` | **`-45.6%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `p99_ms` | `13.8350` | **`7.2827`** | `-6.5523` | **`-47.4%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `mean_ms` | `8.3203` | **`6.4302`** | `-1.8901` | **`-22.7%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p50_ms` | `1.8975` | **`1.2280`** | `-0.6695` | **`-35.3%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p95_ms` | `2.6717` | **`1.4347`** | `-1.2370` | **`-46.3%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p99_ms` | `2.7922` | **`1.7457`** | `-1.0465` | **`-37.5%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `mean_ms` | `1.8376` | **`1.2448`** | `-0.5928` | **`-32.3%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p50_ms` | `0.1440` | **`0.0682`** | `-0.0758` | **`-52.6%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p95_ms` | `0.3379` | **`0.0742`** | `-0.2637` | **`-78.0%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p99_ms` | `0.4570` | **`0.0760`** | `-0.3810` | **`-83.4%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `mean_ms` | `0.1608` | **`0.0687`** | `-0.0921` | **`-57.3%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `p50_ms` | `2.1373` | **`1.8934`** | `-0.2439` | **`-11.4%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `p95_ms` | `2.6824` | `2.6832` | `+0.0008` | `0.0%` |
+| `e2e_embedded_write_ms` (`n=60`) | `p99_ms` | `2.9351` | **`2.8166`** | `-0.1185` | **`-4.0%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `mean_ms` | `2.2052` | **`1.9798`** | `-0.2254` | **`-10.2%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `p50_ms` | `44.3041` | **`28.1869`** | `-16.1172` | **`-36.4%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `p95_ms` | `52.2815` | **`31.1927`** | `-21.0888` | **`-40.3%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `p99_ms` | `54.7282` | **`31.6339`** | `-23.0943` | **`-42.2%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `mean_ms` | `44.4100` | **`28.4896`** | `-15.9204` | **`-35.8%`** |
 
 ---
 

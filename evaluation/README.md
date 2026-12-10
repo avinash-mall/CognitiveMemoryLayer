@@ -223,6 +223,9 @@ Outputs are written to `evaluation/outputs/locomo_plus/locomo_plus_predictions.j
   - Official Table 1 protocol (`openai/gpt-4o` QA + `google/gemini-2.5-flash` Judge): [`results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json)
   - 100%-local zero-API-cost run (`qwen3.8-27b` QA + Judge): [`results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json)
   - Prior \$0-local-store baseline (`FEATURES__USE_LLM_ENABLED=false` at read time + `gpt-4o` QA): [`results/locomo_plus/locomo_plus_2026-11-26_cml_v3_gpt4o_gemini25flash_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-26_cml_v3_gpt4o_gemini25flash_full_2387_summary.json)
+- **Cognitive Fidelity, Quarantine, Provenance & Attestation A/B (`scripts/eval_v33_suggestions_ab.py`):**
+  - Tracks 1–5 (`v3.2` vs `v3.3`, `12/12` quality metrics at `1.0000`): [`results/v33_cognitive_fidelity_2026-12-09_ab_summary.json`](results/v33_cognitive_fidelity_2026-12-09_ab_summary.json)
+  - Round-3 Tracks 1–6 (`v3.3.0` vs `Round-3`, `22/22` quality metrics at `1.0000`, `-6.7%` to `-52.6%` p50 latency across 5 hot-path tracks): [`results/v33_round3_2026-12-10_ab_summary.json`](results/v33_round3_2026-12-10_ab_summary.json)
 
 ---
 

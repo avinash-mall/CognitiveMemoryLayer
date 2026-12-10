@@ -163,7 +163,13 @@ When installed via `pip install "cognitive-memory-layer[eval]"` outside the repo
 
 ## Embedded Deterministic Quality & Latency A/B Verification
 
-Alongside full LoCoMo-Plus server benchmarks, the repository includes [`scripts/eval_v33_suggestions_ab.py`](../../../scripts/eval_v33_suggestions_ab.py) for offline, deterministic quality and latency A/B verification over the embedded SQLite engine (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`). It benchmarks p50/p95/p99 embedded read/write latencies as well as safety & fidelity behaviors (`write_intent` dedup, `include_pending` quarantine, `propagate_tombstones`, conditional scope constraints, epistemic compaction fidelity, and `anomaly_lane` protection):
+Alongside full LoCoMo-Plus server benchmarks, the repository includes [`scripts/eval_v33_suggestions_ab.py`](../../../scripts/eval_v33_suggestions_ab.py) for offline, deterministic quality and latency A/B verification over the embedded SQLite engine (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`).
+
+In Round-3 paired evaluation ([`evaluation/results/v33_round3_2026-12-10_ab_summary.json`](../../../evaluation/results/v33_round3_2026-12-10_ab_summary.json)), `treatment_round3_r2` achieved **`22 / 22` (`1.0000`)** across all 6 quality tracks (tracks 1–5 at `1.0000` plus `+1.0000` across all 10 `track6_round3_fidelity_and_provenance` gates vs. `control_v330` at `0.0000`):
+
+- **Tracks 1–5 (`12 / 12` at `1.0000`)**: epistemic fidelity, scoped constraints, tombstone propagation, `write_intent` dedup, RPE `anomaly_lane`, eviction receipts, and `include_pending` quarantine.
+- **Track 6 Round-3 (`10 / 10` at `1.0000`)**: `audit_window_attestation_rate`, `revert_vs_resurrection_discrimination_rate`, `verification_pin_expiry_rate`, `path_enforced_constraint_gate_rate`, `silence_inference_decay_rate`, `deontic_inversion_and_hint_detection_rate`, `attempt_collision_detection_rate`, `witness_lineage_echo_discrimination_rate`, `coverage_gated_destruction_safety_rate`, and `claim_addressability_and_reconstructed_gate_rate`.
+- **Latency vs. `v3.3.0` (`control_v330`)**: `e2e_embedded_write_ms` **`-11.4%` p50** (`2.1373ms -> 1.8934ms`), `e2e_embedded_read_ms` **`-36.4%` p50** (`44.3041ms -> 28.1869ms`, `-40.3%` p95), `reranker_50_candidates_ms` **`-6.7%` p50** (`6.8622ms -> 6.4040ms`, `-45.6%` p95), `packet_builder_30_items_ms` **`-35.3%` p50** (`1.8975ms -> 1.2280ms`), and `constraint_extract_and_supersede_ms` **`-52.6%` p50** (`0.1440ms -> 0.0682ms`).
 
 ```bash
 # Record metrics from the current worktree

@@ -62,7 +62,9 @@ python scripts/run_examples.py --kind streamlit --all
 ## Notes
 
 - `read(..., fast_mode=True)` runs low-latency System-1 retrieval across both server and embedded clients.
+- `read(..., include_pending=True)` opts into returning quarantined `epistemic_state="pending"` (or `"unverified"` / `"quarantined"`) records; inspect `result.retrieval_meta["completeness_manifest"]` (`run_id`, `probe_ts`, `scope_hash`, `population_conserved`), `result.retrieval_meta["typed_constraints"]` (`mandatory` vs `advisory`), and `item.metadata["serve_status_marker"]`.
+- `write(..., metadata=...)` supports `write_intent` (`"repair" | "retry" | "reverify" | "revert" | "deliberate_revert" | "restore"`), `(logical_id, attempt_id, worker_id, outcome)`, `evidence_kind`, `verification_pin`, `actor_lineage`/`verifier_lineage`/`validator_runs`/`validator_disagreements`, `cited=True` + addressable `source_ref`, and `source_trust="untrusted_external"` identically across server and `EmbeddedCognitiveMemoryLayer`.
 - `read(..., user_timezone="America/New_York")` and `turn(..., user_timezone="America/New_York")` are demonstrated in the session-scoped example.
 - `timestamp=` on `write()`, `turn()`, and `WriteBatchTurn` plus `since=`/`until=` read filters are demonstrated in `temporal_fidelity.py`.
-- Whole-Brain v3.2 methods (`consolidate_windowed()`, `simulate()`, `feedback()`) work identically in server mode and `EmbeddedCognitiveMemoryLayer`.
+- Whole-Brain methods (`consolidate_windowed()`, `simulate()`, `feedback()`) work identically in server mode and `EmbeddedCognitiveMemoryLayer`.
 - Admin helpers require `CML_ADMIN_API_KEY`.
