@@ -184,6 +184,7 @@ class GistExtractor:
             gist_text,
             source_ids=[str(ep.id) for ep in cluster.episodes],
             source_confidences=[float(ep.confidence) for ep in cluster.episodes],
+            source_metadata=[ep.metadata or {} for ep in cluster.episodes],
             base_target_confidence=raw_conf,
             transform_type="gist_extract",
         )

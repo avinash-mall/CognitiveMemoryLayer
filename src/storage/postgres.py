@@ -1,13 +1,15 @@
 """PostgreSQL memory store with pgvector."""
 
 import hashlib
+from collections import OrderedDict
 from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, delete, func, or_, select, text, update
+from sqlalchemy import and_, case, delete, func, or_, select, text, update
 from sqlalchemy.orm import defer
 
+from ..consolidation.epistemic_fidelity import normalize_write_provenance_metadata
 from ..core.enums import MemorySource, MemoryStatus, MemoryType
 from ..core.schemas import EntityMention, MemoryRecord, MemoryRecordCreate, Provenance, Relation
 from ..utils.logging_config import get_logger
@@ -86,29 +88,46 @@ class PostgresMemoryStore(MemoryStoreBase):
 
     def __init__(self, session_factory: Any) -> None:
         self.session_factory = session_factory
+        self._retired_hashes: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+
+    def _record_retired_hash(
+        self, tenant_id: str, content_hash: str | None, retired_id: str, status: str
+    ) -> None:
+        if not tenant_id or not content_hash:
+            return
+        k = (tenant_id, content_hash)
+        self._retired_hashes.pop(k, None)
+        self._retired_hashes[k] = (retired_id, status)
+        if len(self._retired_hashes) > 4096:
+            self._retired_hashes.popitem(last=False)
 
     async def upsert(self, record: MemoryRecordCreate) -> MemoryRecord:
-        meta_dict = dict(record.metadata or {})
+        meta_dict = normalize_write_provenance_metadata(dict(record.metadata or {}))
         write_intent = (
             str(meta_dict.get("write_intent") or meta_dict.get("intent") or "").strip().lower()
         )
         ns = str(record.namespace or "").strip()
         actor = str(record.agent_id or meta_dict.get("actor") or "").strip()
+        logical_id = str(meta_dict.get("logical_id") or "").strip()
+        attempt_id = str(meta_dict.get("attempt_id") or "").strip()
         base_hash = self._hash_content(record.text, record.tenant_id)
         content_hash = (
             base_hash
-            if (not write_intent and not ns)
+            if (not write_intent and not ns and not logical_id and not attempt_id)
             else self._hash_content(
                 record.text,
                 record.tenant_id,
                 namespace=ns,
                 write_intent=write_intent,
                 actor=actor,
+                logical_id=logical_id,
+                attempt_id=attempt_id,
             )
         )
         async with self.session_factory() as session:
-            # Single SELECT with OR clause — avoids a second round-trip vs the old
-            # sequential key-lookup + hash-lookup pattern (BUG-06 fix preserved).
+            # Single SELECT prioritizing active rows, while still detecting retired matches
+            # for swap-time resurrection quarantine (#82).
+            status_prio = case((MemoryRecordModel.status == MemoryStatus.ACTIVE.value, 0), else_=1)
             existing_record = None
             if record.key:
                 existing_result = await session.execute(
@@ -116,30 +135,32 @@ class PostgresMemoryStore(MemoryStoreBase):
                     .where(
                         and_(
                             MemoryRecordModel.tenant_id == record.tenant_id,
-                            MemoryRecordModel.status == MemoryStatus.ACTIVE.value,
                             or_(
                                 MemoryRecordModel.key == record.key,
                                 MemoryRecordModel.content_hash == content_hash,
                             ),
                         )
                     )
+                    .order_by(status_prio, MemoryRecordModel.written_at.desc())
                     .limit(1)
                 )
                 existing_record = existing_result.scalar_one_or_none()
             else:
                 existing_hash = await session.execute(
-                    select(MemoryRecordModel).where(
+                    select(MemoryRecordModel)
+                    .where(
                         and_(
                             MemoryRecordModel.tenant_id == record.tenant_id,
                             MemoryRecordModel.content_hash == content_hash,
-                            MemoryRecordModel.status == MemoryStatus.ACTIVE.value,
                         )
                     )
+                    .order_by(status_prio, MemoryRecordModel.written_at.desc())
+                    .limit(1)
                 )
                 existing_record = existing_hash.scalar_one_or_none()
 
-            if existing_record:
-                # Update existing record
+            if existing_record and existing_record.status == MemoryStatus.ACTIVE.value:
+                # Update existing active record
                 existing_record.access_count += 1
                 existing_record.last_accessed_at = _naive_utc(datetime.now(UTC))
                 existing_record.confidence = max(existing_record.confidence, record.confidence)
@@ -158,6 +179,29 @@ class PostgresMemoryStore(MemoryStoreBase):
 
                 await session.commit()
                 return cast("MemoryRecord", self._to_schema(existing_record))
+
+            retired_match: tuple[str, str] | None = None
+            if existing_record and existing_record.status != MemoryStatus.ACTIVE.value:
+                retired_match = (str(existing_record.id), str(existing_record.status))
+            elif existing_record is None:
+                retired_match = self._retired_hashes.get(
+                    (record.tenant_id, content_hash)
+                ) or self._retired_hashes.get((record.tenant_id, base_hash))
+            if (
+                retired_match is not None
+                and not write_intent
+                and not meta_dict.get("allow_resurrect")
+            ):
+                meta_dict["epistemic_state"] = "quarantined"
+                meta_dict["resurrection_detected"] = True
+                meta_dict["swap_clause"] = {
+                    "intent_tag": "none",
+                    "transition": "resurrection_quarantined",
+                    "prior_retired_id": retired_match[0],
+                    "prior_retired_status": retired_match[1],
+                    "actor": actor,
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
 
             new_id = uuid4()
             eff_supersedes_id = record.supersedes_id
@@ -187,6 +231,54 @@ class PostgresMemoryStore(MemoryStoreBase):
                     meta_dict["write_intent"] = write_intent
                     if write_intent == "repair" and eff_supersedes_id is None:
                         eff_supersedes_id = prior_id
+            elif write_intent in {"revert", "deliberate_revert", "restore"}:
+                norm_text = record.text.lower().strip()
+                retired_first = case(
+                    (MemoryRecordModel.status != MemoryStatus.ACTIVE.value, 0), else_=1
+                )
+                prior_rev_res = await session.execute(
+                    select(MemoryRecordModel.id, MemoryRecordModel.status)
+                    .where(
+                        and_(
+                            MemoryRecordModel.tenant_id == record.tenant_id,
+                            or_(
+                                MemoryRecordModel.content_hash == base_hash,
+                                func.lower(func.trim(MemoryRecordModel.text)) == norm_text,
+                            ),
+                        )
+                    )
+                    .order_by(
+                        retired_first,
+                        MemoryRecordModel.written_at.desc(),
+                        MemoryRecordModel.timestamp.desc(),
+                    )
+                    .limit(1)
+                )
+                prior_rev_row = prior_rev_res.first()
+                mem_retired = self._retired_hashes.get((record.tenant_id, base_hash))
+                if prior_rev_row:
+                    prior_rev_id_str = str(prior_rev_row[0])
+                    prior_rev_status = str(prior_rev_row[1])
+                elif mem_retired is not None:
+                    prior_rev_id_str, prior_rev_status = mem_retired
+                else:
+                    prior_rev_id_str, prior_rev_status = "", ""
+                self._retired_hashes.pop((record.tenant_id, base_hash), None)
+                self._retired_hashes.pop((record.tenant_id, content_hash), None)
+                meta_dict["write_intent"] = write_intent
+                if prior_rev_id_str and prior_rev_id_str != str(new_id):
+                    meta_dict["prior_episode_id"] = prior_rev_id_str
+                if meta_dict.get("epistemic_state") == "quarantined":
+                    meta_dict.pop("epistemic_state", None)
+                meta_dict["swap_clause"] = {
+                    "intent_tag": write_intent,
+                    "transition": "deliberate_revert",
+                    "prior_retired_id": prior_rev_id_str,
+                    "prior_retired_status": prior_rev_status,
+                    "actor": actor,
+                    "reason": str(meta_dict.get("swap_reason") or meta_dict.get("reason") or ""),
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
 
             ts = _naive_utc(record.timestamp or datetime.now(UTC))
             now_naive = _naive_utc(datetime.now(UTC))
@@ -267,15 +359,35 @@ class PostgresMemoryStore(MemoryStoreBase):
     async def delete(self, record_id: UUID, hard: bool = False) -> bool:
         async with self.session_factory() as session:
             if hard:
-                r = await session.execute(
-                    delete(MemoryRecordModel).where(MemoryRecordModel.id == record_id)
-                )
-            else:
-                r = await session.execute(
-                    update(MemoryRecordModel)
+                r_del = await session.execute(
+                    delete(MemoryRecordModel)
                     .where(MemoryRecordModel.id == record_id)
-                    .values(status=MemoryStatus.DELETED.value)
+                    .returning(
+                        MemoryRecordModel.tenant_id,
+                        MemoryRecordModel.content_hash,
+                        MemoryRecordModel.text,
+                    )
                 )
+                del_rows = r_del.fetchall()
+                for t_id, c_hash, r_txt in del_rows:
+                    t_str = str(t_id or "")
+                    self._record_retired_hash(
+                        t_str, str(c_hash or ""), str(record_id), MemoryStatus.DELETED.value
+                    )
+                    if r_txt:
+                        self._record_retired_hash(
+                            t_str,
+                            self._hash_content(str(r_txt), t_str),
+                            str(record_id),
+                            MemoryStatus.DELETED.value,
+                        )
+                await session.commit()
+                return len(del_rows) > 0
+            r = await session.execute(
+                update(MemoryRecordModel)
+                .where(MemoryRecordModel.id == record_id)
+                .values(status=MemoryStatus.DELETED.value)
+            )
             await session.commit()
             return r.rowcount > 0
 
@@ -1086,15 +1198,22 @@ class PostgresMemoryStore(MemoryStoreBase):
         namespace: str | None = None,
         write_intent: str | None = None,
         actor: str | None = None,
+        logical_id: str | None = None,
+        attempt_id: str | None = None,
     ) -> str:
         normalized_text = text.lower().strip()
         ns = str(namespace or "").strip()
         intent = str(write_intent or "").strip().lower()
-        if not intent and not ns:
+        lid = str(logical_id or "").strip()
+        aid = str(attempt_id or "").strip()
+        if not intent and not ns and not lid and not aid:
             content = f"{tenant_id}:{normalized_text}"
         else:
             act = str(actor or "").strip()
-            content = f"{tenant_id}|{ns}|{intent}|{act}:{normalized_text}"
+            if lid or aid:
+                content = f"{tenant_id}|{ns}|{intent}|{act}|{lid}|{aid}:{normalized_text}"
+            else:
+                content = f"{tenant_id}|{ns}|{intent}|{act}:{normalized_text}"
         return hashlib.sha256(content.encode()).hexdigest()
 
     def _to_schema(self, model: MemoryRecordModel | None) -> MemoryRecord | None:

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import math
+from collections import OrderedDict
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -16,6 +17,7 @@ try:
         MemoryStatus,
         MemoryType,
     )
+    from src.consolidation.epistemic_fidelity import normalize_write_provenance_metadata
     from src.core.schemas import (
         EntityMention,
         MemoryRecord,
@@ -50,6 +52,18 @@ class SQLiteMemoryStore(MemoryStoreBase):
         self.db_path = db_path
         self._db: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        self._retired_hashes: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+
+    def _record_retired_hash(
+        self, tenant_id: str, content_hash: str | None, retired_id: str, status: str
+    ) -> None:
+        if not tenant_id or not content_hash:
+            return
+        k = (tenant_id, content_hash)
+        self._retired_hashes.pop(k, None)
+        self._retired_hashes[k] = (retired_id, status)
+        if len(self._retired_hashes) > 4096:
+            self._retired_hashes.popitem(last=False)
 
     async def initialize(self) -> None:
         """Create tables and indexes."""
@@ -259,15 +273,22 @@ class SQLiteMemoryStore(MemoryStoreBase):
         namespace: str | None = None,
         write_intent: str | None = None,
         actor: str | None = None,
+        logical_id: str | None = None,
+        attempt_id: str | None = None,
     ) -> str:
         normalized_text = text.lower().strip()
         ns = str(namespace or "").strip()
         intent = str(write_intent or "").strip().lower()
-        if not intent and not ns:
+        lid = str(logical_id or "").strip()
+        aid = str(attempt_id or "").strip()
+        if not intent and not ns and not lid and not aid:
             content = f"{tenant_id}:{normalized_text}"
         else:
             act = str(actor or "").strip()
-            content = f"{tenant_id}|{ns}|{intent}|{act}:{normalized_text}"
+            if lid or aid:
+                content = f"{tenant_id}|{ns}|{intent}|{act}|{lid}|{aid}:{normalized_text}"
+            else:
+                content = f"{tenant_id}|{ns}|{intent}|{act}:{normalized_text}"
         return hashlib.sha256(content.encode()).hexdigest()
 
     def _dt_iso(self, dt: datetime | None) -> str | None:
@@ -343,22 +364,26 @@ class SQLiteMemoryStore(MemoryStoreBase):
         return query, params
 
     async def upsert(self, record: MemoryRecordCreate) -> MemoryRecord:
-        meta_dict = dict(record.metadata or {})
+        meta_dict = normalize_write_provenance_metadata(dict(record.metadata or {}))
         write_intent = (
             str(meta_dict.get("write_intent") or meta_dict.get("intent") or "").strip().lower()
         )
         ns = str(record.namespace or "").strip()
         actor = str(record.agent_id or meta_dict.get("actor") or "").strip()
+        logical_id = str(meta_dict.get("logical_id") or "").strip()
+        attempt_id = str(meta_dict.get("attempt_id") or "").strip()
         base_hash = self._hash_content(record.text, record.tenant_id)
         content_hash = (
             base_hash
-            if (not write_intent and not ns)
+            if (not write_intent and not ns and not logical_id and not attempt_id)
             else self._hash_content(
                 record.text,
                 record.tenant_id,
                 namespace=ns,
                 write_intent=write_intent,
                 actor=actor,
+                logical_id=logical_id,
+                attempt_id=attempt_id,
             )
         )
         if self._db is None:
@@ -382,17 +407,27 @@ class SQLiteMemoryStore(MemoryStoreBase):
             row = None
             if record.key:
                 async with self._db.execute(
-                    "SELECT id FROM memories WHERE tenant_id = ? AND status = ? AND (key = ? OR content_hash = ?) LIMIT 1",
-                    (record.tenant_id, MemoryStatus.ACTIVE.value, record.key, content_hash),
+                    """
+                    SELECT id, status FROM memories
+                    WHERE tenant_id = ? AND (key = ? OR content_hash = ?)
+                    ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, written_at DESC
+                    LIMIT 1
+                    """,
+                    (record.tenant_id, record.key, content_hash),
                 ) as cur_k:
                     row = await cur_k.fetchone()
             else:
                 async with self._db.execute(
-                    "SELECT id FROM memories WHERE tenant_id = ? AND content_hash = ? AND status = ? LIMIT 1",
-                    (record.tenant_id, content_hash, MemoryStatus.ACTIVE.value),
+                    """
+                    SELECT id, status FROM memories
+                    WHERE tenant_id = ? AND content_hash = ?
+                    ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, written_at DESC
+                    LIMIT 1
+                    """,
+                    (record.tenant_id, content_hash),
                 ) as cursor:
                     row = await cursor.fetchone()
-            if row is not None:
+            if row is not None and str(row[1]) == MemoryStatus.ACTIVE.value:
                 existing_id = UUID(row[0])
                 await self._db.execute(
                     """
@@ -434,6 +469,29 @@ class SQLiteMemoryStore(MemoryStoreBase):
                 await self._db.commit()
                 target_id = existing_id
             else:
+                retired_match: tuple[str, str] | None = None
+                if row is not None and str(row[1]) != MemoryStatus.ACTIVE.value:
+                    retired_match = (str(row[0]), str(row[1]))
+                elif row is None:
+                    retired_match = self._retired_hashes.get(
+                        (record.tenant_id, content_hash)
+                    ) or self._retired_hashes.get((record.tenant_id, base_hash))
+                if (
+                    retired_match is not None
+                    and not write_intent
+                    and not meta_dict.get("allow_resurrect")
+                ):
+                    meta_dict["epistemic_state"] = "quarantined"
+                    meta_dict["resurrection_detected"] = True
+                    meta_dict["swap_clause"] = {
+                        "intent_tag": "none",
+                        "transition": "resurrection_quarantined",
+                        "prior_retired_id": retired_match[0],
+                        "prior_retired_status": retired_match[1],
+                        "actor": actor,
+                        "timestamp": now.isoformat(),
+                    }
+
                 record_id = uuid4()
                 if write_intent in {"repair", "retry", "reverify", "backfill"}:
                     norm_text = record.text.lower().strip()
@@ -454,6 +512,45 @@ class SQLiteMemoryStore(MemoryStoreBase):
                         meta_dict["write_intent"] = write_intent
                         if write_intent == "repair" and not sup_id_str:
                             sup_id_str = prior_id
+                elif write_intent in {"revert", "deliberate_revert", "restore"}:
+                    norm_text = record.text.lower().strip()
+                    async with self._db.execute(
+                        """
+                        SELECT id, status FROM memories
+                        WHERE tenant_id = ?
+                          AND (content_hash = ? OR lower(trim(text)) = ?)
+                        ORDER BY CASE WHEN status != ? THEN 0 ELSE 1 END, written_at DESC, timestamp DESC
+                        LIMIT 1
+                        """,
+                        (record.tenant_id, base_hash, norm_text, MemoryStatus.ACTIVE.value),
+                    ) as prior_rev_cur:
+                        prior_rev_row = await prior_rev_cur.fetchone()
+                    mem_retired = self._retired_hashes.get((record.tenant_id, base_hash))
+                    if prior_rev_row is not None:
+                        prior_rev_id = str(prior_rev_row[0])
+                        prior_rev_status = str(prior_rev_row[1])
+                    elif mem_retired is not None:
+                        prior_rev_id, prior_rev_status = mem_retired
+                    else:
+                        prior_rev_id, prior_rev_status = "", ""
+                    self._retired_hashes.pop((record.tenant_id, base_hash), None)
+                    self._retired_hashes.pop((record.tenant_id, content_hash), None)
+                    meta_dict["write_intent"] = write_intent
+                    if prior_rev_id and prior_rev_id != str(record_id):
+                        meta_dict["prior_episode_id"] = prior_rev_id
+                    if meta_dict.get("epistemic_state") == "quarantined":
+                        meta_dict.pop("epistemic_state", None)
+                    meta_dict["swap_clause"] = {
+                        "intent_tag": write_intent,
+                        "transition": "deliberate_revert",
+                        "prior_retired_id": prior_rev_id,
+                        "prior_retired_status": prior_rev_status,
+                        "actor": actor,
+                        "reason": str(
+                            meta_dict.get("swap_reason") or meta_dict.get("reason") or ""
+                        ),
+                        "timestamp": now.isoformat(),
+                    }
                 await self._db.execute(
                     """
                     INSERT INTO memories (
@@ -569,7 +666,26 @@ class SQLiteMemoryStore(MemoryStoreBase):
             await self.initialize()
         assert self._db is not None
         if hard:
+            async with self._db.execute(
+                "SELECT tenant_id, content_hash, text FROM memories WHERE id = ?",
+                (str(record_id),),
+            ) as pre_cur:
+                pre_row = await pre_cur.fetchone()
             cursor = await self._db.execute("DELETE FROM memories WHERE id = ?", (str(record_id),))
+            if pre_row is not None and cursor.rowcount and cursor.rowcount > 0:
+                t_id, c_hash, r_txt = (
+                    str(pre_row[0] or ""),
+                    str(pre_row[1] or ""),
+                    str(pre_row[2] or ""),
+                )
+                self._record_retired_hash(t_id, c_hash, str(record_id), MemoryStatus.DELETED.value)
+                if r_txt:
+                    self._record_retired_hash(
+                        t_id,
+                        self._hash_content(r_txt, t_id),
+                        str(record_id),
+                        MemoryStatus.DELETED.value,
+                    )
         else:
             cursor = await self._db.execute(
                 "UPDATE memories SET status = ? WHERE id = ?",

@@ -1,10 +1,12 @@
 """Main memory retriever facade."""
 
 import asyncio
+import hashlib
 import inspect
 import re
 from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 from ..core.config import get_settings
 from ..core.schemas import MemoryPacket, RetrievedMemory
@@ -15,7 +17,12 @@ from ..utils.logging_config import get_logger
 from .augmenters import RetrievalAugmentersMixin
 from .classifier import QueryClassifier
 from .explain import RetrievalExplainMixin
-from .packet_builder import MemoryPacketBuilder, _get_epistemic_state, _is_quarantined
+from .packet_builder import (
+    MemoryPacketBuilder,
+    _get_epistemic_state,
+    _is_quarantined,
+    extract_typed_constraints,
+)
 from .planner import RetrievalPlanner, RetrievalSource, RetrievalStep
 from .reranker import MemoryReranker, RerankerConfig
 from .retriever import HybridRetriever
@@ -177,6 +184,8 @@ def _build_completeness_manifest(
     tombstones_hidden: int,
     effective_include_pending: bool,
     rendered_memories: list[RetrievedMemory],
+    tenant_id: str = "",
+    query: str = "",
 ) -> dict[str, Any]:
     """Build serve-path completeness and population-conservation manifest."""
     dropped_count = max(0, active_count - injected_count)
@@ -184,6 +193,7 @@ def _build_completeness_manifest(
     pending_rendered = (
         sum(1 for m in rendered_memories if _is_quarantined(m)) if effective_include_pending else 0
     )
+    scope_sig = f"{tenant_id}|{query}|{effective_include_pending}|{total_raw_candidates}"
     return {
         "candidates_considered": total_raw_candidates,
         "count_rendered": injected_count,
@@ -199,7 +209,69 @@ def _build_completeness_manifest(
             total_raw_candidates
             == injected_count + pending_excluded + tombstones_hidden + dropped_count
         ),
+        "run_id": uuid4().hex[:12],
+        "probe_ts": datetime.now(UTC).isoformat(),
+        "scope_hash": hashlib.sha256(scope_sig.encode("utf-8")).hexdigest()[:16],
     }
+
+
+def _stamp_in_batch_addressability(candidates: list[RetrievedMemory]) -> None:
+    """Detect stale_witness against in-batch retrieved episodes without extra IO."""
+    if not candidates:
+        return
+    has_pointers = any(
+        isinstance(getattr(getattr(m, "record", None), "metadata", None), dict)
+        and (
+            "claim_pointers" in (m.record.metadata or {})
+            or "source_content_hashes" in (m.record.metadata or {})
+        )
+        for m in candidates
+    )
+    if not has_pointers:
+        return
+
+    text_by_id: dict[str, str] = {
+        str(m.record.id): str(getattr(m.record, "text", "") or "")
+        for m in candidates
+        if getattr(m, "record", None) is not None
+    }
+    for m in candidates:
+        rec = getattr(m, "record", None)
+        if rec is None:
+            continue
+        meta = getattr(rec, "metadata", None)
+        if not isinstance(meta, dict):
+            continue
+        pointer_pairs: list[tuple[str, str]] = []
+        src_hashes = meta.get("source_content_hashes")
+        if isinstance(src_hashes, dict):
+            for ep_id, h_val in src_hashes.items():
+                if ep_id and h_val:
+                    pointer_pairs.append((str(ep_id), str(h_val)))
+        claim_ptrs = meta.get("claim_pointers")
+        if isinstance(claim_ptrs, dict):
+            for ep_id, h_val in claim_ptrs.items():
+                if ep_id and h_val:
+                    pointer_pairs.append((str(ep_id), str(h_val)))
+        elif isinstance(claim_ptrs, list):
+            for ptr in claim_ptrs:
+                if isinstance(ptr, dict):
+                    ep_id = ptr.get("episode_id") or ptr.get("source_id") or ptr.get("id")
+                    h_val = ptr.get("content_hash") or ptr.get("hash") or ptr.get("sha256")
+                    if ep_id and h_val:
+                        pointer_pairs.append((str(ep_id), str(h_val)))
+        if not pointer_pairs:
+            continue
+        for ep_id, pinned_hash in pointer_pairs:
+            if ep_id in text_by_id:
+                actual_hash = hashlib.sha256(text_by_id[ep_id].strip().encode("utf-8")).hexdigest()[
+                    :16
+                ]
+                if actual_hash != pinned_hash[:16]:
+                    meta_copy = dict(meta)
+                    meta_copy["addressability_status"] = "stale_witness"
+                    rec.metadata = meta_copy
+                    break
 
 
 def drop_graph_results(memories: list[RetrievedMemory], *, enabled: bool) -> list[RetrievedMemory]:
@@ -976,6 +1048,8 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 active_candidates = list(non_tombstone_results)
                 raw_results = active_candidates
 
+            _stamp_in_batch_addressability(raw_results)
+
             # Rerank a wider pool so Neocortical facts/constraints never starve Hippocampal episodes,
             # modulated by LC-NE recommended_candidate_pool, then run Stage-2 Judged Delivery.
             neuro_pool = int(neuro_dict.get("candidate_pool") or 45)
@@ -1523,7 +1597,10 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     tombstones_hidden=tombstones_hidden,
                     effective_include_pending=effective_include_pending,
                     rendered_memories=packet.all_memories,
+                    tenant_id=tenant_id,
+                    query=query,
                 )
+                retrieval_meta["typed_constraints"] = extract_typed_constraints(packet)
                 packet.retrieval_meta = retrieval_meta
                 packet.sufficiency = sufficiency
                 if packet.all_memories and getattr(
@@ -1554,6 +1631,8 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 tombstones_hidden=tombstones_hidden,
                 effective_include_pending=effective_include_pending,
                 rendered_memories=reranked,
+                tenant_id=tenant_id,
+                query=query,
             )
             fallback_packet = MemoryPacket(
                 query=query,
@@ -1561,6 +1640,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 retrieval_meta=retrieval_meta,
                 sufficiency=sufficiency,
             )
+            retrieval_meta["typed_constraints"] = extract_typed_constraints(fallback_packet)
             if quarantined_candidates:
                 for q_mem in quarantined_candidates[:3]:
                     q_state = _get_epistemic_state(q_mem)

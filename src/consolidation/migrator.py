@@ -114,8 +114,14 @@ class ConsolidationMigrator:
             "confidence": gist.confidence,
             "evidence_ids": gist.supporting_episode_ids,
         }
-        if (getattr(gist, "fidelity_meta", None) or {}).get("advisory_only"):
-            kwargs["context_tags"] = ["epistemic:advisory_only"]
+        fmeta = getattr(gist, "fidelity_meta", None) or {}
+        tags: list[str] = []
+        if fmeta.get("advisory_only"):
+            tags.append("epistemic:advisory_only")
+        if fmeta.get("provenance_kind") == "reconstructed":
+            tags.append("epistemic:reconstructed")
+        if tags:
+            kwargs["context_tags"] = tags
         await self.semantic.store_fact(**kwargs)
         return key
 

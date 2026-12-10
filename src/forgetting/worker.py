@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 from ..core.enums import MemoryStatus
@@ -67,6 +68,7 @@ class ForgettingWorker:
         user_id: str,
         max_memories: int = 5000,
         dry_run: bool = False,
+        coverage_attestation: dict[str, Any] | None = None,
     ) -> ForgettingReport:
         """Run forgetting process for a user."""
         started = datetime.now(UTC)
@@ -110,7 +112,11 @@ class ForgettingWorker:
         )
         operations.extend(dup_operations)
 
-        result = await self.executor.execute(operations, dry_run=dry_run)
+        result = await self.executor.execute(
+            operations,
+            dry_run=dry_run,
+            coverage_attestation=coverage_attestation,
+        )
         completed = datetime.now(UTC)
 
         return ForgettingReport(

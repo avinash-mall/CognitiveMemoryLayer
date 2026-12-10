@@ -194,6 +194,61 @@ _GENERIC_DEONTIC_AUXILIARIES: frozenset[str] = frozenset(
 _STRONG_DEONTIC_MARKERS: frozenset[str] = (
     _NEGATION_TOKENS | _HOLD_DEONTIC_TOKENS | frozenset({"must", "required", "mandatory", "shall"})
 )
+_INVERSION_EXCLUDE_TOKENS: frozenset[str] = (
+    _GENERIC_DEONTIC_AUXILIARIES
+    | _NEGATION_TOKENS
+    | _HOLD_DEONTIC_TOKENS
+    | frozenset({"before", "after", "until", "unless", "directly"})
+)
+_VAGUE_HINT_TOKENS: frozenset[str] = frozenset(
+    {
+        "avoid",
+        "soon",
+        "periodically",
+        "briefly",
+        "careful",
+        "carefully",
+        "occasionally",
+        "generally",
+        "try",
+    }
+)
+_TEMPORAL_UNIT_TOKENS: frozenset[str] = frozenset(
+    {
+        "utc",
+        "gmt",
+        "days",
+        "day",
+        "hours",
+        "hour",
+        "minutes",
+        "minute",
+        "seconds",
+        "second",
+        "requests",
+        "request",
+        "friday",
+        "fridays",
+        "monday",
+        "mondays",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "saturday",
+        "sunday",
+    }
+)
+_URI_REF_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$")
+_PATH_REF_RE = re.compile(r"^(?:/|\./|\.\./)\S+$")
+_TYPED_ID_REF_RE = re.compile(r"^(?:sha256:|urn:|uuid:|msg:|doc:|ep:|fact:)\S+$", re.IGNORECASE)
+_UUID_REF_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_HEX_HASH_REF_RE = re.compile(r"^[0-9a-fA-F]{12,}$")
+_COMPLETED_OUTCOMES: frozenset[str] = frozenset({"succeeded", "completed", "success", "done"})
+_CANCELLED_OUTCOMES: frozenset[str] = frozenset(
+    {"cancelled", "canceled", "rolled_back", "rollback", "aborted"}
+)
 
 # Ordered highest-precedence deontic modality first so e.g. "must not" -> prohibition
 _PROHIBITION_RE = re.compile(
@@ -327,6 +382,7 @@ def evaluate_compaction_fidelity(
     *,
     source_ids: list[str] | None = None,
     source_confidences: list[float] | None = None,
+    source_metadata: list[dict[str, Any]] | None = None,
     base_target_confidence: float = 0.8,
     transform_type: str = "consolidate",
     generation: int = 1,
@@ -343,6 +399,7 @@ def evaluate_compaction_fidelity(
     source_modalities: list[str] = []
     strong_source_clauses: list[str] = []
     seen_strong_clauses: set[str] = set()
+    source_clause_tokens: list[tuple[str, set[str]]] = []
 
     for src in clean_sources:
         src_tokens |= _tokenize(src)
@@ -351,6 +408,7 @@ def evaluate_compaction_fidelity(
         src_q_cues |= _extract_open_question_cues(src)
         if src.strip():
             source_modalities.append(classify_deontic_modality(src))
+        source_clause_tokens.append((src, _tokenize(src)))
         for raw_clause in _CLAUSE_SPLIT_RE.split(src):
             clause = raw_clause.strip()
             if not clause:
@@ -366,8 +424,16 @@ def evaluate_compaction_fidelity(
     tgt_num_literals = {
         _normalize_numeric_literal(raw) for raw in _NUMERIC_LITERAL_RE.findall(tgt_str)
     }
+    tgt_num_literals_all = _extract_numeric_literals(tgt_str)
     tgt_q_cues = _extract_open_question_cues(tgt_str)
     target_modality = classify_deontic_modality(tgt_str)
+    tgt_clause_info: list[tuple[str, str, set[str]]] = []
+    for raw_tc in _CLAUSE_SPLIT_RE.split(tgt_str):
+        tc = raw_tc.strip()
+        if tc:
+            tgt_clause_info.append((tc, classify_deontic_modality(tc), _tokenize(tc)))
+    if not tgt_clause_info and tgt_str.strip():
+        tgt_clause_info.append((tgt_str.strip(), target_modality, tgt_tokens))
 
     dropped_tokens = src_tokens - tgt_tokens
     dropped_negations = len(dropped_tokens & _NEGATION_TOKENS)
@@ -426,6 +492,96 @@ def evaluate_compaction_fidelity(
         target_modality in _WEAK_MODALITIES
     )
 
+    # Deontic constraint ledger: modality inversions & hint degradations (#88 + #86)
+    modality_inversions = 0
+    hint_degradations = 0
+    total_deontic_clauses = 0
+    intact_deontic_clauses = 0
+    force_preserve_clauses: set[str] = set()
+    deontic_audit_mods = {"prohibition", "hold", "obligation", "permission"}
+
+    for src in clean_sources:
+        for raw_clause in _CLAUSE_SPLIT_RE.split(src):
+            clause = raw_clause.strip()
+            if not clause:
+                continue
+            mod = classify_deontic_modality(clause)
+            if mod not in deontic_audit_mods:
+                continue
+            total_deontic_clauses += 1
+            c_tokens = _tokenize(clause)
+            content_tokens = {w for w in c_tokens if len(w) >= 4} - _INVERSION_EXCLUDE_TOKENS
+            inverted_this = False
+            degraded_this = False
+
+            if mod in {"prohibition", "hold"} and content_tokens:
+                for _tc_str, tc_mod, tc_toks in tgt_clause_info:
+                    shared = len(content_tokens & tc_toks)
+                    matched_topic = (
+                        shared >= 1
+                        if len(content_tokens) <= 2
+                        else (shared / len(content_tokens)) >= 0.4
+                    )
+                    if (
+                        matched_topic
+                        and tc_mod not in {"prohibition", "hold"}
+                        and not (tc_toks & _NEGATION_TOKENS)
+                        and not (tc_toks & _HOLD_DEONTIC_TOKENS)
+                    ):
+                        inverted_this = True
+                        break
+
+            if mod in _STRONG_MODALITIES and content_tokens:
+                c_nums = _extract_numeric_literals(clause)
+                c_digits = _extract_digit_tokens(clause)
+                c_exit = bool(_EXIT_CONDITION_RE.search(clause))
+                c_temporal = c_tokens & _TEMPORAL_UNIT_TOKENS
+                has_anchors = bool(c_nums or c_digits or c_exit or c_temporal)
+                if has_anchors and (len(content_tokens & tgt_tokens) / len(content_tokens)) >= 0.25:
+                    dropped_anchor = (
+                        (bool(c_nums) and not (c_nums <= tgt_num_literals_all))
+                        or (bool(c_digits) and not (c_digits <= tgt_digits))
+                        or (c_exit and _count_dropped_exit_conditions([clause], tgt_tokens) > 0)
+                        or (bool(c_temporal) and not (c_temporal <= tgt_tokens))
+                    )
+                    softened_to_hint = (target_modality not in _STRONG_MODALITIES) or bool(
+                        tgt_tokens & _VAGUE_HINT_TOKENS
+                    )
+                    if dropped_anchor or (softened_to_hint and not inverted_this):
+                        degraded_this = True
+
+            if inverted_this:
+                modality_inversions += 1
+                force_preserve_clauses.add(clause.lower())
+            if degraded_this:
+                hint_degradations += 1
+                force_preserve_clauses.add(clause.lower())
+
+            is_intact = (
+                not inverted_this
+                and not degraded_this
+                and clause.lower() not in unsustained_strong_clauses
+                and (mod not in _STRONG_MODALITIES or target_modality in _STRONG_MODALITIES)
+            )
+            if is_intact:
+                intact_deontic_clauses += 1
+
+    constraint_survival_rate = (
+        round(intact_deontic_clauses / total_deontic_clauses, 4)
+        if total_deontic_clauses > 0
+        else 1.0
+    )
+
+    # Reconstructed provenance copy-forward (#90)
+    is_reconstructed_provenance = any(
+        isinstance(sm, dict)
+        and (
+            sm.get("provenance_kind") == "reconstructed"
+            or sm.get("refill_source") == "inferred_rebuild"
+        )
+        for sm in (source_metadata or [])
+    )
+
     advisory_only = (
         dropped_negations > 0
         or dropped_deontic_holds > 0
@@ -436,6 +592,9 @@ def evaluate_compaction_fidelity(
         or modality_drift
         or priority_drift
         or minted_numbers > 0
+        or modality_inversions > 0
+        or hint_degradations > 0
+        or is_reconstructed_provenance
     )
 
     max_src = max(source_confidences) if source_confidences else base_target_confidence
@@ -454,7 +613,9 @@ def evaluate_compaction_fidelity(
         + 0.10 * bool(dropped_dissent)
         + 0.10 * bool(minted_numbers)
         + 0.08 * bool(dropped_hedges)
-        + 0.05 * bool(dropped_open_questions),
+        + 0.05 * bool(dropped_open_questions)
+        + 0.18 * bool(modality_inversions)
+        + 0.12 * bool(hint_degradations),
     )
     confidence_ceiling = round(
         max(
@@ -517,15 +678,17 @@ def evaluate_compaction_fidelity(
                 _extract_open_question_cues(clause) - tgt_q_cues
             )
             overlap_ratio = len(clause_tokens & tgt_tokens) / len(clause_tokens)
+            forced_preserve = clause_lower in force_preserve_clauses
             if (
-                epistemic_missing
+                forced_preserve
+                or epistemic_missing
                 or exit_missing
                 or q_missing
                 or overlap_ratio < 0.65
                 or clause_lower in unsustained_strong_clauses
             ):
                 seen_clauses.add(clause_lower)
-                candidates.append((span_prio, clause, span_mod))
+                candidates.append((0 if forced_preserve else span_prio, clause, span_mod))
 
     candidates.sort(key=lambda item: item[0])
 
@@ -553,8 +716,17 @@ def evaluate_compaction_fidelity(
     drift_polarities: list[str] = []
     if (dropped_hedges + dropped_numbers + dropped_negations) > 0:
         drift_polarities.append("COMPRESSED")
-    if modality_drift or dropped_deontic_holds > 0 or dropped_exit_conditions > 0:
-        drift_polarities.append("SOFTENED")
+    if (
+        modality_drift
+        or dropped_deontic_holds > 0
+        or dropped_exit_conditions > 0
+        or hint_degradations > 0
+    ):
+        if "SOFTENED" not in drift_polarities:
+            drift_polarities.append("SOFTENED")
+    if modality_inversions > 0:
+        if "INVERTED" not in drift_polarities:
+            drift_polarities.append("INVERTED")
     if base_target_confidence > max_src + 0.02 or minted_numbers > 0:
         if "INFLATED" not in drift_polarities:
             drift_polarities.append("INFLATED")
@@ -572,6 +744,9 @@ def evaluate_compaction_fidelity(
         "dropped_dissent": dropped_dissent,
         "dropped_constraint_tensions": dropped_constraint_tensions,
         "minted_numbers": minted_numbers,
+        "modality_inversions": modality_inversions,
+        "hint_degradations": hint_degradations,
+        "constraint_survival_rate": constraint_survival_rate,
         "modality_drift": modality_drift,
         "priority_drift": priority_drift,
         "silently_resolved": silently_resolved,
@@ -580,6 +755,48 @@ def evaluate_compaction_fidelity(
         "target_modality": target_modality,
         "over_pinning_capped": over_pinning_capped,
     }
+
+    # Per-claim addressability pointers (#102)
+    clean_source_ids = [str(sid) for sid in (source_ids or [])]
+    source_content_hashes: dict[str, str] = {}
+    paired_sources: list[tuple[str, set[str]]] = []
+    for idx, (_s_txt, s_toks) in enumerate(source_clause_tokens):
+        sid = clean_source_ids[idx] if idx < len(clean_source_ids) else f"src-{idx}"
+        if idx < len(clean_source_ids):
+            source_content_hashes[sid] = hashlib.sha256(_s_txt.strip().encode("utf-8")).hexdigest()[
+                :16
+            ]
+        paired_sources.append((sid, s_toks))
+
+    claim_pointers: list[dict[str, Any]] = []
+    for tc_str, _tc_mod, c_toks in tgt_clause_info:
+        if not c_toks:
+            continue
+        overlaps: list[tuple[str, float]] = [
+            (sid, len(c_toks & s_toks) / max(1, len(c_toks))) for sid, s_toks in paired_sources
+        ]
+        max_ov = max((ov for _, ov in overlaps), default=0.0)
+        if max_ov >= 0.70:
+            prov_cls = "observed"
+        elif max_ov >= 0.30:
+            prov_cls = "compressed"
+        else:
+            prov_cls = "inferred"
+        matched_sids = [sid for sid, ov in overlaps if ov >= 0.25 and sid in source_content_hashes]
+        if not matched_sids and clean_source_ids:
+            matched_sids = list(clean_source_ids)
+        claim_src_hashes = {
+            sid: source_content_hashes[sid] for sid in matched_sids if sid in source_content_hashes
+        }
+        claim_pointers.append(
+            {
+                "claim_text": tc_str,
+                "claim_hash": hashlib.sha256(tc_str.encode("utf-8")).hexdigest()[:16],
+                "provenance_class": prov_cls,
+                "source_episode_ids": matched_sids,
+                "source_content_hashes": claim_src_hashes,
+            }
+        )
 
     compaction_lineage: dict[str, Any] = {
         "transform_type": transform_type,
@@ -597,11 +814,212 @@ def evaluate_compaction_fidelity(
         "over_pinning_capped": over_pinning_capped,
     }
 
-    return {
+    out: dict[str, Any] = {
         "loss_profile": loss_profile,
         "advisory_only": advisory_only,
         "confidence_ceiling": confidence_ceiling,
         "preserved_decision_spans": preserved_decision_spans,
         "compaction_lineage": compaction_lineage,
         "fidelity_watermark": fidelity_watermark,
+        "claim_pointers": claim_pointers,
+        "source_content_hashes": source_content_hashes,
     }
+    if is_reconstructed_provenance:
+        out["provenance_kind"] = "reconstructed"
+    return out
+
+
+def verify_claim_addressability(
+    fidelity_or_meta: dict[str, Any],
+    live_sources_by_id: dict[str, str],
+) -> dict[str, Any]:
+    """Verify claim-level source_content_hashes against live source texts."""
+    pinned: dict[str, str] = {}
+    raw_hashes = fidelity_or_meta.get("source_content_hashes")
+    if isinstance(raw_hashes, dict):
+        for sid, h in raw_hashes.items():
+            if sid and h:
+                pinned[str(sid)] = str(h)
+    for ptr in fidelity_or_meta.get("claim_pointers") or []:
+        if isinstance(ptr, dict):
+            p_hashes = ptr.get("source_content_hashes")
+            if isinstance(p_hashes, dict):
+                for sid, h in p_hashes.items():
+                    if sid and h:
+                        pinned.setdefault(str(sid), str(h))
+
+    if not pinned:
+        return {"status": "untracked", "dangling_ids": [], "stale_ids": []}
+
+    dangling_ids: list[str] = []
+    stale_ids: list[str] = []
+    for sid, pinned_hash in pinned.items():
+        if sid not in live_sources_by_id or live_sources_by_id[sid] is None:
+            dangling_ids.append(sid)
+            continue
+        live_val = str(live_sources_by_id[sid]).strip()
+        live_hash = hashlib.sha256(live_val.encode("utf-8")).hexdigest()[:16]
+        if live_val != pinned_hash and live_hash != pinned_hash:
+            stale_ids.append(sid)
+
+    if stale_ids:
+        status = "stale_witness"
+    elif dangling_ids:
+        status = "dangling_pointer"
+    else:
+        status = "valid"
+    return {"status": status, "dangling_ids": dangling_ids, "stale_ids": stale_ids}
+
+
+def is_addressable_source_ref(val: Any) -> bool:
+    """Return True if *val* is a machine-addressable URI, path, typed ID, UUID, or hex hash."""
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    if not s or any(ch.isspace() for ch in s):
+        return False
+    return bool(
+        _URI_REF_RE.match(s)
+        or _PATH_REF_RE.match(s)
+        or _TYPED_ID_REF_RE.match(s)
+        or _UUID_REF_RE.match(s)
+        or _HEX_HASH_REF_RE.match(s)
+    )
+
+
+def normalize_write_provenance_metadata(meta: dict[str, Any] | None) -> dict[str, Any]:
+    """Enforce zero-IO addressable citation and reconstructed-provenance gate at write time."""
+    if not meta:
+        return {} if meta is None else meta
+    is_cited = (
+        meta.get("cited") is True
+        or str(meta.get("provenance_kind") or "").strip().lower() == "cited"
+    )
+    is_inferred_rebuild = meta.get("refill_source") == "inferred_rebuild"
+    if not is_cited and not is_inferred_rebuild:
+        return meta
+
+    out = dict(meta)
+    if is_inferred_rebuild:
+        out["provenance_kind"] = "reconstructed"
+        out["advisory_only"] = True
+
+    if is_cited:
+        src_ref = out.get("source_ref")
+        src_ref_prose = (
+            isinstance(src_ref, str)
+            and bool(src_ref.strip())
+            and not is_addressable_source_ref(src_ref)
+        )
+        has_handle = False
+        if not src_ref_prose:
+            if is_addressable_source_ref(src_ref) or is_addressable_source_ref(out.get("citation")):
+                has_handle = True
+            else:
+                for key in ("artifact_hash", "source_uri", "source_id", "receipt_hash"):
+                    val = out.get(key)
+                    if (
+                        isinstance(val, str)
+                        and val.strip()
+                        and not any(ch.isspace() for ch in val.strip())
+                    ):
+                        has_handle = True
+                        break
+        if not has_handle:
+            out["provenance_kind"] = "reconstructed"
+            out["cited"] = False
+            out["advisory_only"] = True
+            out["citation_demotion_reason"] = "unresolvable_source_ref"
+
+    return out
+
+
+def detect_attempt_identity_collisions(items: list[Any]) -> list[dict[str, Any]]:
+    """Detect duplicate attempt identities and cancel-after-success ordering anomalies."""
+    normalized_rows: list[tuple[int, str, str, str, str, str]] = []
+    for idx, item in enumerate(items):
+        if isinstance(item, dict):
+            raw_meta = item.get("metadata")
+            meta_dict: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+            merged: dict[str, Any] = {**meta_dict, **item}
+            ts = str(merged.get("timestamp") or "")
+        else:
+            raw_meta = getattr(item, "metadata", None)
+            merged = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+            ts_obj = getattr(item, "timestamp", None)
+            ts = (
+                ts_obj.isoformat()
+                if ts_obj is not None and hasattr(ts_obj, "isoformat")
+                else str(ts_obj or "")
+            )
+
+        logical_id = str(merged.get("logical_id") or "").strip()
+        if not logical_id:
+            continue
+        attempt_id = str(merged.get("attempt_id") or "").strip()
+        outcome = (
+            str(merged.get("outcome") or merged.get("attempt_status") or merged.get("status") or "")
+            .strip()
+            .lower()
+        )
+        worker_id = str(
+            merged.get("worker_id")
+            or merged.get("lease_token")
+            or merged.get("identity_fingerprint")
+            or ""
+        ).strip()
+        normalized_rows.append((idx, logical_id, attempt_id, outcome, worker_id, ts))
+
+    by_logical: dict[str, list[tuple[int, str, str, str, str]]] = {}
+    for idx, lid, aid, outcome, wid, ts in normalized_rows:
+        by_logical.setdefault(lid, []).append((idx, aid, outcome, wid, ts))
+
+    collisions: list[dict[str, Any]] = []
+    for lid, rows in by_logical.items():
+        # Preserve chronological order by timestamp when parseable, breaking ties by input index
+        def _sort_key(row: tuple[int, str, str, str, str]) -> tuple[int, float, int]:
+            r_idx, _, _, _, r_ts = row
+            if r_ts:
+                try:
+                    dt = datetime.fromisoformat(r_ts.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=UTC)
+                    return (0, dt.timestamp(), r_idx)
+                except ValueError:
+                    pass
+            return (1, 0.0, r_idx)
+
+        ordered = sorted(rows, key=_sort_key)
+        seen_workers_by_attempt: dict[str, str] = {}
+        emitted_dup_attempts: set[str] = set()
+        succeeded_attempt_id: str | None = None
+
+        for _, aid, outcome, wid, _ in ordered:
+            if aid and wid:
+                prev_wid = seen_workers_by_attempt.get(aid)
+                if prev_wid is None:
+                    seen_workers_by_attempt[aid] = wid
+                elif prev_wid != wid and aid not in emitted_dup_attempts:
+                    emitted_dup_attempts.add(aid)
+                    collisions.append(
+                        {
+                            "logical_id": lid,
+                            "attempt_id": aid,
+                            "collision_type": "duplicate_attempt_identity",
+                            "workers": [prev_wid, wid],
+                        }
+                    )
+            if outcome in _COMPLETED_OUTCOMES:
+                if succeeded_attempt_id is None:
+                    succeeded_attempt_id = aid or "unknown"
+            elif outcome in _CANCELLED_OUTCOMES and succeeded_attempt_id is not None:
+                collisions.append(
+                    {
+                        "logical_id": lid,
+                        "attempt_id": aid,
+                        "collision_type": "cancel_after_success",
+                        "prior_succeeded_attempt": succeeded_attempt_id,
+                    }
+                )
+
+    return collisions

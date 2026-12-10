@@ -541,6 +541,73 @@ class MemoryReranker:
             relevance *= prov_discount
             effective_conf *= prov_discount
             notes.append("provenance_discounted")
+        if isinstance(meta, dict) and meta:
+            if "verification_pin" in meta:
+                from .packet_builder import evaluate_verification_pin
+
+                pin_info = evaluate_verification_pin(meta)
+                if pin_info["pinned"] and pin_info["expired"]:
+                    relevance *= 0.78
+                    effective_conf *= 0.78
+                    notes.append("expired_verification_pin_discounted")
+            if meta.get("evidence_kind") == "silence_inference":
+                raw_ver_ts = meta.get("last_verified_ts")
+                ver_dt: datetime | None = None
+                if isinstance(raw_ver_ts, datetime):
+                    ver_dt = raw_ver_ts if raw_ver_ts.tzinfo else raw_ver_ts.replace(tzinfo=UTC)
+                elif isinstance(raw_ver_ts, str) and raw_ver_ts.strip():
+                    try:
+                        s_ver = raw_ver_ts.strip()
+                        if s_ver.endswith("Z"):
+                            s_ver = s_ver[:-1] + "+00:00"
+                        parsed_ver = datetime.fromisoformat(s_ver)
+                        ver_dt = parsed_ver if parsed_ver.tzinfo else parsed_ver.replace(tzinfo=UTC)
+                    except ValueError:
+                        ver_dt = None
+                if ver_dt is None and isinstance(ts, datetime):
+                    ver_dt = ts if ts.tzinfo else ts.replace(tzinfo=UTC)
+                age_hours = (
+                    max(0.0, (datetime.now(UTC) - ver_dt).total_seconds() / 3600.0)
+                    if ver_dt is not None
+                    else 0.0
+                )
+                try:
+                    half_life = max(1.0, float(meta.get("silence_half_life_hours") or 24.0))
+                except (TypeError, ValueError):
+                    half_life = 24.0
+                decay = max(0.25, 0.5 ** (age_hours / half_life))
+                relevance *= decay
+                effective_conf *= decay
+                notes.append("silence_inference_decayed")
+            actor_lin = str(meta.get("actor_lineage") or "").strip().lower()
+            verifier_lin = str(meta.get("verifier_lineage") or "").strip().lower()
+            if actor_lin and verifier_lin and actor_lin == verifier_lin:
+                relevance *= 0.72
+                effective_conf *= 0.72
+                notes.append("same_lineage_echo_discounted")
+            if meta.get("validator_runs") is not None:
+                try:
+                    runs = int(meta.get("validator_runs") or 0)
+                    disagreements = int(meta.get("validator_disagreements") or 0)
+                except (TypeError, ValueError):
+                    runs, disagreements = 0, 0
+                if runs >= 3 and disagreements == 0:
+                    cap = max(0.35, 1.0 - 3.0 / (runs + 1.0))
+                    effective_conf = min(effective_conf, cap)
+                    relevance *= 0.88
+                    notes.append("zero_disagreement_witness_capped")
+            if (
+                meta.get("provenance_kind") == "reconstructed"
+                or meta.get("refill_source") == "inferred_rebuild"
+            ):
+                relevance *= 0.75
+                effective_conf *= 0.75
+                notes.append("reconstructed_provenance_discounted")
+            addr_status = meta.get("addressability_status")
+            if addr_status in {"stale_witness", "dangling_pointer"}:
+                relevance *= 0.75
+                effective_conf *= 0.75
+                notes.append(f"{addr_status}_discounted")
         confidence = effective_conf
         # There is deliberately no access_count term here. One was tried (the testing
         # effect: what you retrieve often should get easier to find) and removed again

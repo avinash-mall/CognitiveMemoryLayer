@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Swap-Time Anti-Resurrection & Attempt-Identity Dedup Isolation (`cml.storage.sqlite_store`)**:
+  - Added retired-hash tracking and `swap_clause` generation in `SQLiteMemoryStore.upsert()` so unattributed replays of soft-deleted or hard-deleted records are quarantined (`epistemic_state="quarantined"`, `resurrection_detected=True`, `transition="resurrection_quarantined"`), while explicit `write_intent in {"revert", "deliberate_revert", "restore"}` restores active visibility with `transition="deliberate_revert"` and `prior_retired_id`.
+  - Isolated `(logical_id, attempt_id)` attempt records in episodic dedup hashing and `WriteGate`, paired with `detect_attempt_identity_collisions()` and `CONFLICT:ATTEMPT_IDENTITY` journaling.
+- **Per-Claim Provenance Addressability, Witness Echo, Pin Expiry & Coverage-Gated Forgetting (`src/`)**:
+  - Integrated write-time `normalize_write_provenance_metadata()` into `SQLiteMemoryStore.upsert()` (demoting unaddressable prose `cited=True` payloads to `provenance_kind="reconstructed"`), `claim_pointers` / `verify_claim_addressability()` stale-witness detection, deontic `modality_inversions` / `hint_degradations` guards, `evaluate_verification_pin()` expiry discounting, `silence_inference` half-life decay, same-lineage `echo_verified` + rule-of-three witness caps, `enforce_mandatory_constraints()`, `attest_audit_window()` / `verify_window_attestation()`, and `verify_destruction_coverage()` (`skipped_uncovered`) in `ForgettingExecutor` / `ForgettingWorker`.
+  - Verified **`22 / 22` (`1.0000`)** across all 6 quality tracks (`evaluation/results/v33_round3_2026-12-10_ab_summary.json`) with `-11.4%` p50 embedded write and `-36.4%` p50 embedded read latency improvements vs `control_v330`.
+
 ## [3.3.0] - 2026-12-10
 
 ### Added

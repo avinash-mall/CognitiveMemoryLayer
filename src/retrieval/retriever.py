@@ -994,6 +994,9 @@ class HybridRetriever(GraphExpansionMixin):
             metadata["advisory_only"] = True
         if "epistemic:modality_drift" in tags:
             metadata["modality_drift"] = True
+        if "epistemic:reconstructed" in tags:
+            metadata["provenance_kind"] = "reconstructed"
+            metadata["advisory_only"] = True
         if "tombstone:orphaned" in tags:
             metadata["orphaned_provenance"] = True
             metadata["derivation_depth"] = 1

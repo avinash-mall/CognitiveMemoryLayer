@@ -44,6 +44,7 @@ class ForgettingResult:
     compressed: int = 0
     archived: int = 0
     deleted: int = 0
+    skipped_uncovered: int = 0
     errors: list[str] | None = None
     eviction_receipts: list[dict[str, Any]] = field(default_factory=list)
 

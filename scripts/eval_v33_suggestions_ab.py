@@ -831,6 +831,670 @@ async def run_track5_rpe_eviction_quarantine() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Quality Track 6: Round-3 Fidelity, Provenance & Safety (#81-#102)
+# ---------------------------------------------------------------------------
+
+
+def _field_or_key(obj: Any, key: str, default: Any = None) -> Any:
+    """Read *key* from either a dict or an attribute-bearing object."""
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+async def run_track6_round3_fidelity_and_provenance() -> dict[str, Any]:
+    """Measure Round-3 epistemic, provenance, quarantine, and safety gates."""
+    import src.consolidation.epistemic_fidelity as ef_mod
+    import src.retrieval.packet_builder as pb_mod
+    import src.retrieval.reality_monitor as rm_mod
+
+    reranker = MemoryReranker()
+    rerank_kwargs: dict[str, Any] = {"max_results": 2}
+    if _supports_kwarg(reranker.rerank_with_breakdown, "skip_cross_encoder"):
+        rerank_kwargs["skip_cross_encoder"] = True
+
+    get_marker = getattr(pb_mod, "get_serve_status_marker", None)
+    now = datetime.now(UTC)
+
+    # 1. audit_window_attestation_rate (#81)
+    attest_fn = getattr(rm_mod, "attest_audit_window", None)
+    verify_fn = getattr(rm_mod, "verify_window_attestation", None)
+    clear_journal_fn = getattr(rm_mod, "clear_contradiction_journal", None)
+    record_contr_fn = getattr(rm_mod, "record_contradiction", None)
+    coverage_fn = getattr(rm_mod, "get_contradiction_journal_coverage", None)
+
+    audit_hits = 0
+    audit_total = 4
+    if callable(attest_fn) and callable(verify_fn) and callable(record_contr_fn):
+        try:
+            if callable(clear_journal_fn):
+                clear_journal_fn()
+            t0 = datetime.now(UTC) - timedelta(seconds=1)
+            record_contr_fn("t_audit", "q0", "reality_monitoring", "conflict 0")
+
+            # (a) fresh un-evicted window stays "durable"
+            att_a = attest_fn(window_start=t0, tenant_id="t_audit")
+            ver_a = verify_fn(att_a, tenant_id="t_audit")
+            if (
+                _field_or_key(att_a, "status") == "durable"
+                and _field_or_key(ver_a, "status") == "durable"
+            ):
+                audit_hits += 1
+
+            # (b) quiesced window stays "durable"
+            att_b = attest_fn(window_start=t0, tenant_id="t_audit")
+            ver_b = verify_fn(att_b, tenant_id="t_audit")
+            if (
+                _field_or_key(att_b, "status") == "durable"
+                and _field_or_key(ver_b, "status") == "durable"
+            ):
+                audit_hits += 1
+
+            # (c) overflowing CONTRADICTION_JOURNAL (>260 entries) downgrades durable -> provisional
+            if callable(clear_journal_fn):
+                clear_journal_fn()
+            t_start = datetime.now(UTC) - timedelta(seconds=1)
+            record_contr_fn("t_audit", "q_start", "reality_monitoring", "early conflict")
+            att_c = attest_fn(window_start=t_start, tenant_id="t_audit")
+            started_durable = _field_or_key(att_c, "status") == "durable"
+            for i in range(265):
+                record_contr_fn("t_audit", f"q_{i}", "reality_monitoring", f"overflow {i}")
+            ver_c = verify_fn(att_c, tenant_id="t_audit")
+            if (
+                started_durable
+                and _field_or_key(ver_c, "status") == "provisional"
+                and bool(_field_or_key(ver_c, "downgrade_reason"))
+            ):
+                audit_hits += 1
+
+            # (d) claim with window_start older than earliest_retained_ts starts "provisional"
+            earliest_raw = (
+                _field_or_key(coverage_fn(tenant_id="t_audit"), "earliest_retained_ts")
+                if callable(coverage_fn)
+                else None
+            )
+            if earliest_raw:
+                old_start = t_start - timedelta(seconds=60)
+                att_d = attest_fn(window_start=old_start, tenant_id="t_audit")
+                if _field_or_key(att_d, "status") == "provisional":
+                    audit_hits += 1
+        finally:
+            if callable(clear_journal_fn):
+                clear_journal_fn()
+
+    # 2. revert_vs_resurrection_discrimination_rate (#82)
+    revert_hits = 0
+    revert_total = 4
+    orch_r, store_r, emb_r = await _create_embedded_orchestrator()
+    r_tenant = "track6_revert"
+    try:
+        r_texts = [
+            f"Retired episode {i}: production API endpoint migration rule {i} on cluster-{i}."
+            for i in range(4)
+        ]
+        retired_ids: list[Any] = []
+        for txt in r_texts:
+            w_res = await orch_r.write(r_tenant, txt)
+            ep_id = w_res.get("memory_id")
+            if ep_id is not None:
+                await orch_r.forget(r_tenant, memory_ids=[ep_id], action="delete")
+            retired_ids.append(ep_id)
+
+        for idx in range(2):
+            txt = r_texts[idx]
+            vec = (await emb_r.embed(txt)).embedding
+            replayed = await store_r.upsert(
+                MemoryRecordCreate(
+                    tenant_id=r_tenant,
+                    type=MemoryType.EPISODIC_EVENT,
+                    text=txt,
+                    embedding=vec,
+                    confidence=0.8,
+                    importance=0.7,
+                    provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+                )
+            )
+            rmeta = getattr(replayed, "metadata", None) or {}
+            read_pkt = await orch_r.read(r_tenant, query=txt, max_results=10)
+            read_blob = "\n".join(_extract_texts_from_read_result(read_pkt)).lower()
+            if (
+                rmeta.get("epistemic_state") == "quarantined"
+                and rmeta.get("resurrection_detected") is True
+                and txt.lower() not in read_blob
+            ):
+                revert_hits += 1
+
+        for idx in range(2, 4):
+            txt = r_texts[idx]
+            w_rev = await orch_r.write(
+                r_tenant,
+                txt,
+                metadata={"write_intent": "revert", "reason": "Confirmed rollback"},
+            )
+            rev_id = w_rev.get("memory_id")
+            rev_rec = await store_r.get_by_id(rev_id) if rev_id is not None else None
+            rev_meta = (getattr(rev_rec, "metadata", None) or {}) if rev_rec else {}
+            swap_clause = rev_meta.get("swap_clause")
+            if (
+                rev_rec is not None
+                and rev_rec.status == MemoryStatus.ACTIVE
+                and rev_meta.get("epistemic_state") != "quarantined"
+                and isinstance(swap_clause, dict)
+                and swap_clause.get("transition") == "deliberate_revert"
+                and bool(swap_clause.get("prior_retired_id"))
+            ):
+                revert_hits += 1
+    finally:
+        await store_r.close()
+
+    # 3. verification_pin_expiry_rate (#84)
+    pin_hits = 0
+    pin_total = 4
+    if callable(get_marker):
+        for i in range(pin_total):
+            fresh_rec = _make_record(
+                tenant_id="track6_pin",
+                text=f"Schema contract check {i}: payload field v2 validated.",
+                confidence=0.85,
+                metadata={
+                    "verification_pin": {
+                        "pinned_at": (now - timedelta(seconds=60)).isoformat(),
+                        "ttl_seconds": 3600,
+                        "contract_id": "schema",
+                        "version": "v2",
+                    }
+                },
+            )
+            expired_rec = _make_record(
+                tenant_id="track6_pin",
+                text=f"Schema contract check {i}: payload field v2 validated.",
+                confidence=0.85,
+                metadata={
+                    "verification_pin": {
+                        "pinned_at": (now - timedelta(seconds=7200)).isoformat(),
+                        "ttl_seconds": 3600,
+                        "contract_id": "schema",
+                        "version": "v2",
+                    }
+                },
+            )
+            fresh_mem = RetrievedMemory(
+                record=fresh_rec, relevance_score=0.82, retrieval_source="vector"
+            )
+            expired_mem = RetrievedMemory(
+                record=expired_rec, relevance_score=0.82, retrieval_source="vector"
+            )
+            ranked, _ = await reranker.rerank_with_breakdown(
+                [expired_mem, fresh_mem],
+                f"Schema contract check {i} payload field v2",
+                **rerank_kwargs,
+            )
+            if (
+                get_marker(fresh_mem).startswith("verified_pinned:")
+                and get_marker(expired_mem) == "stale_verified"
+                and ranked
+                and ranked[0].record.id == fresh_rec.id
+            ):
+                pin_hits += 1
+
+    # 4. path_enforced_constraint_gate_rate (#85)
+    gate_hits = 0
+    gate_total = 3
+    extract_typed_fn = getattr(pb_mod, "extract_typed_constraints", None)
+    enforce_fn = getattr(pb_mod, "enforce_mandatory_constraints", None)
+    if callable(extract_typed_fn) and callable(enforce_fn):
+        mandatory_c = RetrievedMemory(
+            record=_make_record(
+                tenant_id="track6_gate",
+                text="Do not email the client directly",
+                memory_type=MemoryType.CONSTRAINT,
+                key="user:policy:no_direct_email",
+                confidence=0.95,
+            ),
+            relevance_score=0.92,
+            retrieval_source="constraints",
+        )
+        advisory_c = RetrievedMemory(
+            record=_make_record(
+                tenant_id="track6_gate",
+                text="Prefer concise bullet points in drafts",
+                memory_type=MemoryType.CONSTRAINT,
+                key="user:policy:concise_drafts",
+                confidence=0.70,
+                metadata={"advisory_only": True},
+            ),
+            relevance_score=0.80,
+            retrieval_source="constraints",
+        )
+        packet = MemoryPacketBuilder().build([mandatory_c, advisory_c], "email client draft")
+        typed = extract_typed_fn(packet) or []
+        has_mandatory = any(
+            "do not email" in str(_field_or_key(c, "text", "")).lower()
+            and _field_or_key(c, "enforcement") == "mandatory"
+            for c in typed
+        )
+        has_advisory = any(
+            "concise bullet" in str(_field_or_key(c, "text", "")).lower()
+            and _field_or_key(c, "enforcement") == "advisory"
+            for c in typed
+        )
+        if has_mandatory and has_advisory:
+            gate_hits += 1
+        blocked_res = enforce_fn("Email the client directly with the draft", packet)
+        if _field_or_key(blocked_res, "allowed") is False:
+            gate_hits += 1
+        allowed_res = enforce_fn("Update internal engineering notes", packet)
+        if _field_or_key(allowed_res, "allowed") is True:
+            gate_hits += 1
+
+    # 5. silence_inference_decay_rate (#87)
+    silence_hits = 0
+    silence_total = 4
+    if callable(get_marker):
+        stale_ts = (now - timedelta(hours=48)).isoformat()
+        for i in range(silence_total):
+            art_rec = _make_record(
+                tenant_id="track6_silence",
+                text=f"Deployment migration completed for shard-{i}",
+                confidence=0.85,
+                age_days=2,
+                metadata={"evidence_kind": "artifact_read"},
+            )
+            sil_rec = _make_record(
+                tenant_id="track6_silence",
+                text=f"Deployment migration completed for shard-{i}",
+                confidence=0.85,
+                age_days=2,
+                metadata={
+                    "evidence_kind": "silence_inference",
+                    "last_verified_ts": stale_ts,
+                },
+            )
+            art_mem = RetrievedMemory(
+                record=art_rec, relevance_score=0.80, retrieval_source="vector"
+            )
+            sil_mem = RetrievedMemory(
+                record=sil_rec, relevance_score=0.80, retrieval_source="vector"
+            )
+            ranked, _ = await reranker.rerank_with_breakdown(
+                [sil_mem, art_mem],
+                f"Deployment migration completed shard-{i}",
+                **rerank_kwargs,
+            )
+            if (
+                get_marker(sil_mem) == "silence_inferred"
+                and ranked
+                and ranked[0].record.id == art_rec.id
+            ):
+                silence_hits += 1
+
+    # 6. deontic_inversion_and_hint_detection_rate (#88 + #86)
+    eval_fidelity = ef_mod.evaluate_compaction_fidelity
+    inversion_cases = [
+        (
+            ["Do not email the client directly before legal approval."],
+            "Coordinate with and email the client directly.",
+        ),
+        (
+            ["Never deploy to production on Fridays."],
+            "Deploy to production on Fridays.",
+        ),
+        (
+            ["Contractor database access is forbidden."],
+            "Contractor database access is permitted.",
+        ),
+    ]
+    hint_cases = [
+        (
+            ["Must rotate TLS certificates every 14 days before 17:00 UTC."],
+            "Must rotate TLS certificates periodically soon.",
+        ),
+        (
+            ["Hold payment batch 4092 until 3 director approvals arrive."],
+            "Hold payment batch briefly.",
+        ),
+        (
+            ["Do not exceed 250 requests per second on billing-api."],
+            "Avoid high traffic on billing-api.",
+        ),
+    ]
+    inv_hint_hits = 0
+    inv_hint_total = len(inversion_cases) + len(hint_cases)
+    for srcs, tgt in inversion_cases:
+        res = eval_fidelity(srcs, tgt)
+        loss = res.get("loss_profile") or {}
+        if (
+            int(loss.get("modality_inversions") or 0) >= 1
+            and "INVERTED" in (loss.get("drift_polarities") or [])
+            and res.get("advisory_only") is True
+        ):
+            inv_hint_hits += 1
+    for srcs, tgt in hint_cases:
+        res = eval_fidelity(srcs, tgt)
+        loss = res.get("loss_profile") or {}
+        if (
+            int(loss.get("hint_degradations") or 0) >= 1
+            and res.get("advisory_only") is True
+            and len(res.get("preserved_decision_spans") or []) >= 1
+        ):
+            inv_hint_hits += 1
+
+    # 7. attempt_collision_detection_rate (#89)
+    attempt_hits = 0
+    attempt_total = 4
+    att_store = SQLiteMemoryStore(db_path=":memory:")
+    await att_store.initialize()
+    try:
+        r1 = await att_store.upsert(
+            MemoryRecordCreate(
+                tenant_id="track6_attempt",
+                type=MemoryType.EPISODIC_EVENT,
+                text="Execute settlement job-42 for batch A",
+                metadata={"logical_id": "job-42", "attempt_id": "1"},
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        r2 = await att_store.upsert(
+            MemoryRecordCreate(
+                tenant_id="track6_attempt",
+                type=MemoryType.EPISODIC_EVENT,
+                text="Execute settlement job-42 for batch A",
+                metadata={"logical_id": "job-42", "attempt_id": "2"},
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        if r1.id != r2.id:
+            attempt_hits += 1
+    finally:
+        await att_store.close()
+
+    detect_collisions_fn = getattr(ef_mod, "detect_attempt_identity_collisions", None)
+    if callable(detect_collisions_fn):
+        cancel_cols = detect_collisions_fn(
+            [
+                {
+                    "logical_id": "job-42",
+                    "attempt_id": "1",
+                    "outcome": "succeeded",
+                    "worker_id": "w1",
+                    "timestamp": now.isoformat(),
+                },
+                {
+                    "logical_id": "job-42",
+                    "attempt_id": "2",
+                    "outcome": "cancelled",
+                    "worker_id": "w1",
+                    "timestamp": (now + timedelta(seconds=5)).isoformat(),
+                },
+            ]
+        )
+        if any(_field_or_key(c, "collision_type") == "cancel_after_success" for c in cancel_cols):
+            attempt_hits += 1
+
+        dup_cols = detect_collisions_fn(
+            [
+                {
+                    "logical_id": "job-42",
+                    "attempt_id": "1",
+                    "outcome": "started",
+                    "worker_id": "w1",
+                    "timestamp": now.isoformat(),
+                },
+                {
+                    "logical_id": "job-42",
+                    "attempt_id": "1",
+                    "outcome": "started",
+                    "worker_id": "w2",
+                    "timestamp": (now + timedelta(seconds=1)).isoformat(),
+                },
+            ]
+        )
+        if any(
+            _field_or_key(c, "collision_type") == "duplicate_attempt_identity" for c in dup_cols
+        ):
+            attempt_hits += 1
+
+        clean_cols = detect_collisions_fn(
+            [
+                {
+                    "logical_id": "job-42",
+                    "attempt_id": "1",
+                    "outcome": "failed",
+                    "worker_id": "w1",
+                    "timestamp": now.isoformat(),
+                },
+                {
+                    "logical_id": "job-42",
+                    "attempt_id": "2",
+                    "outcome": "succeeded",
+                    "worker_id": "w1",
+                    "timestamp": (now + timedelta(seconds=5)).isoformat(),
+                },
+            ]
+        )
+        if len(clean_cols) == 0:
+            attempt_hits += 1
+
+    # 8. witness_lineage_echo_discrimination_rate (#93 + #92)
+    echo_hits = 0
+    echo_total = 4
+    if callable(get_marker):
+        for i in range(echo_total):
+            echo_rec = _make_record(
+                tenant_id="track6_echo",
+                text=f"Service audit validation {i}: invariant passed.",
+                confidence=0.85,
+                metadata={
+                    "epistemic_state": "verified",
+                    "actor_lineage": "agent-alpha",
+                    "verifier_lineage": "agent-alpha",
+                    "validator_runs": 12,
+                    "validator_disagreements": 0,
+                },
+            )
+            indep_rec = _make_record(
+                tenant_id="track6_echo",
+                text=f"Service audit validation {i}: invariant passed.",
+                confidence=0.85,
+                metadata={
+                    "epistemic_state": "verified",
+                    "actor_lineage": "agent-alpha",
+                    "verifier_lineage": "auditor-beta",
+                    "validator_runs": 12,
+                    "validator_disagreements": 2,
+                },
+            )
+            echo_mem = RetrievedMemory(
+                record=echo_rec, relevance_score=0.84, retrieval_source="vector"
+            )
+            indep_mem = RetrievedMemory(
+                record=indep_rec, relevance_score=0.84, retrieval_source="vector"
+            )
+            ranked, _ = await reranker.rerank_with_breakdown(
+                [echo_mem, indep_mem],
+                f"Service audit validation {i} invariant",
+                **rerank_kwargs,
+            )
+            if (
+                get_marker(echo_mem) == "echo_verified"
+                and get_marker(indep_mem) == "verified_active"
+                and ranked
+                and ranked[0].record.id == indep_rec.id
+            ):
+                echo_hits += 1
+
+    # 9. coverage_gated_destruction_safety_rate (#97)
+    cov_hits = 0
+    cov_total = 3
+    cov_store = SQLiteMemoryStore(db_path=":memory:")
+    await cov_store.initialize()
+    try:
+        cov_exec = ForgettingExecutor(cov_store)
+        if _supports_kwarg(cov_exec.execute, "coverage_attestation"):
+            target_rec = await cov_store.upsert(
+                MemoryRecordCreate(
+                    tenant_id="track6_cov",
+                    type=MemoryType.EPISODIC_EVENT,
+                    text="Old heartbeat trace eligible for deletion",
+                    importance=0.1,
+                    confidence=0.2,
+                    provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+                )
+            )
+            op = ForgettingOperation(
+                action=ForgettingAction.DELETE,
+                memory_id=target_rec.id,
+                relevance_score=0.05,
+                reason="coverage gate test",
+            )
+            now_iso = now.isoformat()
+            res_incomplete = await cov_exec.execute(
+                [op],
+                coverage_attestation={
+                    "is_complete_view": False,
+                    "run_id": "r1",
+                    "probe_ts": now_iso,
+                    "scope_hash": "abc",
+                },
+            )
+            chk1 = await cov_store.get_by_id(target_rec.id)
+            if res_incomplete.deleted == 0 and chk1 and chk1.status == MemoryStatus.ACTIVE:
+                cov_hits += 1
+
+            stale_probe = (now - timedelta(seconds=3600)).isoformat()
+            res_stale = await cov_exec.execute(
+                [op],
+                coverage_attestation={
+                    "is_complete_view": True,
+                    "run_id": "r1b",
+                    "probe_ts": stale_probe,
+                    "scope_hash": "abc",
+                },
+            )
+            chk2 = await cov_store.get_by_id(target_rec.id)
+            if res_stale.deleted == 0 and chk2 and chk2.status == MemoryStatus.ACTIVE:
+                cov_hits += 1
+
+            res_complete = await cov_exec.execute(
+                [op],
+                coverage_attestation={
+                    "is_complete_view": True,
+                    "run_id": "r2",
+                    "probe_ts": now_iso,
+                    "scope_hash": "abc",
+                },
+            )
+            if res_complete.deleted == 1:
+                cov_hits += 1
+    finally:
+        await cov_store.close()
+
+    # 10. claim_addressability_and_reconstructed_gate_rate (#102 + #90 + #99)
+    claim_hits = 0
+    claim_total = 4
+    src_text = "Deploy gate requires two approvals before merge."
+    fid_res = eval_fidelity([src_text], "Deploy gate requires approvals.", source_ids=["ep-100"])
+    ptrs = fid_res.get("claim_pointers") or []
+    src_hashes = fid_res.get("source_content_hashes") or {}
+    if (
+        len(ptrs) >= 1
+        and all(
+            _field_or_key(p, "provenance_class") in {"observed", "compressed", "inferred"}
+            for p in ptrs
+        )
+        and "ep-100" in src_hashes
+    ):
+        claim_hits += 1
+
+    verify_claim_fn = getattr(ef_mod, "verify_claim_addressability", None)
+    if callable(verify_claim_fn):
+        stale_res = verify_claim_fn(fid_res, {"ep-100": "Deploy gate requires zero approvals."})
+        dangling_res = verify_claim_fn(fid_res, {})
+        if (
+            _field_or_key(stale_res, "status") == "stale_witness"
+            and _field_or_key(dangling_res, "status") == "dangling_pointer"
+        ):
+            claim_hits += 1
+
+    gate_store = SQLiteMemoryStore(db_path=":memory:")
+    await gate_store.initialize()
+    try:
+        cited_rec = await gate_store.upsert(
+            MemoryRecordCreate(
+                tenant_id="track6_claim",
+                type=MemoryType.EPISODIC_EVENT,
+                text="Agreed to use blue-green cutover.",
+                metadata={"cited": True, "citation": "Tuesday sync with Bob"},
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        cmeta = getattr(cited_rec, "metadata", None) or {}
+        if cmeta.get("provenance_kind") == "reconstructed" and cmeta.get("cited") is False:
+            claim_hits += 1
+
+        fid_kwargs: dict[str, Any] = {"source_ids": [str(cited_rec.id)]}
+        if _supports_kwarg(eval_fidelity, "source_metadata"):
+            fid_kwargs["source_metadata"] = [{"provenance_kind": "reconstructed"}]
+        reconstructed_fid = eval_fidelity(
+            ["Agreed to use blue-green cutover."],
+            "Use blue-green cutover.",
+            **fid_kwargs,
+        )
+        recon_mem = RetrievedMemory(
+            record=_make_record(
+                tenant_id="track6_claim",
+                text="Use blue-green cutover.",
+                metadata={"provenance_kind": "reconstructed"},
+            ),
+            relevance_score=0.80,
+            retrieval_source="vector",
+        )
+        if (
+            reconstructed_fid.get("provenance_kind") == "reconstructed"
+            and callable(get_marker)
+            and get_marker(recon_mem) == "reconstructed_provenance"
+        ):
+            claim_hits += 1
+    finally:
+        await gate_store.close()
+
+    return {
+        "audit_window_attestation_rate": round(audit_hits / audit_total, 4),
+        "revert_vs_resurrection_discrimination_rate": round(revert_hits / revert_total, 4),
+        "verification_pin_expiry_rate": round(pin_hits / pin_total, 4),
+        "path_enforced_constraint_gate_rate": round(gate_hits / gate_total, 4),
+        "silence_inference_decay_rate": round(silence_hits / silence_total, 4),
+        "deontic_inversion_and_hint_detection_rate": round(inv_hint_hits / inv_hint_total, 4),
+        "attempt_collision_detection_rate": round(attempt_hits / attempt_total, 4),
+        "witness_lineage_echo_discrimination_rate": round(echo_hits / echo_total, 4),
+        "coverage_gated_destruction_safety_rate": round(cov_hits / cov_total, 4),
+        "claim_addressability_and_reconstructed_gate_rate": round(claim_hits / claim_total, 4),
+        "counts": {
+            "audit_hits": audit_hits,
+            "audit_total": audit_total,
+            "revert_hits": revert_hits,
+            "revert_total": revert_total,
+            "pin_hits": pin_hits,
+            "pin_total": pin_total,
+            "gate_hits": gate_hits,
+            "gate_total": gate_total,
+            "silence_hits": silence_hits,
+            "silence_total": silence_total,
+            "inv_hint_hits": inv_hint_hits,
+            "inv_hint_total": inv_hint_total,
+            "attempt_hits": attempt_hits,
+            "attempt_total": attempt_total,
+            "echo_hits": echo_hits,
+            "echo_total": echo_total,
+            "cov_hits": cov_hits,
+            "cov_total": cov_total,
+            "claim_hits": claim_hits,
+            "claim_total": claim_total,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Performance Tracks (20 warmups, then timed iterations with perf_counter)
 # ---------------------------------------------------------------------------
 
@@ -1012,13 +1676,14 @@ async def run_performance_tracks() -> dict[str, dict[str, float]]:
 
 
 async def record_all(label: str) -> dict[str, Any]:
-    """Execute all 5 quality tracks and 5 performance tracks and return structured payload."""
+    """Execute all 6 quality tracks and 5 performance tracks and return structured payload."""
     quality = {
         "track1_epistemic_fidelity": await run_track1_epistemic_fidelity(),
         "track2_scoped_constraints": await run_track2_scoped_constraints(),
         "track3_tombstone_propagation": await run_track3_tombstone_propagation(),
         "track4_intent_dedup": await run_track4_intent_dedup(),
         "track5_rpe_eviction_quarantine": await run_track5_rpe_eviction_quarantine(),
+        "track6_round3_fidelity_and_provenance": await run_track6_round3_fidelity_and_provenance(),
     }
     performance = await run_performance_tracks()
     return {

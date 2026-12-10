@@ -1,6 +1,7 @@
 """Execution of forgetting operations on the memory store."""
 
 from datetime import UTC, datetime
+from typing import Any
 
 from ..consolidation.epistemic_fidelity import evaluate_compaction_fidelity
 from ..core.enums import MemorySource, MemoryStatus
@@ -9,6 +10,53 @@ from ..storage.base import MemoryStoreBase
 from ..utils.llm import LLMClient
 from .actions import ForgettingAction, ForgettingOperation, ForgettingResult
 from .compression import summarize_for_compression
+
+_DESTRUCTIVE_ACTIONS = frozenset(
+    {
+        ForgettingAction.DELETE,
+        ForgettingAction.ARCHIVE,
+        ForgettingAction.SILENCE,
+        ForgettingAction.COMPRESS,
+    }
+)
+
+
+def verify_destruction_coverage(
+    coverage_attestation: dict[str, Any] | None,
+    *,
+    max_staleness_seconds: int = 300,
+) -> tuple[bool, str]:
+    """Verify freshness and completeness of a serve-path coverage attestation."""
+    if coverage_attestation is None:
+        return (True, "")
+    if not isinstance(coverage_attestation, dict):
+        return (False, "incomplete_or_unverified_coverage")
+    run_id = str(coverage_attestation.get("run_id") or "").strip()
+    probe_ts_raw = coverage_attestation.get("probe_ts")
+    scope_hash = str(coverage_attestation.get("scope_hash") or "").strip()
+    is_complete = coverage_attestation.get("is_complete_view")
+    coverage_ok = is_complete is True or (
+        coverage_attestation.get("coverage") == "full" and is_complete is not False
+    )
+    if not run_id or not probe_ts_raw or not scope_hash or not coverage_ok:
+        return (False, "incomplete_or_unverified_coverage")
+    try:
+        if isinstance(probe_ts_raw, datetime):
+            probe_dt = probe_ts_raw
+        else:
+            raw_s = str(probe_ts_raw).strip()
+            if raw_s.endswith("Z"):
+                raw_s = raw_s[:-1] + "+00:00"
+            probe_dt = datetime.fromisoformat(raw_s)
+        if probe_dt.tzinfo is None:
+            probe_dt = probe_dt.replace(tzinfo=UTC)
+    except (ValueError, TypeError):
+        return (False, "stale_coverage_window")
+
+    age_s = (datetime.now(UTC) - probe_dt).total_seconds()
+    if age_s > max_staleness_seconds or age_s < -60:
+        return (False, "stale_coverage_window")
+    return (True, "")
 
 
 class ForgettingExecutor:
@@ -30,17 +78,31 @@ class ForgettingExecutor:
         self,
         operations: list[ForgettingOperation],
         dry_run: bool = False,
+        *,
+        coverage_attestation: dict[str, Any] | None = None,
+        max_coverage_staleness_seconds: int = 300,
     ) -> ForgettingResult:
         """Execute forgetting operations. If dry_run, only count, no writes."""
         result = ForgettingResult(
             operations_planned=len(operations),
             operations_applied=0,
         )
+        cov_ok, cov_reason = verify_destruction_coverage(
+            coverage_attestation, max_staleness_seconds=max_coverage_staleness_seconds
+        )
 
         for op in operations:
             try:
                 if op.action == ForgettingAction.KEEP:
                     result.kept += 1
+                    continue
+
+                if not cov_ok and op.action in _DESTRUCTIVE_ACTIONS:
+                    result.skipped_uncovered += 1
+                    receipt = self._build_receipt(op, dry_run=dry_run)
+                    receipt["skipped"] = True
+                    receipt["skip_reason"] = cov_reason
+                    result.eviction_receipts.append(receipt)
                     continue
 
                 if dry_run:
@@ -134,6 +196,7 @@ class ForgettingExecutor:
             compressed,
             source_ids=[str(record.id)],
             source_confidences=[record.confidence],
+            source_metadata=[meta],
             base_target_confidence=record.confidence,
             transform_type="forgetting_compress",
             generation=prev_gen + 1,
@@ -146,6 +209,10 @@ class ForgettingExecutor:
         meta["confidence_ceiling"] = fidelity["confidence_ceiling"]
         meta["preserved_decision_spans"] = fidelity["preserved_decision_spans"]
         meta["fidelity_watermark"] = fidelity["fidelity_watermark"]
+        meta["claim_pointers"] = fidelity["claim_pointers"]
+        meta["source_content_hashes"] = fidelity["source_content_hashes"]
+        if fidelity.get("provenance_kind") == "reconstructed":
+            meta["provenance_kind"] = "reconstructed"
         patch: dict[str, object] = {
             "text": compressed,
             "status": MemoryStatus.COMPRESSED.value,

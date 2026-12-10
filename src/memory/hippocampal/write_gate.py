@@ -118,6 +118,11 @@ class WriteGate:
             .strip()
             .lower()
         )
+        attempt_id = str(
+            (context or {}).get("attempt_id")
+            or (getattr(chunk, "metadata", None) or {}).get("attempt_id")
+            or ""
+        ).strip()
 
         redaction_required: bool
         # Master PII switch: when disabled, skip all PII detection (eval mode)
@@ -155,7 +160,14 @@ class WriteGate:
             if precomputed_novelty is not None
             else self._compute_novelty(chunk, existing_memories)
         )
-        if write_intent in {"repair", "retry", "reverify"}:
+        if write_intent in {
+            "repair",
+            "retry",
+            "reverify",
+            "revert",
+            "deliberate_revert",
+            "restore",
+        } or bool(attempt_id):
             novelty = max(novelty, 0.85)
             importance = max(importance, self.config.min_importance)
         memory_types = self._determine_memory_types(

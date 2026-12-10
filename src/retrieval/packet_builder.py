@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..core.enums import MemoryType
@@ -22,6 +22,57 @@ def _is_quarantined(mem: RetrievedMemory) -> bool:
     return _get_epistemic_state(mem) in _QUARANTINED_STATES
 
 
+def _parse_utc_dt(val: datetime | str | None) -> datetime | None:
+    """Parse an optional datetime or ISO-8601 string into timezone-aware UTC."""
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val if val.tzinfo is not None else val.replace(tzinfo=UTC)
+    raw = str(val).strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def evaluate_verification_pin(
+    meta: dict[str, Any] | None,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Evaluate a verification_pin contract binding and TTL/expiry without side effects."""
+    if not meta or "verification_pin" not in meta:
+        return {"pinned": False, "expired": False, "pin_ref": ""}
+    pin = meta.get("verification_pin")
+    if not isinstance(pin, dict):
+        return {"pinned": False, "expired": False, "pin_ref": ""}
+
+    contract_id = str(pin.get("contract_id") or "contract")
+    version = str(pin.get("version") or "v1")
+    pin_ref = f"{contract_id}@{version}"
+
+    ref_now = _parse_utc_dt(now) or datetime.now(UTC)
+    expired = False
+    expiry_dt = _parse_utc_dt(pin.get("expires_at"))
+    if expiry_dt is not None:
+        expired = ref_now > expiry_dt
+    else:
+        pinned_dt = _parse_utc_dt(pin.get("pinned_at"))
+        raw_ttl = pin.get("ttl_seconds") if pin.get("ttl_seconds") is not None else pin.get("ttl")
+        if pinned_dt is not None and raw_ttl is not None:
+            try:
+                ttl_sec = float(raw_ttl)
+                expired = ref_now > (pinned_dt + timedelta(seconds=ttl_sec))
+            except (TypeError, ValueError):
+                pass
+    return {"pinned": True, "expired": expired, "pin_ref": pin_ref}
+
+
 def get_serve_status_marker(mem: RetrievedMemory) -> str:
     """Compute a normalized serve-time epistemic/provenance status marker for *mem*."""
     if _is_quarantined(mem):
@@ -34,11 +85,201 @@ def get_serve_status_marker(mem: RetrievedMemory) -> str:
         return "provenance_orphaned"
     if meta.get("tombstone_impacted"):
         return "provenance_discounted"
+    addr_status = meta.get("addressability_status")
+    if addr_status == "stale_witness":
+        return "stale_witness"
+    if addr_status == "dangling_pointer":
+        return "dangling_pointer"
+    if (
+        str(meta.get("provenance_kind") or "").strip().lower() == "reconstructed"
+        or meta.get("refill_source") == "inferred_rebuild"
+    ):
+        return "reconstructed_provenance"
+    actor_lin = str(meta.get("actor_lineage") or "").strip().lower()
+    verifier_lin = str(meta.get("verifier_lineage") or "").strip().lower()
+    if (actor_lin and verifier_lin and actor_lin == verifier_lin) or _get_epistemic_state(
+        mem
+    ) == "echo":
+        return "echo_verified"
+    if "verification_pin" in meta:
+        pin_info = evaluate_verification_pin(meta)
+        if pin_info["pinned"]:
+            return (
+                "stale_verified"
+                if pin_info["expired"]
+                else f"verified_pinned:{pin_info['pin_ref']}"
+            )
+    if str(meta.get("evidence_kind") or "").strip().lower() == "silence_inference":
+        return "silence_inferred"
     if meta.get("silently_resolved") or meta.get("priority_drift"):
         return "advisory_silently_resolved"
     if meta.get("advisory_only") or meta.get("modality_drift"):
         return "advisory_only"
     return "verified_active"
+
+
+_ACTION_NEGATION_TOKENS: frozenset[str] = frozenset(
+    {"not", "never", "dont", "avoid", "refrain", "skip", "block", "hold", "pause", "defer"}
+)
+_CONSTRAINT_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "not",
+        "never",
+        "dont",
+        "must",
+        "mustnt",
+        "should",
+        "shouldnt",
+        "cannot",
+        "cant",
+        "will",
+        "wont",
+        "forbid",
+        "forbidden",
+        "prohibit",
+        "prohibited",
+        "ban",
+        "banned",
+        "hold",
+        "on",
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "into",
+        "that",
+        "this",
+        "before",
+        "after",
+        "until",
+        "unless",
+        "user",
+        "policy",
+        "constraint",
+    }
+)
+
+
+def extract_typed_constraints(packet: MemoryPacket) -> list[dict[str, Any]]:
+    """Extract structured typed constraint contracts with enforcement level from *packet*."""
+    from ..consolidation.epistemic_fidelity import classify_deontic_modality
+
+    typed: list[dict[str, Any]] = []
+    for c in getattr(packet, "constraints", None) or []:
+        rec = getattr(c, "record", None)
+        if rec is None:
+            continue
+        c_meta = getattr(rec, "metadata", None) or {}
+        if c_meta.get("proustian_cue_pointer"):
+            continue
+        marker = get_serve_status_marker(c)
+        is_mandatory = (
+            marker == "verified_active" or marker.startswith("verified_pinned:")
+        ) and not bool(c_meta.get("advisory_only"))
+        clean_txt = MemoryPacketBuilder._clean_fact_or_constraint_text(
+            str(getattr(rec, "text", "") or "")
+        )
+        typed.append(
+            {
+                "constraint_id": str(getattr(rec, "key", None) or rec.id),
+                "source_id": str(rec.id),
+                "scope": _get_constraint_activation(c) or "global",
+                "modality": classify_deontic_modality(clean_txt),
+                "enforcement": "mandatory" if is_mandatory else "advisory",
+                "serve_status_marker": marker,
+                "text": clean_txt,
+            }
+        )
+    return typed
+
+
+def enforce_mandatory_constraints(
+    proposed_action: str,
+    packet: MemoryPacket,
+    *,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
+    """Pure-CPU consumer-side compliance gate against mandatory prohibition/hold constraints."""
+    from .reality_monitor import record_contradiction
+
+    typed = extract_typed_constraints(packet)
+    action_lower = (proposed_action or "").lower()
+    action_tokens = set(re.findall(r"[a-z0-9]{3,}", action_lower))
+    action_is_negated = (
+        bool(action_tokens & _ACTION_NEGATION_TOKENS)
+        or "do not" in action_lower
+        or "don't" in action_lower
+    )
+
+    c_meta_by_id: dict[str, dict[str, Any]] = {}
+    for c in getattr(packet, "constraints", None) or []:
+        rec = getattr(c, "record", None)
+        if rec is not None:
+            c_meta_by_id[str(rec.id)] = getattr(rec, "metadata", None) or {}
+
+    violations: list[dict[str, Any]] = []
+    advisory_warnings: list[dict[str, Any]] = []
+
+    for item in typed:
+        target_tokens = {
+            w
+            for w in re.findall(r"[a-z0-9]{3,}", item["text"].lower())
+            if w not in _CONSTRAINT_STOPWORDS
+        }
+        overlap_count = len(action_tokens & target_tokens)
+        is_match = (
+            bool(target_tokens)
+            and not action_is_negated
+            and (overlap_count >= 2 or (len(target_tokens) == 1 and overlap_count >= 1))
+            and (overlap_count / len(target_tokens)) >= 0.4
+        )
+        if not is_match:
+            continue
+
+        if item["enforcement"] == "mandatory" and item["modality"] in {"prohibition", "hold"}:
+            violations.append(
+                {
+                    "constraint_id": item["constraint_id"],
+                    "modality": item["modality"],
+                    "scope": item["scope"],
+                    "text": item["text"],
+                    "reason": "violates_mandatory_constraint",
+                }
+            )
+            record_contradiction(
+                tenant_id,
+                proposed_action,
+                "mandatory_constraint_violation",
+                f"Action violates mandatory {item['modality']}: {item['text']}",
+                [item["source_id"]],
+            )
+        elif item["enforcement"] == "advisory":
+            advisory_warnings.append(
+                {
+                    "constraint_id": item["constraint_id"],
+                    "modality": item["modality"],
+                    "scope": item["scope"],
+                    "text": item["text"],
+                    "serve_status_marker": item["serve_status_marker"],
+                    "reason": "advisory_constraint_match",
+                }
+            )
+            if c_meta_by_id.get(item["source_id"], {}).get("was_mandatory"):
+                record_contradiction(
+                    tenant_id,
+                    proposed_action,
+                    "advisory_downgrade_observed",
+                    f"Advisory constraint matched (previously mandatory): {item['text']}",
+                    [item["source_id"]],
+                )
+
+    return {
+        "allowed": len(violations) == 0,
+        "violations": violations,
+        "advisory_warnings": advisory_warnings,
+        "mandatory_checked": sum(1 for x in typed if x["enforcement"] == "mandatory"),
+    }
 
 
 def _get_constraint_activation(mem: RetrievedMemory) -> str:
@@ -410,6 +651,9 @@ class MemoryPacketBuilder:
                 packet.open_questions.append(
                     f"Uncertain: {mem.record.text} (confidence: {mem.record.confidence:.2f})"
                 )
+        final_meta = dict(packet.retrieval_meta or {})
+        final_meta["typed_constraints"] = extract_typed_constraints(packet)
+        packet.retrieval_meta = final_meta
         return packet
 
     def _resolve_constraint_conflicts(
@@ -572,12 +816,27 @@ class MemoryPacketBuilder:
     @staticmethod
     def _advisory_suffix(mem: RetrievedMemory) -> str:
         """Inline epistemic marker for quarantined, orphaned, or advisory memories."""
-        if _is_quarantined(mem):
+        marker = get_serve_status_marker(mem)
+        if marker.startswith("quarantined:"):
             return f" [{_get_epistemic_state(mem)} — unverified]"
-        meta = getattr(getattr(mem, "record", None), "metadata", None) or {}
-        if meta.get("tombstone_orphaned"):
+        if marker == "provenance_orphaned":
             return " [provenance-orphaned — verify source]"
-        if meta.get("advisory_only") or meta.get("modality_drift"):
+        if marker == "stale_witness":
+            return " [stale-witness — source edited]"
+        if marker == "dangling_pointer":
+            return " [dangling-pointer — source missing]"
+        if marker == "reconstructed_provenance":
+            return " [reconstructed — verify source]"
+        if marker == "echo_verified":
+            return " [echo-verified — same-lineage witness]"
+        if marker == "stale_verified":
+            return " [stale-verified — pin expired]"
+        if marker == "silence_inferred":
+            return " [silence-inferred — unverified]"
+        meta = getattr(getattr(mem, "record", None), "metadata", None) or {}
+        if marker in {"advisory_silently_resolved", "advisory_only"} or (
+            meta.get("advisory_only") or meta.get("modality_drift")
+        ):
             return " [advisory-only — verify source]"
         return ""
 

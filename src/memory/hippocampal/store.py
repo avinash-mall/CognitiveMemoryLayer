@@ -399,23 +399,33 @@ class HippocampalStore:
             ):
                 memory_type = MemoryType.CONSTRAINT
 
+            chunk_meta = getattr(chunk, "metadata", None) or {}
+            req_meta = request_metadata or {}
             write_intent = (
                 str(
-                    (request_metadata or {}).get("write_intent")
-                    or (request_metadata or {}).get("intent")
-                    or (getattr(chunk, "metadata", None) or {}).get("write_intent")
-                    or (getattr(chunk, "metadata", None) or {}).get("intent")
+                    req_meta.get("write_intent")
+                    or req_meta.get("intent")
+                    or chunk_meta.get("write_intent")
+                    or chunk_meta.get("intent")
                     or ""
                 )
                 .strip()
                 .lower()
             )
+            logical_id = str(
+                req_meta.get("logical_id") or chunk_meta.get("logical_id") or ""
+            ).strip()
+            attempt_id = str(
+                req_meta.get("attempt_id") or chunk_meta.get("attempt_id") or ""
+            ).strip()
             if memory_type == MemoryType.CONSTRAINT and extracted_constraints:
                 from ...extraction.constraint_extractor import ConstraintExtractor
 
                 key = ConstraintExtractor.constraint_fact_key(extracted_constraints[0])
                 if key and write_intent:
                     key = f"{key}:intent:{write_intent}"[:190]
+                if key and attempt_id:
+                    key = f"{key}:attempt:{logical_id}:{attempt_id}"[:190]
             else:
                 key = (
                     self._generate_key(chunk, memory_type, request_metadata=request_metadata) or ""
@@ -434,6 +444,25 @@ class HippocampalStore:
                 "source_turn_id": chunk.source_turn_id,
                 "source_role": chunk.source_role,
             }
+            for _fwd_key in (
+                "write_intent",
+                "reason",
+                "swap_reason",
+                "logical_id",
+                "attempt_id",
+                "cited",
+                "citation",
+                "source_ref",
+                "evidence_kind",
+                "last_verified_ts",
+                "verification_pin",
+                "actor_lineage",
+                "verifier_lineage",
+                "validator_runs",
+                "validator_disagreements",
+            ):
+                if _fwd_key in chunk_meta and _fwd_key not in system_metadata:
+                    system_metadata[_fwd_key] = chunk_meta[_fwd_key]
             if (chunk.metadata or {}).get("working_memory_focus"):
                 system_metadata["working_memory_focus"] = list(
                     chunk.metadata["working_memory_focus"]
@@ -584,7 +613,16 @@ class HippocampalStore:
             else ""
         )
         if _ep_state not in {"pending", "unverified", "quarantined"}:
-            await self._store_prospective_indexes(results, aligned_unified)
+            _unquarantined = [
+                r
+                for r in results
+                if str((getattr(r, "metadata", None) or {}).get("epistemic_state") or "")
+                .strip()
+                .lower()
+                not in {"pending", "unverified", "quarantined"}
+            ]
+            if _unquarantined:
+                await self._store_prospective_indexes(_unquarantined, aligned_unified)
 
         structlog.get_logger("encode_timing").info(
             "encode_batch_full_timing",
@@ -799,17 +837,23 @@ class HippocampalStore:
             entity_prefix = chunk.entities[0].lower().replace(" ", "_") + ":"
 
         base_key = f"{memory_type.value}:{entity_prefix}{content_hash}"
+        chunk_meta = getattr(chunk, "metadata", None) or {}
+        req_meta = request_metadata or {}
         write_intent = (
             str(
-                (request_metadata or {}).get("write_intent")
-                or (request_metadata or {}).get("intent")
-                or (getattr(chunk, "metadata", None) or {}).get("write_intent")
-                or (getattr(chunk, "metadata", None) or {}).get("intent")
+                req_meta.get("write_intent")
+                or req_meta.get("intent")
+                or chunk_meta.get("write_intent")
+                or chunk_meta.get("intent")
                 or ""
             )
             .strip()
             .lower()
         )
+        logical_id = str(req_meta.get("logical_id") or chunk_meta.get("logical_id") or "").strip()
+        attempt_id = str(req_meta.get("attempt_id") or chunk_meta.get("attempt_id") or "").strip()
         if write_intent:
-            return f"{base_key}:intent:{write_intent}"[:190]
+            base_key = f"{base_key}:intent:{write_intent}"[:190]
+        if attempt_id:
+            base_key = f"{base_key}:attempt:{logical_id}:{attempt_id}"[:190]
         return base_key

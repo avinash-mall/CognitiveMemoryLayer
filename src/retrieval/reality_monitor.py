@@ -23,6 +23,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 _CONTRADICTION_JOURNAL_LOCK = threading.Lock()
 CONTRADICTION_JOURNAL: deque[dict[str, Any]] = deque(maxlen=256)
@@ -145,6 +146,82 @@ def get_contradiction_journal_coverage(
         "window_start": window_start_iso,
         "coverage": coverage,
         "coverage_lapse": coverage_lapse,
+    }
+
+
+def attest_audit_window(
+    window_start: datetime | str | None = None,
+    window_end: datetime | str | None = None,
+    tenant_id: str | None = None,
+    *,
+    quiesced: bool = False,
+) -> dict[str, Any]:
+    """Issue a pure-CPU O(1) audit-window retention attestation over CONTRADICTION_JOURNAL."""
+    cov = get_contradiction_journal_coverage(window_start=window_start, tenant_id=tenant_id)
+    start_dt = _parse_utc_datetime(window_start)
+    if start_dt is None:
+        start_dt = _parse_utc_datetime(cov["earliest_retained_ts"]) or datetime.now(UTC)
+    end_dt = _parse_utc_datetime(window_end) or datetime.now(UTC)
+
+    if cov["coverage_lapse"]:
+        status = "provisional"
+        downgrade_reason = "window_start_precedes_earliest_retained"
+    else:
+        status = "durable"
+        downgrade_reason = ""
+
+    return {
+        "snapshot_id": uuid4().hex[:12],
+        "tenant_id": tenant_id or "",
+        "window_start_ts": start_dt.isoformat(),
+        "window_end_ts": end_dt.isoformat(),
+        "earliest_retained_ts": cov["earliest_retained_ts"],
+        "evicted_count_at_claim": cov["evicted_count"],
+        "retained_total_at_claim": cov["retained_total"],
+        "quiesced": bool(quiesced),
+        "coverage": cov["coverage"],
+        "status": status,
+        "downgrade_reason": downgrade_reason,
+        "attested_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def verify_window_attestation(
+    attestation: dict[str, Any],
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
+    """Verify whether a prior audit-window attestation remains durable or lapsed to provisional."""
+    eff_tenant = tenant_id if tenant_id is not None else (attestation.get("tenant_id") or None)
+    win_start = attestation.get("window_start_ts")
+    cov = get_contradiction_journal_coverage(window_start=win_start, tenant_id=eff_tenant)
+
+    win_start_dt = _parse_utc_datetime(win_start)
+    cur_earliest_dt = _parse_utc_datetime(cov["earliest_retained_ts"])
+    evicted_at_claim = int(attestation.get("evicted_count_at_claim") or 0)
+
+    if attestation.get("status") == "provisional":
+        status = "provisional"
+        downgrade_reason = str(attestation.get("downgrade_reason") or "already_provisional")
+    elif attestation.get("quiesced") is True and cov["evicted_count"] == evicted_at_claim:
+        status = "durable"
+        downgrade_reason = ""
+    elif cov["coverage_lapse"] or (
+        cov["evicted_count"] > evicted_at_claim
+        and (cur_earliest_dt is None or win_start_dt is None or cur_earliest_dt > win_start_dt)
+    ):
+        status = "provisional"
+        downgrade_reason = "window_evicted_beyond_claim_start"
+    else:
+        status = "durable"
+        downgrade_reason = ""
+
+    return {
+        **attestation,
+        "status": status,
+        "downgrade_reason": downgrade_reason,
+        "current_earliest_retained_ts": cov["earliest_retained_ts"],
+        "current_evicted_count": cov["evicted_count"],
+        "verified_at": datetime.now(UTC).isoformat(),
     }
 
 

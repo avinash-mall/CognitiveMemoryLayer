@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Per-Claim Provenance Addressability & Reconstructed-Provenance Gate (`src/consolidation/epistemic_fidelity.py`, `src/retrieval/memory_retriever.py`, `src/retrieval/retriever.py`, `src/forgetting/executor.py`, `src/storage/postgres.py`, `packages/py-cml/src/cml/storage/sqlite_store.py`)**:
+  - Added `claim_pointers` (`observed` / `compressed` / `inferred`), `source_content_hashes`, `verify_claim_addressability()` (`valid`, `stale_witness`, `dangling_pointer`), and zero-IO in-batch `_stamp_in_batch_addressability()` verification.
+  - Added write-time `normalize_write_provenance_metadata()` demoting unaddressable prose `cited=True` writes to `provenance_kind="reconstructed"` (`cited=False`, `advisory_only=True`) while allowing addressable URIs, paths, hashes, and typed IDs, with copy-forward persistence through `ForgettingExecutor._execute_compress()` and `HybridRetriever._project_epistemic_tags()` (`"epistemic:reconstructed"`).
+- **Deontic Inversion & Hint Degradation Guards (`src/consolidation/epistemic_fidelity.py`)**:
+  - Extended `evaluate_compaction_fidelity()` with silent `modality_inversions` (`"INVERTED"` polarity), vague `hint_degradations` (dropped numeric/time/exit anchors), `constraint_survival_rate`, and forced verbatim `preserved_decision_spans` protection.
+- **Swap-Time Intent Clauses & Anti-Resurrection Quarantine (`packages/py-cml/src/cml/storage/sqlite_store.py`, `src/storage/postgres.py`)**:
+  - Tracked retired/soft-deleted/hard-deleted content hashes and stamped `swap_clause` on replay: unattributed replays quarantine (`epistemic_state="quarantined"`, `resurrection_detected=True`, `transition="resurrection_quarantined"`), whereas explicit `write_intent in {"revert", "deliberate_revert", "restore"}` reactivates with `transition="deliberate_revert"` and `prior_retired_id`.
+- **Verification-Pin Expiry, Silence-Inference Decay & Witness Lineage Echo Shield (`src/retrieval/packet_builder.py`, `src/retrieval/reranker.py`)**:
+  - Added `evaluate_verification_pin()` (`verified_pinned:<contract>@<ver>` vs `stale_verified` + `[stale-verified — pin expired]`), `evidence_kind="silence_inference"` half-life decay vs `artifact_read`/`external_receipt` (`silence_inferred` + `[silence-inferred — unverified]`), same-lineage `actor_lineage == verifier_lineage` downgrade (`echo_verified` + `[echo-verified — same-lineage witness]`), and rule-of-three confidence upper bound (`validator_runs >= 3, validator_disagreements == 0`).
+- **Path-Enforced Mandatory Constraint Gate (`src/retrieval/packet_builder.py`, `src/retrieval/memory_retriever.py`)**:
+  - Added `extract_typed_constraints()` (`retrieval_meta["typed_constraints"]` classifying `mandatory` vs `advisory`) and consumer-side `enforce_mandatory_constraints()` blocking violating actions and logging `mandatory_constraint_violation` to `CONTRADICTION_JOURNAL`.
+- **Audit-Window Attestation, Attempt-Identity Collisions & Coverage-Gated Destruction (`src/retrieval/reality_monitor.py`, `src/consolidation/windowed_consolidator.py`, `src/forgetting/executor.py`, `src/forgetting/worker.py`, `src/forgetting/actions.py`)**:
+  - Added `attest_audit_window()` and `verify_window_attestation()` downgrading `"durable"` windows to `"provisional"` with `downgrade_reason` upon `CONTRADICTION_JOURNAL` ring-buffer overflow or pre-evicted `window_start`.
+  - Added `(logical_id, attempt_id)` dedup isolation across `SQLiteMemoryStore` / `WriteGate`, `detect_attempt_identity_collisions()` (`cancel_after_success`, `duplicate_attempt_identity`), and `CONFLICT:ATTEMPT_IDENTITY` logging in `WindowedMicroSleepConsolidator`.
+  - Emitted `(run_id, probe_ts, scope_hash)` in `_build_completeness_manifest()`, added `verify_destruction_coverage()`, and fail-closed destructive operations (`ForgettingResult.skipped_uncovered`) in `ForgettingExecutor.execute()` and `ForgettingWorker.run_forgetting()` when `coverage_attestation` is incomplete or stale.
+- **Round-3 Paired A/B Benchmark (`scripts/eval_v33_suggestions_ab.py`, `evaluation/results/v33_round3_2026-12-10_ab_summary.json`)**:
+  - Extended harness with `track6_round3_fidelity_and_provenance` (`10` metrics), achieving **`22 / 22` (`1.0000`)** across all 6 quality tracks (`+1.0000` on all 10 Round-3 gates vs `control_v330`) with `-6.7%` to `-52.6%` p50 latency reductions across reranking, packet building, constraint supersession, embedded write (`-11.4%`), and embedded read (`-36.4%`).
+
 ## [3.3.0] - 2026-12-10
 
 ### Added

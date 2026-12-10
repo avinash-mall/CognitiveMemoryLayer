@@ -31,7 +31,10 @@ from ..memory.dmn import PersistentDMNStore
 from ..memory.neocortical.hypergraph import CorticalHypergraphEngine, HyperedgeEngram
 from ..memory.prospective import ProspectiveMemoryEngine
 from ..utils.logging_config import get_logger
-from .epistemic_fidelity import evaluate_compaction_fidelity
+from .epistemic_fidelity import (
+    detect_attempt_identity_collisions,
+    evaluate_compaction_fidelity,
+)
 
 logger = get_logger(__name__)
 
@@ -599,6 +602,22 @@ class WindowedMicroSleepConsolidator:
                 for r in win
             )
             win_has_pending = any(_is_pending_record(r) for r in win)
+            win_collisions = detect_attempt_identity_collisions(win)
+            if win_collisions:
+                try:
+                    from ..retrieval.reality_monitor import record_contradiction
+
+                    win_mids = [str(r.id) for r in win[:10]]
+                    for col in win_collisions:
+                        record_contradiction(
+                            tenant_id,
+                            f"logical_id:{col['logical_id']}",
+                            "CONFLICT:ATTEMPT_IDENTITY",
+                            f"{col['collision_type']} on attempt {col.get('attempt_id')}",
+                            memory_ids=win_mids,
+                        )
+                except Exception:
+                    pass
             # 1. Stamp window_consolidated=True on every episode in the window + enrich temporal granularity
             for rec in win:
                 meta = dict(rec.metadata or {})
@@ -682,6 +701,7 @@ class WindowedMicroSleepConsolidator:
                     val_str,
                     source_ids=ev_ids,
                     source_confidences=[float(r.confidence) for r in ev_recs],
+                    source_metadata=[r.metadata or {} for r in ev_recs],
                     base_target_confidence=0.86,
                     transform_type="neocortical_fact",
                 )
@@ -691,6 +711,8 @@ class WindowedMicroSleepConsolidator:
                     fact_tags.append("epistemic:advisory_only")
                     if fact_fidelity["loss_profile"].get("modality_drift"):
                         fact_tags.append("epistemic:modality_drift")
+                if fact_fidelity.get("provenance_kind") == "reconstructed":
+                    fact_tags.append("epistemic:reconstructed")
                 pending_facts.append((key[:190], val_str, ev_ids, source_ts, fact_conf, fact_tags))
 
             # 3. Hyperedges -> CorticalHypergraphEngine
@@ -823,6 +845,7 @@ class WindowedMicroSleepConsolidator:
                     gist_text,
                     source_ids=[str(r.id) for r in win],
                     source_confidences=[float(r.confidence) for r in win],
+                    source_metadata=[r.metadata or {} for r in win],
                     base_target_confidence=0.88,
                     transform_type="chapter_gist",
                 )
@@ -861,6 +884,13 @@ class WindowedMicroSleepConsolidator:
                         "preserved_decision_spans": chap_fidelity["preserved_decision_spans"],
                         "compaction_lineage": chap_fidelity["compaction_lineage"],
                         "fidelity_watermark": chap_fidelity["fidelity_watermark"],
+                        "claim_pointers": chap_fidelity["claim_pointers"],
+                        "source_content_hashes": chap_fidelity["source_content_hashes"],
+                        **(
+                            {"provenance_kind": "reconstructed"}
+                            if chap_fidelity.get("provenance_kind") == "reconstructed"
+                            else {}
+                        ),
                         **({"cross_scope_taint": True} if cross_scope_taint else {}),
                         **({"source_trust": "untrusted_external"} if win_has_untrusted else {}),
                         **({"epistemic_state": "pending"} if win_has_pending else {}),
