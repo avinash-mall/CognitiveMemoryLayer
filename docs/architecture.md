@@ -1,8 +1,8 @@
-# Cognitive Memory Layer (CML v3.2) — Architecture & Neuroscience
+# Cognitive Memory Layer (CML v3.3) — Architecture & Neuroscience
 
 > **Related Docs:** [README](../README.md) · [Usage & API Guide](./usage.md) · [Evaluations & Benchmarks](./evaluations.md) · [Architecture State](./STATE.md)
 
-CML v3.2 is a direct computational translation of **eight foundational mechanisms** from cognitive and computational neuroscience, implemented identically across the **FastAPI + PostgreSQL (`pgvector` + `tsvector`) + Neo4j + Redis** server and the single-file **`SQLite + FTS5`** embedded Python SDK (`py-cml` `3.2.0`).
+CML v3.3 is a direct computational translation of **eight foundational mechanisms** from cognitive and computational neuroscience, implemented identically across the **FastAPI + PostgreSQL (`pgvector` + `tsvector`) + Neo4j + Redis** server and the single-file **`SQLite + FTS5`** embedded Python SDK (`py-cml` `3.3.0`).
 
 ---
 
@@ -125,7 +125,7 @@ flowchart LR
 
 <sup>Refs: McClelland et al. (1995) [1]; Nadel & Moscovitch (1997); Rasch & Born (2013) [12]</sup>
 
-| System | Brain Region | Speed | What It Stores in CML v3.2 | Persistence |
+| System | Brain Region | Speed | What It Stores in CML v3.3 | Persistence |
 | :--- | :--- | :--- | :--- | :--- |
 | **Hippocampal + Dentate Gyrus** | Medial Temporal Lobe | Fast (one-shot) | Verbatim episodes + dense 768-d vectors + orthogonal `tsvector` / `FTS5` sparse lexical traces | Postgres / SQLite |
 | **Cortical + Hypergraph** | Distributed Neocortex | Consolidated | Structured `FactSchema` facts + N-ary `HyperedgeEngram` incidence graph (`<5ms` PPR) | Postgres + Neo4j / SQLite |
@@ -156,7 +156,7 @@ To bridge **semantic disconnect** (for example, `"Where should we book dinner to
 
 CML synthesizes eight complementary neuro-AI frameworks into one cohesive engine:
 
-| Framework | Paper / Origin | What CML v3.2 Takes From It |
+| Framework | Paper / Origin | What CML v3.3 Takes From It |
 | :--- | :--- | :--- |
 | **CLS + MTT Theory** | McClelland et al. (1995) [1]; Nadel & Moscovitch (1997) | Fast hippocampal episodes + consolidated cortical stores + stratified packet slots + verbatim trace shielding |
 | **Conway SMS** | Conway & Pleydell-Pearce (2000) [15] | 3-tier autobiographical hierarchy (Verbatim Episodes → Chapter Gists → DMN Self-Profile) |

@@ -135,11 +135,11 @@ EMBEDDING_INTERNAL__PROVIDER=mock FEATURES__USE_LLM_ENABLED=false python scripts
 
 ## Cognitive Fidelity, Quarantine & Tombstone A/B Evaluation (`scripts/eval_v33_suggestions_ab.py`)
 
-Deterministic offline A/B comparison between the `v3.2` baseline (`control_v32`) and the post-`3.2.0` Unreleased cognitive fidelity & SQLite index optimizations (`treatment_v33`) under `EMBEDDING_INTERNAL__PROVIDER=mock` and `FEATURES__USE_LLM_ENABLED=false` ([Summary JSON](../evaluation/results/v33_cognitive_fidelity_2026-12-09_ab_summary.json)).
+Deterministic offline A/B comparison between the `v3.2` baseline (`control_v32`) and the `3.3.0` cognitive fidelity & SQLite index release (`treatment_v33_r2`) under `EMBEDDING_INTERNAL__PROVIDER=mock` and `FEATURES__USE_LLM_ENABLED=false` ([Summary JSON](../evaluation/results/v33_cognitive_fidelity_2026-12-09_ab_summary.json)).
 
 ### 1. Quality Tracks (12 Metrics Across 5 Tracks)
 
-| Track | Metric | `control_v32` | `treatment_v33` | Delta |
+| Track | Metric | `control_v32` | `treatment_v33_r2` | Delta |
 | :--- | :--- | :---: | :---: | :---: |
 | `track1_epistemic_fidelity` | `caveat_top1_retention_rate` | `0.0000` (`0/15`) | **`1.0000` (`15/15`)** | **`+1.0000`** |
 | `track1_epistemic_fidelity` | `benign_gist_demotion_rate` | `1.0000` (`5/5`) | **`1.0000` (`5/5`)** | `+0.0000` |
@@ -156,28 +156,28 @@ Deterministic offline A/B comparison between the `v3.2` baseline (`control_v32`)
 
 ### 2. Performance Tracks (`p50`, `p95`, `p99`, `mean` Latency in ms)
 
-| Benchmark | Metric | `control_v32` | `treatment_v33` | Delta (ms) | Delta (%) |
+| Benchmark | Metric | `control_v32` | `treatment_v33_r2` | Delta (ms) | Delta (%) |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `reranker_50_candidates_ms` (`n=200`) | `p50_ms` | `7.3673` | **`6.7620`** | `-0.6053` | **`-8.2%`** |
-| `reranker_50_candidates_ms` (`n=200`) | `p95_ms` | `9.7592` | **`6.9571`** | `-2.8021` | **`-28.7%`** |
-| `reranker_50_candidates_ms` (`n=200`) | `p99_ms` | `10.3321` | **`7.1749`** | `-3.1572` | **`-30.6%`** |
-| `reranker_50_candidates_ms` (`n=200`) | `mean_ms` | `7.7474` | **`6.7612`** | `-0.9862` | **`-12.7%`** |
-| `packet_builder_30_items_ms` (`n=200`) | `p50_ms` | `1.1519` | **`1.1116`** | `-0.0403` | **`-3.5%`** |
-| `packet_builder_30_items_ms` (`n=200`) | `p95_ms` | `1.6770` | **`1.1404`** | `-0.5366` | **`-32.0%`** |
-| `packet_builder_30_items_ms` (`n=200`) | `p99_ms` | `1.7413` | **`1.1557`** | `-0.5856` | **`-33.6%`** |
-| `packet_builder_30_items_ms` (`n=200`) | `mean_ms` | `1.2287` | **`1.1162`** | `-0.1125` | **`-9.2%`** |
-| `constraint_extract_and_supersede_ms` (`n=200`) | `p50_ms` | `0.0808` | **`0.0741`** | `-0.0067` | **`-8.3%`** |
-| `constraint_extract_and_supersede_ms` (`n=200`) | `p95_ms` | `0.1182` | **`0.0808`** | `-0.0374` | **`-31.6%`** |
-| `constraint_extract_and_supersede_ms` (`n=200`) | `p99_ms` | `0.1282` | **`0.0824`** | `-0.0458` | **`-35.7%`** |
-| `constraint_extract_and_supersede_ms` (`n=200`) | `mean_ms` | `0.0864` | **`0.0747`** | `-0.0117` | **`-13.5%`** |
-| `e2e_embedded_write_ms` (`n=60`) | `p50_ms` | `2.4592` | **`1.9962`** | `-0.4630` | **`-18.8%`** |
-| `e2e_embedded_write_ms` (`n=60`) | `p95_ms` | `3.2668` | **`2.4245`** | `-0.8423` | **`-25.8%`** |
-| `e2e_embedded_write_ms` (`n=60`) | `p99_ms` | `3.6431` | **`2.6824`** | `-0.9607` | **`-26.4%`** |
-| `e2e_embedded_write_ms` (`n=60`) | `mean_ms` | `2.4831` | **`2.0422`** | `-0.4409` | **`-17.8%`** |
-| `e2e_embedded_read_ms` (`n=60`) | `p50_ms` | `37.0085` | **`32.4020`** | `-4.6065` | **`-12.4%`** |
-| `e2e_embedded_read_ms` (`n=60`) | `p95_ms` | `57.7695` | **`39.7984`** | `-17.9711` | **`-31.1%`** |
-| `e2e_embedded_read_ms` (`n=60`) | `p99_ms` | `63.8383` | **`46.6113`** | `-17.2270` | **`-27.0%`** |
-| `e2e_embedded_read_ms` (`n=60`) | `mean_ms` | `41.3572` | **`33.6304`** | `-7.7268` | **`-18.7%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `p50_ms` | `7.3673` | **`6.0680`** | `-1.2993` | **`-17.6%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `p95_ms` | `9.7592` | **`6.3689`** | `-3.3903` | **`-34.7%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `p99_ms` | `10.3321` | **`8.2754`** | `-2.0567` | **`-19.9%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `mean_ms` | `7.7474` | **`6.1415`** | `-1.6059` | **`-20.7%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p50_ms` | `1.1519` | **`1.0677`** | `-0.0842` | **`-7.3%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p95_ms` | `1.6770` | **`1.1224`** | `-0.5546` | **`-33.1%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p99_ms` | `1.7413` | **`1.2681`** | `-0.4732` | **`-27.2%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `mean_ms` | `1.2287` | **`1.0746`** | `-0.1541` | **`-12.5%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p50_ms` | `0.0808` | **`0.0670`** | `-0.0138` | **`-17.1%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p95_ms` | `0.1182` | **`0.0741`** | `-0.0441` | **`-37.3%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p99_ms` | `0.1282` | **`0.0772`** | `-0.0510` | **`-39.8%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `mean_ms` | `0.0864` | **`0.0678`** | `-0.0186` | **`-21.5%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `p50_ms` | `2.4592` | **`1.7907`** | `-0.6685` | **`-27.2%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `p95_ms` | `3.2668` | **`2.1456`** | `-1.1212` | **`-34.3%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `p99_ms` | `3.6431` | **`2.4021`** | `-1.2410` | **`-34.1%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `mean_ms` | `2.4831` | **`1.8460`** | `-0.6371` | **`-25.7%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `p50_ms` | `37.0085` | **`28.1063`** | `-8.9022` | **`-24.1%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `p95_ms` | `57.7695` | **`31.1300`** | `-26.6395` | **`-46.1%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `p99_ms` | `63.8383` | **`35.9970`** | `-27.8413` | **`-43.6%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `mean_ms` | `41.3572` | **`28.4123`** | `-12.9449` | **`-31.3%`** |
 
 ### 3. CLI Reproduction
 

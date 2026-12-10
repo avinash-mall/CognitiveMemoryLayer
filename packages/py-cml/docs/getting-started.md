@@ -5,7 +5,7 @@
 - Python 3.11+
 - A running CML server (for client mode), or use embedded mode to run without a server
 
-The CML server (v3.2.0) supports read filters (`memory_types`, `since`, `until`), low-latency `fast_mode=True` reads, response formats (`packet`, `list`, `llm_context`), write `metadata` and optional `memory_type`, `namespace` isolation, Whole-Brain operations (`write_batch`, `consolidate_windowed`, `simulate`, `feedback`), session-scoped routes (`/session/{session_id}/write`, `/session/{session_id}/read`), session-scoped context via `get_session_context(session_id)`, and `delete_all` (admin API key).
+The CML server (v3.3.0) supports read filters (`memory_types`, `since`, `until`), low-latency `fast_mode=True` reads, `include_pending=True` pre-resolution quarantine opt-in, response formats (`packet`, `list`, `llm_context`), write `metadata` (`write_intent`, `epistemic_state`, `source_trust`, `anomaly_flag`) and optional `memory_type`, `namespace` isolation, Whole-Brain operations (`write_batch`, `consolidate_windowed`, `simulate`, `feedback`), session-scoped routes (`/session/{session_id}/write`, `/session/{session_id}/read`), session-scoped context via `get_session_context(session_id)`, and `delete_all` (admin API key).
 
 ## Installation
 

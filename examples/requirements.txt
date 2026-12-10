@@ -2,7 +2,7 @@
 # Install with: pip install -r examples/requirements.txt
 
 # py-cml: cognitive-memory-layer (from repo root: pip install -e . or pip install -e ".[embedded]")
-cognitive-memory-layer>=3.2.0
+cognitive-memory-layer>=3.3.0
 
 # Load repo root .env
 python-dotenv>=1.0

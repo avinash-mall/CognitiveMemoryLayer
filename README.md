@@ -1,6 +1,6 @@
 <div align="center">
 
-# Cognitive Memory Layer (CML v3.2)
+# Cognitive Memory Layer (CML v3.3)
 
 ### A Whole-Brain Neuro-Inspired Memory System for AI
 
@@ -12,7 +12,7 @@
 [![Quick Start](https://img.shields.io/badge/Quick%20Start-5%20min-success?style=for-the-badge&logo=rocket)](#quick-start)
 [![Docs](https://img.shields.io/badge/Docs-Full%20API-blue?style=for-the-badge&logo=gitbook)](./docs/usage.md)
 [![Tests](https://img.shields.io/badge/Tests-1386-brightgreen?style=for-the-badge&logo=pytest)](./tests/README.md)
-[![Version](https://img.shields.io/badge/version-3.2.0-blue?style=for-the-badge)](#)
+[![Version](https://img.shields.io/badge/version-3.3.0-blue?style=for-the-badge)](#)
 
 <br/>
 
@@ -32,7 +32,7 @@
 <div align="center">
 
 **[The Problem](#the-problem)** &#8226;
-**[What's New in v3.2](#whats-new-in-v32)** &#8226;
+**[What's New in v3.3](#whats-new-in-v33)** &#8226;
 **[Architecture](#architecture)** &#8226;
 **[Quick Start](#quick-start)** &#8226;
 **[Evaluation](#evaluation)** &#8226;
@@ -59,11 +59,11 @@ Standard LLMs and flat vector-RAG pipelines operate with **fixed context windows
 | **Pre-action counterfactual verification** | Unsafe or misaligned responses fire before checking | Hippocampal forward preplay simulates actions against constraints & pitfalls |
 | **Graceful active forgetting** | Context bloat & catastrophic retrieval interference | Rac1/Cofilin synaptic pruning decays, silences, or compresses obsolete traces |
 
-The **Cognitive Memory Layer (CML v3.2)** translates **eight interacting mechanisms from cognitive neuroscience** into a production FastAPI server (`PostgreSQL + pgvector + Neo4j + Redis`) and a **100%-feature-equivalent single-file embedded Python SDK** (`SQLite + FTS5`, zero server required).
+The **Cognitive Memory Layer (CML v3.3)** translates **eight interacting mechanisms from cognitive neuroscience** into a production FastAPI server (`PostgreSQL + pgvector + Neo4j + Redis`) and a **100%-feature-equivalent single-file embedded Python SDK** (`SQLite + FTS5`, zero server required).
 
 ---
 
-## What's New in v3.2
+## What's New in v3.3
 
 1. **6 Neuro-Computational Pillars:**
    - **Multiple Trace Theory (MTT) Verbatim Shield:** Protects raw episodic traces from abstraction loss via stratified CLS slot allocation.
@@ -75,7 +75,7 @@ The **Cognitive Memory Layer (CML v3.2)** translates **eight interacting mechani
 2. **3-Tier Retrieval Latency Optimizations & `fast_mode`:**
    - **`211ms` median `fast_mode=True` reads** (`15.6x` faster; `1.72s` on 4-subquery 50,896-row Enterprise fan-outs).
    - **`0.025ms` L1 embedding LRU** + binary `float32` Redis cache, **`27.4ms` 50k-row `pgvector` HNSW `iterative_scan`** with `004_multivariate_tenant_stats` (`0` timeouts), and **`265ms` INT8 CPU Cross-Encoder**.
-3. **`py-cml` `3.2.0` Embedded SQLite Parity:** Single-file `SQLite + FTS5` + `SQLiteFactStore` + `SQLiteGraphStore` + Bipartite Cortical Hypergraph + formal AGM belief revision + `fast_mode` + `write_batch` (`>300 turns/s`).
+3. **`py-cml` `3.3.0` Embedded SQLite Parity:** Single-file `SQLite + FTS5` + `SQLiteFactStore` + `SQLiteGraphStore` + Bipartite Cortical Hypergraph + formal AGM belief revision + `fast_mode` + `write_batch` (`>300 turns/s`) + composite `idx_memories_tenant_hash` / `idx_memories_tenant_key` indexes.
 4. **All-Time 100%-Local `$0.00` API Cost SOTA (`2026-12-05`):**
    - **LoCoMo-Plus (`2,387` samples, `0` errors):** **`72.16%` Overall** (**`75.60%` Factual**, `79.43%` Single-hop, `55.32%` Multi-hop, `91.26%` Adversarial, `55.00%` Cognitive `goal`).
    - **LongMemEval-V2 (`451` Qs, `0` errors):** **`61.86%` Full-Set** (**`64.84%` Abstention**, **`58.26` LAFS [`+2.50` Pareto Frontier gain]**, **`76.42%` Workflow**, **`65.52%` Gotchas**) at **`12.10s` mean latency**, outperforming Cloud `AgentRunbook-R` (`58.60%` @ `26.90s`) at `2.22x` lower latency.
@@ -83,10 +83,10 @@ The **Cognitive Memory Layer (CML v3.2)** translates **eight interacting mechani
    - **Universal 3-Tier Model Routing (`target_model=`):** White-box HuggingFace CausalLMs (`Qwen`, `Llama`, `Mistral`, `Gemma`, `Phi`, `GPT-NeoX`, `GPT-2`), local serving engines (`vLLM`, `SGLang`, `basalt` / `llama.cpp`, `Ollama`), and cloud APIs (`OpenAI`, `Anthropic`, `Gemini`, `OpenRouter`) via `CMLIntrinsicClient` / `AsyncCMLIntrinsicClient` and `/api/v1/memory/generate`.
    - **4 Intrinsic Depths & Multi-Layer Basalt/HTTP Steering:** Model-aligned first-subword `logit_bias` + white-box `kNN-LM` (`147.6x` target entity lift), calibrated `CrossSpaceProjector` + live `CAA` residual-stream steering + per-layer base64 `float32` `steering_vectors_b64` / `steering_layer_scales` (`Qwen4-35B-A3B` 40L/2048D geometry + `INTRINSIC__CACHE_DIR`), `DynamicCache` KV injection + `float32` delta-RoPE composition (`cos_sim = 0.999999`) + APC/Anthropic/Gemini cache blocks, and `MultiTenantLoRALinear` micro-sleep SFT + PEFT export.
    - **Zero-PyTorch Routing & Paired A/B Gains:** `<95 MiB` RSS lazy import footprint (`0.13 ms` median routing via Rust `tokenizers`); on live paired `qwen4-35b-a3b` benchmarks, ActiveCML APC Prefix lifted **LoCoMo-Plus `25.0% -> 50.0%` (`+25.0pp`, `6.0x` Cognitive recall, `33.7%` GPU KV hit ratio)**, lifted **LongMemEval-V2 `15.0% -> 20.0%` (`0` losses, `39.4%` GPU KV hit ratio)**, and delivered **`22.6x` `basalt` TTFT speedup (`673.2 ms -> 29.8 ms`)** on cached prefixes.
-6. **Epistemic Fidelity, Quarantine & Tombstone Integrity (`Unreleased` / post-`3.2.0`):**
-   - **Epistemic & Deontic Fidelity Shield (`src/consolidation/epistemic_fidelity.py`):** Profiles dropped negations/hedges/deontic holds/numbers/open questions and modality drift during compaction, preserves `<=25%` decision spans with `compaction_lineage` + `fidelity_watermark`, enforces `multiple_trace_epistemic_shield` in reranking, and tags drifted gists inline (`[advisory-only — verify source]`) without polluting `packet.warnings`.
+6. **Epistemic Fidelity, Quarantine, Tombstone Integrity & Completeness Oracle (`v3.3.0`, `2026-12-10`):**
+   - **Epistemic & Deontic Fidelity Shield (`src/consolidation/epistemic_fidelity.py`):** Profiles dropped negations/hedges/deontic holds/numbers/open questions/exit conditions/dissent, multi-constraint `priority_drift` / `silently_resolved`, `minted_numbers` fabricated-counter guard (`INFLATED`), and modality drift during compaction; preserves `<=25%` decision spans (including `obligation`) with `compaction_lineage` + `fidelity_watermark`; enforces `multiple_trace_epistemic_shield` in reranking; and tags drifted gists inline (`[advisory-only — verify source]`) without polluting `packet.warnings`.
    - **Scope-Keyed Constraints & Intent Dedup:** `ConstraintExtractor.extract_activation` scopes conditional rules (`[Scope: ...]`) with predicate-bounded supersession so local exceptions never clobber global invariants; salted `(tenant_id, namespace, write_intent, actor, text)` dedup keys preserve `repair`/`retry`/`reverify` history (`prior_episode_id`).
-   - **Trust Boundary, Pre-Resolution Quarantine & Tombstone Propagation:** Blocks `source_trust="untrusted_external"` from neocortical promotion, quarantines `epistemic_state in {"pending", "unverified", "quarantined"}` behind opt-in `include_pending: bool = False`, cascades `propagate_tombstones()` + `(0.5 ** depth)` recall discounting on `forget()`/`incorrect`, shields RPE anomalies (`|rpe_delta| >= 0.35`) with `eviction_receipts`, and emits zero-IO `pathway_diagnostics` + `exclusion_summary`.
+   - **Trust Boundary, Pre-Resolution Quarantine, Completeness Oracle & Tombstone Propagation:** Blocks `source_trust="untrusted_external"` from neocortical promotion, quarantines `epistemic_state in {"pending", "unverified", "quarantined"}` behind opt-in `include_pending: bool = False`, emits `retrieval_meta["completeness_manifest"]` (`population_conserved`, `is_complete_view`) + per-slot `serve_status_marker` co-travel, cascades `propagate_tombstones()` + `(0.5 ** depth)` recall discounting on `forget()`/`incorrect`, shields RPE anomalies (`|rpe_delta| >= 0.35`) with `eviction_receipts`, and tracks `CONTRADICTION_JOURNAL` retention-boundary coverage (`get_contradiction_journal_coverage()`).
 
 > Deep-dive neuroscience theory, 4-pathway ecphory, `MemoryType` taxonomy, and `src/` module mappings live in [docs/architecture.md](./docs/architecture.md).
 
@@ -120,7 +120,7 @@ flowchart TB
     SIM --> FUSE
 ```
 
-| Subsystem | Neuroscience Basis | Key Mechanism in CML v3.2 |
+| Subsystem | Neuroscience Basis | Key Mechanism in CML v3.3 |
 | :--- | :--- | :--- |
 | **Sensory & Working Memory** | Atkinson & Shiffrin / Baddeley / Perirhinal | `PerirhinalSensoryEncoder` (`media=`) + Redis-backed `WorkingMemoryManager` + `SemchunkChunker` + `write_intent` salted dedup |
 | **Hippocampal + Dentate Gyrus** | CLS + Multiple Trace Theory | One-shot `HippocampalStore` + `tsvector`/`FTS5` sparse lexical traces + `epistemic_fidelity.py` MTT shield & `source_trust`/`epistemic_state` quarantine |
@@ -324,10 +324,10 @@ CML ships a zero-dependency single-page **Admin Dashboard** at **[http://localho
 | [docs/usage.md](./docs/usage.md) | Full REST API, installation, `.env` reference, `curl` & SDK examples, dashboard & operations |
 | [docs/evaluations.md](./docs/evaluations.md) | Historical `v3.0`/`v3.1` runs, 4-axis & ability-pillar breakdowns, latency benchmarks & CLI reproduction |
 | [docs/STATE.md](./docs/STATE.md) | Verified architectural state & subsystem inventory |
-| [packages/py-cml/README.md](./packages/py-cml/README.md) | `py-cml` `3.2.0` Python SDK (sync, async, and embedded SQLite) |
+| [packages/py-cml/README.md](./packages/py-cml/README.md) | `py-cml` `3.3.0` Python SDK (sync, async, and embedded SQLite) |
 | [tests/README.md](./tests/README.md) | Test suite layout, markers, and local verification guide |
 | [evaluation/EVALUATION_REPORT.md](./evaluation/EVALUATION_REPORT.md) | Detailed LoCoMo-Plus & LongMemEval-V2 methodology and error analysis |
-| [CHANGELOG.md](./CHANGELOG.md) | Release history (`3.2.0` latest) |
+| [CHANGELOG.md](./CHANGELOG.md) | Release history (`3.3.0` latest) |
 
 ---
 
@@ -335,7 +335,7 @@ CML ships a zero-dependency single-page **Admin Dashboard** at **[http://localho
 
 *"Memory is the diary that we all carry about with us."* — Oscar Wilde
 
-**CML v3.2 transforms that diary into a living whole-brain system that encodes, consolidates, simulates, adapts, and gracefully forgets.**
+**CML v3.3 transforms that diary into a living whole-brain system that encodes, consolidates, simulates, adapts, and gracefully forgets.**
 
 <br/>
 

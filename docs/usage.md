@@ -1,10 +1,10 @@
 # CML Usage Documentation
 
-Last verified: 2026-12-09
+Last verified: 2026-12-10
 
 > **Related Docs:** [README](../README.md) · [Architecture & Neuroscience](./architecture.md) · [Evaluations & Benchmarks](./evaluations.md) · [Architecture State](./STATE.md)
 
-This document is the canonical server-side usage, installation, and API guide for Cognitive Memory Layer (CML v3.2). It is aligned to the current implementation in `src/` and `py-cml` `3.2.0`.
+This document is the canonical server-side usage, installation, and API guide for Cognitive Memory Layer (CML v3.3). It is aligned to the current implementation in `src/` and `py-cml` `3.3.0`.
 
 ## Overview
 
@@ -236,7 +236,7 @@ Security behavior:
 - `POST /memory/intrinsic/calibrate` (`IntrinsicCalibrateRequest`) calibrates a `CrossSpaceProjector` (`rank`, `reg`) for `model_id` from explicit `(embeddings, hidden_by_layer)` pairs or a registered white-box HF model.
 - `GET /api/v1/dashboard/intrinsic/overview` (`DashboardIntrinsicOverviewResponse`, admin auth) reports `enabled`, `default_target_model`, `vram_guardrail_allow_hf_load`, `registered_hf_models`, `calibrated_projectors`, `domain_lora_adapters`, `cache_stats`, and `supported_families`.
 - `ReadMemoryRequest.format` supports `packet`, `list`, and `llm_context`.
-- `ReadMemoryResponse` includes optional `retrieval_meta` (including `working_memory`, `associative_adapter`, `neuromodulation`, `llm_grounding`, `pathway_diagnostics`, `quarantine`, `exclusion_summary`, and `intrinsic_injection` with `steering_vectors_b64` / `steering_layer_scales` for multi-layer Basalt/HTTP steering). In `py-cml` `3.2.0`, `ReadResponse` exposes `result.working_memory`, `result.state_transitions` (`MemoryType.STATE_TRANSITION`), `result.gotchas` (`MemoryType.GOTCHA`), and `result.format_invariant_constraints(header=...)` (rendering `[Causal]`, `[State]`, `[Goal]`, `[Value]`, `[Policy]`, `[Gotcha]`, and `[Scope: ...]`).
+- `ReadMemoryResponse` includes optional `retrieval_meta` (including `working_memory`, `associative_adapter`, `neuromodulation`, `llm_grounding`, `pathway_diagnostics`, `quarantine`, `exclusion_summary`, `completeness_manifest`, and `intrinsic_injection` with `steering_vectors_b64` / `steering_layer_scales` for multi-layer Basalt/HTTP steering). In `py-cml` `3.3.0`, `ReadResponse` exposes `result.working_memory`, `result.state_transitions` (`MemoryType.STATE_TRANSITION`), `result.gotchas` (`MemoryType.GOTCHA`), and `result.format_invariant_constraints(header=...)` (rendering `[Causal]`, `[State]`, `[Goal]`, `[Value]`, `[Policy]`, `[Gotcha]`, and `[Scope: ...]`), while `MemoryItem.metadata["serve_status_marker"]` carries per-slot epistemic status.
 - `WriteBatchTurn` (`POST /memory/write_batch` / `memory.write_batch()`) accepts optional `namespace`, `memory_type` (including `state_transition` and `gotcha`), and `context_tags`; when `X-Eval-Mode: true` (`eval_mode=True`) is sent on `POST /memory/write_batch`, `WriteBatchResponse` includes `eval_outcomes` and per-turn `eval_details`. Client `write_batch()` automatically chunks requests at `500` turns and aggregates counts/details.
 - `WindowConsolidateRequest` (`POST /memory/consolidate_windowed` / `memory.consolidate_windowed()`) accepts optional `namespace`, `session_id`, `max_episodes`, and `use_llm`.
 - Streaming read (`/memory/read/stream`) emits item events and a final `done` event with summary metadata.

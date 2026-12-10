@@ -18,52 +18,47 @@ The Cognitive Memory Layer (CML) gives LLMs a neuro-inspired memory system: epis
 [![Python](https://img.shields.io/pypi/pyversions/cognitive-memory-layer)](https://pypi.org/project/cognitive-memory-layer/)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Tests](https://img.shields.io/badge/Tests-301-brightgreen?logo=pytest)](https://github.com/avinash-mall/CognitiveMemoryLayer/tree/main/packages/py-cml/tests)
-[![Version](https://img.shields.io/badge/version-3.2.0-blue)](https://github.com/avinash-mall/CognitiveMemoryLayer)
+[![Version](https://img.shields.io/badge/version-3.3.0-blue)](https://github.com/avinash-mall/CognitiveMemoryLayer)
 
-**What's new (3.2.0 — Neuro-Faithful Retrieval, Low-Latency Reads & Full Embedded Parity):**
-- **Latest `v3.2` Benchmark Milestones (`$0.00` local inference cost):** **72.16% Overall** on LoCoMo-Plus and **61.86% Overall** (`58.26` LAFS) on LongMemEval-V2, driven by neuro-faithful whole-brain retrieval and consolidation upgrades.
-- **Low-Latency `fast_mode=True` Reads (`211ms` median):** Pass `fast_mode=True` to `read()`, `get_context()`, `search()`, `batch_read()`, and `SessionScope.read()` across sync, async, and embedded clients to skip extra LLM query-probing hops while preserving full neuro-symbolic recall.
-- **Neuro-Faithful Retrieval & Consolidation (`WindowedMicroSleepConsolidator` + `ProceduralSkill`):** Incorporates **Multiple Trace Theory** (verbatim-first context packing), **BA10** prospective goal/value triggers, **vlPFC** interference gating, **CA3–PFC** Session-`IOR` multi-hop recall, and Basal Ganglia `ProceduralSkill` compilation surfaced directly on `consolidate_windowed().procedural_skills`.
-- **New `ReadResponse` Metacognitive & Whole-Brain Properties:** Added typed accessors `result.reality_monitoring`, `result.procedural_skills`, `result.dmn_self_profiles`, and `result.preplay_alerts` alongside `result.working_memory`, `result.state_transitions`, `result.gotchas`, and `result.format_invariant_constraints()`.
-- **100% SQLite Embedded Bi-Temporal, Namespace & Cognitive-Safety Parity:** `SQLiteMemoryStore` (`scan(..., lightweight=True, filters={"pointer_only": True})`, `get_by_ids_batch(..., lightweight=True)`, `propagate_tombstones`, composite `idx_memories_tenant_hash`/`idx_memories_tenant_key` indexes) and `SQLiteFactStore` (out-of-order `valid_from` bi-temporal backfill lineage and `search_facts(..., namespace=..., include_superseded=True)`) now match the PostgreSQL production store, including `include_pending` pre-resolution quarantine (`epistemic_state="pending"`), intent-carrying episodic dedup (`write_intent`), derived tombstone propagation on `forget()` / `update(feedback="incorrect")`, conditional scope constraints, and epistemic compaction fidelity.
+**What's new (3.3.0 — Epistemic Fidelity, Pre-Resolution Quarantine, Tombstone Integrity, Completeness Oracle & 4-Depth ActiveCML):**
+- **Epistemic & Deontic Compaction Fidelity + Priority-Drift & Minted-Number Guards:** Pure-CPU (`<0.03ms`) protection of negations, hedges, holds, obligations, exit conditions, open branches, dissent, and multi-constraint tension (`priority_drift`, `minted_numbers`, `drift_polarities`, `<=25%` `preserved_decision_spans`, `confidence_ceiling`, `compaction_lineage`, and `multiple_trace_epistemic_shield`), achieving **`100%` (`12/12`)** across paired A/B cognitive-fidelity tracks.
+- **Pre-Resolution Quarantine (`include_pending`) & Trust Boundary (`source_trust`):** `epistemic_state in {"pending", "unverified", "quarantined"}` memories are quarantined from default retrieval and consolidation promotion until verified or queried with `read(..., include_pending=True)`; `source_trust="untrusted_external"` blocks untrusted tool/error payloads from polluting Neocortical facts/constraints/DMN profiles.
+- **Serve-Path Completeness Oracle & Status Marker Co-Travel:** Every `ReadResponse.retrieval_meta["completeness_manifest"]` reports `candidates_considered`, `count_rendered`, `pending_excluded`, `pending_rendered`, `tombstones_hidden`, `is_complete_view`, and `population_conserved`, while each `MemoryItem.metadata["serve_status_marker"]` and LLM context line carries inline epistemic status tags.
+- **Scope-Keyed Constraints, Intent-Carrying Dedup (`write_intent`) & Tombstone Propagation:** Conditional `[Scope: ...]` rules never clobber global constraints; `write_intent="repair" | "retry" | "reverify"` preserves causal audit history (`prior_episode_id`); `forget()` and `update(..., feedback="incorrect")` cascade `propagate_tombstones()` across derived gists, facts, Proustian cues, hypergraph, and associative bridges.
+- **Multi-Model 4-Depth ActiveCML & Faster Embedded SQLite (`-27.2%` write / `-24.1%` read p50):** `CMLIntrinsicClient` / `AsyncCMLIntrinsicClient` (`logit_bias`, per-layer `steering_vectors_b64` / `Qwen4-35B-A3B` CAA steering, DynamicCache/APC KV prefixes with `22.6x` `basalt` TTFT speedup, LoRA) plus composite SQLite indexes (`idx_memories_tenant_hash`, `idx_memories_tenant_key`).
 
 ```python
 from cml import CognitiveMemoryLayer, MemoryType, WriteBatchTurn
 
 with CognitiveMemoryLayer(api_key="sk-...", base_url="http://localhost:8000") as memory:
-    # High-throughput batch ingestion with WriteGate audit
+    # Intent-carrying batch writes + pre-resolution quarantine
     batch = memory.write_batch(
         [
             WriteBatchTurn(
-                content="User switched to vegetarian meals after a shellfish scare.",
-                memory_type=MemoryType.STATE_TRANSITION,
-            ),
-            WriteBatchTurn(
                 content="GOTCHA: Never retry payment POST without an idempotency key.",
                 memory_type=MemoryType.GOTCHA,
+                metadata={"write_intent": "repair"},
+            ),
+            WriteBatchTurn(
+                content="Candidate canary deploy passed preliminary latency checks.",
+                metadata={"epistemic_state": "pending"},
             ),
         ],
         eval_mode=True,
     )
-    print(batch.turns_processed, batch.chunks_created, batch.eval_outcomes)
+    print(batch.turns_processed, batch.eval_outcomes)
 
-    # Windowed consolidation with Basal Ganglia ProceduralSkill count
-    summary = memory.consolidate_windowed(max_episodes=500)
-    print(summary.episodes_consolidated, summary.procedural_skills)
+    # Default low-latency read excludes pending items & reports completeness_manifest
+    safe = memory.read("payment retry and canary deploy", fast_mode=True)
+    print(safe.retrieval_meta["completeness_manifest"])  # pending_excluded=1, population_conserved=True
 
-    # Low-latency read (211ms median) + metacognitive & whole-brain properties
-    result = memory.read("Where should we order dinner and handle checkout?", fast_mode=True)
-    print(result.reality_monitoring)             # CA1 source/conflict verification payload
-    print(result.procedural_skills)              # Compiled Basal Ganglia skill cues
-    print(result.dmn_self_profiles)              # Conway Tier-3 DMN self-profile cues
-    print(result.preplay_alerts)                 # Hippocampal Forward Preplay alerts
-    print(result.working_memory)                 # active_goals, active_subtasks, recent_errors, entity_focus
-    print(result.state_transitions)              # MemoryItem records typed as STATE_TRANSITION
-    print(result.gotchas)                        # MemoryItem records typed as GOTCHA
-    print(result.format_invariant_constraints()) # [Causal], [State], [Goal], [Value], [Policy], [Gotcha]
+    # Opt-in read surfaces pending items with serve_status_marker & inline [pending — unverified]
+    audit = memory.read("payment retry and canary deploy", fast_mode=True, include_pending=True)
+    for item in audit.memories:
+        print(item.text, item.metadata.get("serve_status_marker"))
 ```
 
-**Previous (3.1.0):** High-throughput `write_batch()` (`>300 turns/s`), `MemoryType.STATE_TRANSITION` / `GOTCHA`, `ReadResponse` cognitive helpers, end-to-end `namespace` isolation, and embedded AGM belief revision. See [CHANGELOG](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/packages/py-cml/CHANGELOG.md).
+**Previous (3.2.0):** `72.16%` LoCoMo-Plus, `61.86%` LongMemEval-V2 (`58.26` LAFS), `fast_mode=True` `211ms` median reads, Multiple Trace Theory verbatim-first context, `BA10` goal indexing, `vlPFC` gating, `CA3-PFC` Session-`IOR`, `ProceduralSkill` compilation, and `ReadResponse` metacognitive properties. See [CHANGELOG](https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/packages/py-cml/CHANGELOG.md).
 
 ---
 
@@ -164,7 +159,7 @@ with CognitiveMemoryLayer(api_key="sk-...", base_url="http://localhost:8000") as
 
 `SessionScope.write()`/`AsyncSessionScope.write()` call `/session/{session_id}/write`, and `SessionScope.read()`/`AsyncSessionScope.read()` call `/session/{session_id}/read`, so session wrappers stay path-scoped on both write and read.
 
-**Whole-Brain v3.2 operations** — Server-side batch ingestion (`write_batch`), Windowed consolidation (including `procedural_skills` compilation), Dopaminergic RPE + Procedural Skill learning, Hippocampal Forward Preplay simulation, low-latency `fast_mode=True` reads, and Perirhinal multimodal attachments work identically on sync, async, and embedded clients:
+**Whole-Brain v3.3 operations** — Server-side batch ingestion (`write_batch`), Windowed consolidation (including `procedural_skills` compilation), Dopaminergic RPE + Procedural Skill learning, Hippocampal Forward Preplay simulation, low-latency `fast_mode=True` reads, and Perirhinal multimodal attachments work identically on sync, async, and embedded clients:
 
 ```python
 with CognitiveMemoryLayer(api_key="sk-...", base_url="http://localhost:8000") as memory:
@@ -290,7 +285,7 @@ out = intrinsic.chat_hf("Where did I move?", model_id="Qwen/Qwen2.5-0.5B-Instruc
 
 ## Testing
 
-The SDK has **257 tests** (unit, integration, embedded, e2e). From the **repository root**:
+The SDK has **301 tests** (unit, integration, embedded, e2e). From the **repository root**:
 
 ```bash
 # Run all SDK tests

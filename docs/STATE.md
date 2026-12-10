@@ -4,13 +4,13 @@ Current snapshot of active work and load-bearing architecture invariants. Keep t
 
 ## Where things stand
 
-- **Release & Version**: Synchronized at **`3.2.0`** across `VERSION`, `.env.minimal`, and `packages/py-cml/src/cml/_version.py` (`hatch_build.get_version()` resolves `VERSION` env -> `.env` -> `VERSION` file).
+- **Release & Version**: Synchronized at **`3.3.0`** across `VERSION`, `.env.minimal`, and `packages/py-cml/src/cml/_version.py` (`hatch_build.get_version()` resolves `VERSION` env -> `.env` -> `VERSION` file).
 - **CI**: Both `CI/CD Pipeline` (`lint`, `test` with `>=75%` coverage gate across `src/` + `py-cml`, and GHCR `build`) and `py-cml: CI and release` (`lint`, Python 3.11/3.12/3.13 matrix with `>=55%` branch coverage gate, wheel/sdist build) are green on `main`.
 - **Docker vs. Source Testing**: The Docker `api` container bakes `src/` in without a volume mount (published on `:6000`). To test working-tree changes against local Postgres/Neo4j/Redis, run `uvicorn src.api.app:app --port 8000` from source with explicit env overrides for injected secrets (see `AGENTS.md`).
 
-## Shipped Architecture (CML v3.2 Neuro-Faithful, Cognitive Fidelity & Multi-Model ActiveCML Architecture)
+## Shipped Architecture (CML v3.3 Cognitive Fidelity, Neuro-Faithful & Multi-Model ActiveCML Architecture)
 
-- **Cognitive Fidelity, Quarantine, Tombstones & Multi-Model ActiveCML Steering (`2026-12-09`, Unreleased post-`3.2.0`, 31 Graduated Proposals)**:
+- **Cognitive Fidelity, Quarantine, Tombstones & Multi-Layer ActiveCML Steering (`2026-12-10`, `3.3.0`, 31 Graduated Proposals)**:
   - **Epistemic & Deontic Compaction Fidelity (`src/consolidation/epistemic_fidelity.py`)**: Pure-CPU, zero-IO `evaluate_compaction_fidelity()` profiles dropped negations, hedges, deontic holds, numbers, open questions, exit conditions, dissent, `priority_drift` / `silently_resolved` live-constraint flattening (`RESOLVED_AMBIGUITY`, `obligation` span preservation), `minted_numbers` fabricated-counter guard (`INFLATED`), and `classify_deontic_modality()` drift, extracts `preserved_decision_spans` (`<=25%` word budget), stamps `compaction_lineage` + `fidelity_watermark` + `confidence_ceiling`, enforces `multiple_trace_epistemic_shield` in `MemoryReranker` (`src/retrieval/reranker.py`), and stamps per-slot `serve_status_marker` (`[<state> — unverified]` / `[provenance-orphaned — verify source]` / `[advisory-only — verify source]`) in `MemoryPacketBuilder`.
   - **Scope-Keyed Conditional Constraints (`src/extraction/constraint_extractor.py`)**: `ConstraintExtractor.extract_activation` (with calendar/temporal exclusion guardrails) populates `ConstraintObject.activation`, salts `ConstraintExtractor.constraint_fact_key()`, bounds `detect_supersession()` to `(constraint_type, activation)`, and renders `[Scope: ...]` in `MemoryPacketBuilder`.
   - **Derived-Memory Tombstone Propagation & Provenance Discounting**: `propagate_tombstones()` across `PostgresMemoryStore`, `SemanticFactStore`, `SQLiteMemoryStore`, and `SQLiteFactStore`, `CorticalHypergraphEngine.prune_episodes()`, and `AssociativeResidualAdapter` bridge cache invalidation execute on `forget()` and `update(feedback="incorrect")`, projecting `tombstone:orphaned` / `tombstone:ratio:<ratio>` and `(0.5 ** depth)` recall-time provenance discounting (`src/retrieval/retriever.py`).
