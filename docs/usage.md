@@ -1,6 +1,6 @@
 # CML Usage Documentation
 
-Last verified: 2026-12-10
+Last verified: 2026-12-11
 
 > **Related Docs:** [README](../README.md) · [Architecture & Neuroscience](./architecture.md) · [Evaluations & Benchmarks](./evaluations.md) · [Architecture State](./STATE.md)
 
@@ -122,11 +122,11 @@ To use the official paper reader/controller and judge instead, serve `Qwen/Qwen3
 
 ### Cognitive Fidelity, Quarantine & Tombstone A/B (`scripts/eval_v33_suggestions_ab.py`)
 
-Run the deterministic offline A/B harness (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`) covering all 6 quality tracks (22 metrics across Tracks 1–6) and 5 latency benchmarks:
+Run the deterministic offline A/B harness (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`) covering all 7 quality tracks (32 metrics across Tracks 1–7) and 5 latency benchmarks:
 
 ```bash
 EMBEDDING_INTERNAL__PROVIDER=mock FEATURES__USE_LLM_ENABLED=false \
-  python scripts/eval_v33_suggestions_ab.py --mode record --label treatment_round3_r2 --output treatment.json
+  python scripts/eval_v33_suggestions_ab.py --mode record --label treatment_round4 --output treatment.json
 
 python scripts/eval_v33_suggestions_ab.py \
   --mode compare \
@@ -138,6 +138,7 @@ python scripts/eval_v33_suggestions_ab.py \
 Committed A/B summaries:
 - Tracks 1–5 (`v3.2` vs `v3.3`, `12/12`): [`evaluation/results/v33_cognitive_fidelity_2026-12-09_ab_summary.json`](../evaluation/results/v33_cognitive_fidelity_2026-12-09_ab_summary.json)
 - Round-3 Tracks 1–6 (`v3.3.0` vs `Round-3`, `22/22`): [`evaluation/results/v33_round3_2026-12-10_ab_summary.json`](../evaluation/results/v33_round3_2026-12-10_ab_summary.json)
+- Round-4 Tracks 1–7 (`control_v33_r3` vs `treatment_round4`, `32/32`): [`evaluation/results/v33_round4_2026-12-11_ab_summary.json`](../evaluation/results/v33_round4_2026-12-11_ab_summary.json)
 
 ## API Base And Auth
 
@@ -238,14 +239,22 @@ Security behavior:
   - **Verification Contract Pins:** `verification_pin={"contract_id": "...", "version": "...", "pinned_at": "<iso8601>", "ttl_seconds": 3600}` (or explicit `expires_at`), evaluated by `evaluate_verification_pin()` into `verified_pinned:<contract>@<ver>` while valid or `stale_verified` (`[stale-verified — pin expired]`) with reranker discounting once expired.
   - **Witness Lineage & Rule-of-Three:** `actor_lineage`, `verifier_lineage`, `validator_runs`, and `validator_disagreements`. When `actor_lineage == verifier_lineage`, the witness is downgraded to `echo_verified` (`[echo-verified — same-lineage witness]`); independent consensus (`validator_runs >= 3, validator_disagreements == 0`) applies the rule-of-three confidence upper bound.
   - **Addressable Source Citations & Claim Pointers:** Set `cited=True` with a machine-addressable `source_ref` (URI, path, typed ID, UUID, or hex hash — or `citation`, `artifact_hash`, `source_uri`, `source_id`, `receipt_hash`). `normalize_write_provenance_metadata()` automatically demotes unaddressable prose citations (or `refill_source="inferred_rebuild"`) to `provenance_kind="reconstructed"` (`cited=False`, `advisory_only=True`, `citation_demotion_reason="unresolvable_source_ref"`), persisting `"epistemic:reconstructed"` across compression and tag projection. Claim-level pointers (`claim_pointers`, `source_content_hashes`) are checked by `verify_claim_addressability()` (`valid` | `stale_witness` | `dangling_pointer` | `untracked`).
+  - **Simulated Intent & Expiry (`commit_status`):** Set `commit_status="simulated" | "confirmed" | "expired_intention"` with optional `expires_at` / `receipt_ref`. `evaluate_commit_status()` isolates `"simulated"` / `"expired_intention"` records from semantic promotion until confirmed, rendering `serve_status_marker="simulated_intent"` or `"expired_intention"`.
+  - **Caveat Supersession (`supersession_key` & `caveat_state`):** Pair `supersession_key="<key>"` with `caveat_state="failed" | "resolved"` so resolved states archive obsoleted failure notes with `caveat_superseded_by` while preserving `get_by_id` auditability.
+  - **Optimistic Write CAS (`expected_version`):** Pass `expected_version=<int>` on `upsert()` to guard concurrent writes against stale revisions; mismatches quarantine under `:version_conflict:` with `version_conflict=True` without overwriting live revisions.
+  - **Scoped Negatives (`claim_polarity="negative"` & `search_radius`):** Negative absence claims carry `search_radius={...}` (`negative_scope_status="scoped_negative" | "unscoped_negative"`, rendering `unscoped_negative` when unanchored) and trigger `dropped_search_radius` checks during compaction.
+  - **Attention Budget & Cost-Anchored Corrections:** Set `attention_delta="state_changed" | "observed_only" | "no_effect"` to demote zero-delta heartbeat logs in `MemoryReranker` and `RelevanceScorer`; set `is_correction=True` + `cost_anchor={...}` to preserve `cost_anchors` across compaction (flagging stripped anchors via `cost_stripped=True` and `serve_status_marker="cost_stripped_advisory"`).
+  - **Evidence Depth, `ACK_ONLY` & Volatility TTL:** Set `evidence_depth="user_entry_point" | "api_status" | "never_checked"` (flags `shallow_verified`), `evidence_class="ACK_ONLY"` (aliases `silence_inferred`), and `checked_at` + `claim_volatility="volatile" | "slowly_moving" | "stable"` (decays/marks `stale_verified` past `2x` volatility TTL).
   - `anomaly_flag`: `true` — marks anomaly-lane traces for forgetting duplicate-pruning protection (automatically tagged as `anomaly_lane` on `/memory/feedback` when `|rpe_delta| >= 0.35`).
 - `POST /memory/generate` (`IntrinsicGenerateRequest`) retrieves memories and executes ActiveCML intrinsic generation (`provider="auto"|"hf_whitebox"|"openai_compatible"|"anthropic"|"gemini"`).
 - `POST /memory/intrinsic/calibrate` (`IntrinsicCalibrateRequest`) calibrates a `CrossSpaceProjector` (`rank`, `reg`) for `model_id` from explicit `(embeddings, hidden_by_layer)` pairs or a registered white-box HF model.
 - `GET /api/v1/dashboard/intrinsic/overview` (`DashboardIntrinsicOverviewResponse`, admin auth) reports `enabled`, `default_target_model`, `vram_guardrail_allow_hf_load`, `registered_hf_models`, `calibrated_projectors`, `domain_lora_adapters`, `cache_stats`, and `supported_families`.
 - `ReadMemoryRequest.format` supports `packet`, `list`, and `llm_context`.
-- `ReadMemoryResponse` includes optional `retrieval_meta` (including `working_memory`, `associative_adapter`, `neuromodulation`, `llm_grounding`, `pathway_diagnostics`, `quarantine`, `exclusion_summary`, `completeness_manifest`, `typed_constraints`, and `intrinsic_injection` with `steering_vectors_b64` / `steering_layer_scales` for multi-layer Basalt/HTTP steering). Specifically:
+- `ReadMemoryResponse` includes optional `retrieval_meta` (including `working_memory`, `associative_adapter`, `neuromodulation`, `llm_grounding`, `pathway_diagnostics`, `quarantine`, `exclusion_summary`, `completeness_manifest`, `typed_constraints`, `prefix_stability`, and `intrinsic_injection` with `steering_vectors_b64` / `steering_layer_scales` for multi-layer Basalt/HTTP steering). Specifically:
   - `retrieval_meta["completeness_manifest"]` emits `(run_id, probe_ts, scope_hash)` alongside `population_conserved`, `is_complete_view`, `pending_excluded`, `tombstones_hidden`, and `dropped_by_budget_or_rank`.
-  - `retrieval_meta["typed_constraints"]` (`extract_typed_constraints(packet)`) classifies packet constraints as `mandatory` vs `advisory`; callers can gate candidate actions pure-CPU via `enforce_mandatory_constraints(proposed_action, packet)` (which logs `mandatory_constraint_violation` to `CONTRADICTION_JOURNAL`).
+  - `retrieval_meta["typed_constraints"]` (`extract_typed_constraints(packet)`) classifies packet constraints as `mandatory` vs `advisory`; callers can gate candidate actions pure-CPU via `enforce_mandatory_constraints(proposed_action, packet, resource_scope=...)` and pre-action register-vs-summary consistency checks via `arbitrate_register_vs_summary(packet, proposed_action, resource_scope=...)` (logging `mandatory_constraint_violation` or `register_summary_mismatch` to `CONTRADICTION_JOURNAL`).
+  - Compaction fidelity (`evaluate_compaction_fidelity()`) additionally enforces anti-trust-laundering (`modality_hardening`, `"HARDENED"` polarity, `inherited_modality="tentative"`) and parameter value-distinctness (`conflated_parameters`, `"CONFLATED"` polarity, `conflation_stubs`).
+  - Prefix-stable LLM context assembly (`MemoryPacketBuilder.to_llm_context(packet, ..., prefix_stable=True)`) orders durable memory sections ahead of volatile per-turn slices for KV-cache reuse and populates `retrieval_meta["prefix_stability"]` (`prefix_stable`, `stable_prefix_hash`, `stable_chars`, `volatile_chars`).
   - Audit-window attestation (`attest_audit_window()` / `verify_window_attestation()` in `src/retrieval/reality_monitor.py`) tracks `CONTRADICTION_JOURNAL` ring-buffer evictions (`durable` vs `provisional` + `downgrade_reason`).
   - Coverage-gated forgetting (`ForgettingExecutor.execute(..., coverage_attestation=...)` / `ForgettingWorker.run_forgetting(..., coverage_attestation=...)`) calls `verify_destruction_coverage()` against the serve-path `completeness_manifest` `(run_id, probe_ts, scope_hash)` and fail-closes destructive actions (`ForgettingResult.skipped_uncovered`) if coverage is incomplete or stale.
   - In `py-cml` `3.3.0`, `ReadResponse` exposes `result.working_memory`, `result.state_transitions` (`MemoryType.STATE_TRANSITION`), `result.gotchas` (`MemoryType.GOTCHA`), and `result.format_invariant_constraints(header=...)` (rendering `[Causal]`, `[State]`, `[Goal]`, `[Value]`, `[Policy]`, `[Gotcha]`, and `[Scope: ...]`), while `MemoryItem.metadata["serve_status_marker"]` carries per-slot epistemic status.

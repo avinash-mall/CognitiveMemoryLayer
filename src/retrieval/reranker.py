@@ -542,6 +542,18 @@ class MemoryReranker:
             effective_conf *= prov_discount
             notes.append("provenance_discounted")
         if isinstance(meta, dict) and meta:
+            if "commit_status" in meta:
+                from .packet_builder import evaluate_commit_status
+
+                cs_state = evaluate_commit_status(meta)
+                if cs_state == "simulated_intent":
+                    relevance *= 0.68
+                    effective_conf *= 0.68
+                    notes.append("simulated_intent_discounted")
+                elif cs_state == "expired_intention":
+                    relevance *= 0.45
+                    effective_conf *= 0.45
+                    notes.append("expired_intention_discounted")
             if "verification_pin" in meta:
                 from .packet_builder import evaluate_verification_pin
 
@@ -550,7 +562,8 @@ class MemoryReranker:
                     relevance *= 0.78
                     effective_conf *= 0.78
                     notes.append("expired_verification_pin_discounted")
-            if meta.get("evidence_kind") == "silence_inference":
+            ev_class_upper = str(meta.get("evidence_class") or "").strip().upper()
+            if meta.get("evidence_kind") == "silence_inference" or ev_class_upper == "ACK_ONLY":
                 raw_ver_ts = meta.get("last_verified_ts")
                 ver_dt: datetime | None = None
                 if isinstance(raw_ver_ts, datetime):
@@ -576,9 +589,62 @@ class MemoryReranker:
                 except (TypeError, ValueError):
                     half_life = 24.0
                 decay = max(0.25, 0.5 ** (age_hours / half_life))
+                if ev_class_upper == "ACK_ONLY":
+                    decay = min(0.80, decay)
                 relevance *= decay
                 effective_conf *= decay
                 notes.append("silence_inference_decayed")
+            if str(meta.get("evidence_depth") or "").strip().lower() in {
+                "api_status",
+                "never_checked",
+            }:
+                relevance *= 0.85
+                effective_conf *= 0.85
+                notes.append("shallow_evidence_depth_discounted")
+            if "checked_at" in meta and "claim_volatility" in meta:
+                raw_chk = meta.get("checked_at")
+                chk_dt: datetime | None = None
+                if isinstance(raw_chk, datetime):
+                    chk_dt = raw_chk if raw_chk.tzinfo else raw_chk.replace(tzinfo=UTC)
+                elif isinstance(raw_chk, str) and raw_chk.strip():
+                    try:
+                        s_chk = raw_chk.strip()
+                        if s_chk.endswith("Z"):
+                            s_chk = s_chk[:-1] + "+00:00"
+                        parsed_chk = datetime.fromisoformat(s_chk)
+                        chk_dt = parsed_chk if parsed_chk.tzinfo else parsed_chk.replace(tzinfo=UTC)
+                    except ValueError:
+                        chk_dt = None
+                if chk_dt is not None:
+                    chk_age_hours = max(0.0, (datetime.now(UTC) - chk_dt).total_seconds() / 3600.0)
+                    vol_key = str(meta.get("claim_volatility") or "").strip().lower()
+                    vol_half_life = {
+                        "volatile": 6.0,
+                        "slowly_moving": 72.0,
+                        "stable": 720.0,
+                    }.get(vol_key, 72.0)
+                    vol_decay = max(0.35, 0.5 ** (chk_age_hours / vol_half_life))
+                    relevance *= vol_decay
+                    effective_conf *= vol_decay
+                    notes.append("volatility_freshness_decayed")
+            if meta.get("negative_scope_status") == "unscoped_negative":
+                relevance *= 0.76
+                effective_conf *= 0.76
+                notes.append("unscoped_negative_discounted")
+            if "attention_delta" in meta:
+                attn = str(meta.get("attention_delta") or "").strip().lower()
+                if attn == "no_effect":
+                    relevance *= 0.62
+                    effective_conf *= 0.62
+                    notes.append("zero_attention_delta_demoted")
+                elif attn == "observed_only":
+                    relevance *= 0.88
+                    effective_conf *= 0.88
+                    notes.append("observed_only_attention_demoted")
+            if meta.get("cost_stripped") is True:
+                relevance *= 0.78
+                effective_conf *= 0.78
+                notes.append("cost_stripped_correction_discounted")
             actor_lin = str(meta.get("actor_lineage") or "").strip().lower()
             verifier_lin = str(meta.get("verifier_lineage") or "").strip().lower()
             if actor_lin and verifier_lin and actor_lin == verifier_lin:

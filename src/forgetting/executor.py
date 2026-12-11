@@ -211,6 +211,13 @@ class ForgettingExecutor:
         meta["fidelity_watermark"] = fidelity["fidelity_watermark"]
         meta["claim_pointers"] = fidelity["claim_pointers"]
         meta["source_content_hashes"] = fidelity["source_content_hashes"]
+        meta["inherited_modality"] = fidelity["inherited_modality"]
+        if fidelity.get("conflation_stubs"):
+            meta["conflation_stubs"] = fidelity["conflation_stubs"]
+        if fidelity.get("cost_anchors"):
+            meta["cost_anchors"] = fidelity["cost_anchors"]
+        if fidelity.get("cost_stripped"):
+            meta["cost_stripped"] = True
         if fidelity.get("provenance_kind") == "reconstructed":
             meta["provenance_kind"] = "reconstructed"
         patch: dict[str, object] = {

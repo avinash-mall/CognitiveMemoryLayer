@@ -249,6 +249,28 @@ _COMPLETED_OUTCOMES: frozenset[str] = frozenset({"succeeded", "completed", "succ
 _CANCELLED_OUTCOMES: frozenset[str] = frozenset(
     {"cancelled", "canceled", "rolled_back", "rollback", "aborted"}
 )
+_NEGATIVE_CLAIM_RE = re.compile(
+    r"\b(?:no\s+matching|not\s+found|none\s+of|found\s+(?:0|zero)|"
+    r"no\s+[a-z0-9_-]+\s+(?:found|exist|matched)|0\s+errors?|zero\s+results?)\b",
+    re.IGNORECASE,
+)
+_SCOPE_RADIUS_ANCHOR_RE = re.compile(
+    r"\b(?:in\s+first\s+\d+|first\s+\d+\s+rows?|across\s+\d+\s+pages?|checked\s+\d+|"
+    r"within\s+[a-z0-9._-]+|in\s+[a-z0-9]+-[a-z0-9_-]+|page_size|rows_examined)\b",
+    re.IGNORECASE,
+)
+_PARAM_FLAG_KV_RE = re.compile(
+    r"(?:--?[a-zA-Z0-9][a-zA-Z0-9._-]*(?:=[a-zA-Z0-9._/-]+)?|\b[a-zA-Z][a-zA-Z0-9_]{2,}=\S+)"
+)
+_PARAM_SEMVER_RE = re.compile(r"\bv?\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?\b")
+_PARAM_HYPHEN_VER_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9]*-[a-zA-Z0-9]+-v?\d+[a-zA-Z0-9._-]*\b")
+_SEMVER_STEM_RE = re.compile(r"^(v?\d+\.\d+)\.\d+")
+_HYPHEN_VER_STEM_RE = re.compile(r"-v?\d+[a-zA-Z0-9._-]*$")
+_CONSEQUENCE_COST_RE = re.compile(
+    r"\b(?:retry\s+storm|outage|burned\s+\d+|tokens?\s+burned|blast\s+radius|"
+    r"corrupt(?:ed|ion)|downtime|incident|rolled\s+back|data\s+loss|\d+-hour)\b",
+    re.IGNORECASE,
+)
 
 # Ordered highest-precedence deontic modality first so e.g. "must not" -> prohibition
 _PROHIBITION_RE = re.compile(
@@ -582,6 +604,136 @@ def evaluate_compaction_fidelity(
         for sm in (source_metadata or [])
     )
 
+    # Derivation-time modality inheritance / anti trust-laundering (#100)
+    src_has_hedges = bool(src_tokens & _HEDGE_TOKENS)
+    nonempty_sources = [s for s in clean_sources if s.strip()]
+    unhedged_strong_sources = sum(
+        1
+        for s, m in zip(nonempty_sources, source_modalities, strict=False)
+        if m in _STRONG_MODALITIES and not (_tokenize(s) & _HEDGE_TOKENS)
+    )
+    modality_hardening = (target_modality in _STRONG_MODALITIES) and (
+        (all(m in _WEAK_MODALITIES for m in source_modalities) and bool(source_modalities))
+        or (src_has_hedges and dropped_hedges > 0 and unhedged_strong_sources == 0)
+    )
+    if modality_hardening or (src_has_hedges and unhedged_strong_sources == 0):
+        inherited_modality = "tentative"
+    elif len(clean_sources) >= 2:
+        inherited_modality = "corroborated"
+    else:
+        inherited_modality = "confirmed"
+
+    # Search-radius ledger for negative claims (#105)
+    dropped_search_radius = 0
+    scoped_negative_spans: list[str] = []
+    tgt_asserts_negative = (
+        bool(tgt_tokens & _NEGATION_TOKENS) or "0" in tgt_tokens or "zero" in tgt_tokens
+    )
+    for idx, src in enumerate(clean_sources):
+        sm_sr = (
+            source_metadata[idx].get("search_radius")
+            if source_metadata
+            and idx < len(source_metadata)
+            and isinstance(source_metadata[idx], dict)
+            else None
+        )
+        has_sr_meta = isinstance(sm_sr, dict) and bool(sm_sr)
+        scope_matches = list(_SCOPE_RADIUS_ANCHOR_RE.finditer(src))
+        if _NEGATIVE_CLAIM_RE.search(src) and (scope_matches or has_sr_meta):
+            src_digits_in_clause = _extract_digit_tokens(src)
+            radius_anchor_tokens = set(src_digits_in_clause)
+            for m in scope_matches:
+                radius_anchor_tokens |= {
+                    tok
+                    for tok in _tokenize(m.group(0))
+                    if len(tok) >= 4 or any(c.isdigit() for c in tok)
+                }
+            if has_sr_meta and isinstance(sm_sr, dict):
+                for sk, sv in sm_sr.items():
+                    for tok in _tokenize(str(sk)) | _tokenize(str(sv)):
+                        if len(tok) >= 4 or any(c.isdigit() for c in tok):
+                            radius_anchor_tokens.add(tok)
+            if tgt_asserts_negative and (
+                bool(src_digits_in_clause - tgt_digits)
+                or len(radius_anchor_tokens - tgt_tokens) >= 1
+            ):
+                dropped_search_radius += 1
+                if src.strip():
+                    scoped_negative_spans.append(src.strip())
+
+    # Value-distinctness preservation (#114)
+    param_families: dict[str, dict[str, list[str]]] = {}
+    for src in clean_sources:
+        clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(src) if c.strip()] or [src.strip()]
+        for clause in clauses:
+            covered_spans: list[tuple[int, int]] = []
+            for m in _PARAM_FLAG_KV_RE.finditer(clause):
+                covered_spans.append((m.start(), m.end()))
+                val_raw = m.group(0).rstrip(".,;:)")
+                val_low = val_raw.lower()
+                stem = val_low.split("=", 1)[0] if "=" in val_low else val_low
+                param_families.setdefault(stem, {}).setdefault(val_low, []).append(clause)
+            for m in _PARAM_SEMVER_RE.finditer(clause):
+                if any(s <= m.start() < e or s < m.end() <= e for s, e in covered_spans):
+                    continue
+                covered_spans.append((m.start(), m.end()))
+                val_low = m.group(0).rstrip(".,;:)").lower()
+                sm_match = _SEMVER_STEM_RE.match(val_low)
+                stem = sm_match.group(1) if sm_match else val_low
+                param_families.setdefault(stem, {}).setdefault(val_low, []).append(clause)
+            for m in _PARAM_HYPHEN_VER_RE.finditer(clause):
+                if any(s <= m.start() < e or s < m.end() <= e for s, e in covered_spans):
+                    continue
+                val_low = m.group(0).rstrip(".,;:)").lower()
+                stem = _HYPHEN_VER_STEM_RE.sub("", val_low)
+                param_families.setdefault(stem, {}).setdefault(val_low, []).append(clause)
+
+    conflated_parameters = 0
+    conflation_stubs: list[dict[str, Any]] = []
+    parameter_value_spans: list[str] = []
+    tgt_lower = tgt_str.lower()
+    for stem, val_map in param_families.items():
+        if len(val_map) < 2:
+            continue
+        missing_vals: list[str] = []
+        present_vals: list[str] = []
+        for val_low in sorted(val_map):
+            if re.search(rf"(?<![a-z0-9_.-]){re.escape(val_low)}(?![a-z0-9_.-])", tgt_lower):
+                present_vals.append(val_low)
+            else:
+                missing_vals.append(val_low)
+        if missing_vals:
+            conflated_parameters += len(missing_vals)
+            conflation_stubs.append(
+                {
+                    "parameter_family": stem,
+                    "source_values": sorted(val_map.keys()),
+                    "dropped_values": missing_vals,
+                    "surviving_values": present_vals,
+                }
+            )
+            for mv in missing_vals:
+                for cl in val_map[mv]:
+                    parameter_value_spans.append(cl)
+
+    # Cost-anchored corrections (#118)
+    cost_anchors: list[dict[str, Any]] = [
+        dict(sm["cost_anchor"])
+        for sm in (source_metadata or [])
+        if isinstance(sm, dict) and isinstance(sm.get("cost_anchor"), dict) and sm["cost_anchor"]
+    ]
+    is_correction_src = any(
+        isinstance(sm, dict)
+        and (sm.get("is_correction") or sm.get("write_intent") == "repair" or sm.get("cost_anchor"))
+        for sm in (source_metadata or [])
+    )
+    cost_stripped = bool(
+        is_correction_src
+        and not cost_anchors
+        and any(_CONSEQUENCE_COST_RE.search(s) for s in clean_sources)
+        and not _CONSEQUENCE_COST_RE.search(tgt_str)
+    )
+
     advisory_only = (
         dropped_negations > 0
         or dropped_deontic_holds > 0
@@ -595,6 +747,10 @@ def evaluate_compaction_fidelity(
         or modality_inversions > 0
         or hint_degradations > 0
         or is_reconstructed_provenance
+        or modality_hardening
+        or dropped_search_radius > 0
+        or conflated_parameters > 0
+        or cost_stripped
     )
 
     max_src = max(source_confidences) if source_confidences else base_target_confidence
@@ -615,7 +771,11 @@ def evaluate_compaction_fidelity(
         + 0.08 * bool(dropped_hedges)
         + 0.05 * bool(dropped_open_questions)
         + 0.18 * bool(modality_inversions)
-        + 0.12 * bool(hint_degradations),
+        + 0.12 * bool(hint_degradations)
+        + 0.15 * bool(modality_hardening)
+        + 0.12 * bool(dropped_search_radius)
+        + 0.12 * bool(conflated_parameters)
+        + 0.10 * bool(cost_stripped),
     )
     confidence_ceiling = round(
         max(
@@ -632,10 +792,19 @@ def evaluate_compaction_fidelity(
     # Extract omitted decision spans bounded by max_preservation_token_share
     total_source_words = sum(len(s.split()) for s in clean_sources)
     word_budget = max(12, int(total_source_words * max_preservation_token_share))
-    tgt_lower = tgt_str.lower()
 
     candidates: list[tuple[int, str, str]] = []
     seen_clauses: set[str] = set()
+    for span_txt in scoped_negative_spans:
+        s_low = span_txt.lower()
+        if s_low not in seen_clauses and s_low not in tgt_lower:
+            seen_clauses.add(s_low)
+            candidates.append((0, span_txt, "scoped_negative"))
+    for span_txt in parameter_value_spans:
+        s_low = span_txt.lower()
+        if s_low not in seen_clauses and s_low not in tgt_lower:
+            seen_clauses.add(s_low)
+            candidates.append((1, span_txt, "parameter_value"))
     modality_priority = {
         "prohibition": 0,
         "hold": 1,
@@ -714,8 +883,10 @@ def evaluate_compaction_fidelity(
     total_src_chars = max(1, sum(len(s) for s in clean_sources))
 
     drift_polarities: list[str] = []
-    if (dropped_hedges + dropped_numbers + dropped_negations) > 0:
+    if (dropped_hedges + dropped_numbers + dropped_negations) > 0 or conflated_parameters > 0:
         drift_polarities.append("COMPRESSED")
+    if conflated_parameters > 0 and "CONFLATED" not in drift_polarities:
+        drift_polarities.append("CONFLATED")
     if (
         modality_drift
         or dropped_deontic_holds > 0
@@ -727,7 +898,9 @@ def evaluate_compaction_fidelity(
     if modality_inversions > 0:
         if "INVERTED" not in drift_polarities:
             drift_polarities.append("INVERTED")
-    if base_target_confidence > max_src + 0.02 or minted_numbers > 0:
+    if modality_hardening and "HARDENED" not in drift_polarities:
+        drift_polarities.append("HARDENED")
+    if base_target_confidence > max_src + 0.02 or minted_numbers > 0 or modality_hardening:
         if "INFLATED" not in drift_polarities:
             drift_polarities.append("INFLATED")
     if (dropped_open_questions + dropped_dissent) > 0 or silently_resolved:
@@ -748,6 +921,10 @@ def evaluate_compaction_fidelity(
         "hint_degradations": hint_degradations,
         "constraint_survival_rate": constraint_survival_rate,
         "modality_drift": modality_drift,
+        "modality_hardening": modality_hardening,
+        "dropped_search_radius": dropped_search_radius,
+        "conflated_parameters": conflated_parameters,
+        "cost_stripped": cost_stripped,
         "priority_drift": priority_drift,
         "silently_resolved": silently_resolved,
         "drift_polarities": drift_polarities,
@@ -823,6 +1000,10 @@ def evaluate_compaction_fidelity(
         "fidelity_watermark": fidelity_watermark,
         "claim_pointers": claim_pointers,
         "source_content_hashes": source_content_hashes,
+        "inherited_modality": inherited_modality,
+        "conflation_stubs": conflation_stubs,
+        "cost_anchors": cost_anchors,
+        "cost_stripped": cost_stripped,
     }
     if is_reconstructed_provenance:
         out["provenance_kind"] = "reconstructed"
@@ -896,13 +1077,25 @@ def normalize_write_provenance_metadata(meta: dict[str, Any] | None) -> dict[str
         or str(meta.get("provenance_kind") or "").strip().lower() == "cited"
     )
     is_inferred_rebuild = meta.get("refill_source") == "inferred_rebuild"
-    if not is_cited and not is_inferred_rebuild:
+    is_neg_claim = (
+        str(meta.get("claim_polarity") or "").strip().lower() == "negative"
+        or meta.get("is_negative_claim") is True
+    )
+    if not is_cited and not is_inferred_rebuild and not is_neg_claim:
         return meta
 
     out = dict(meta)
     if is_inferred_rebuild:
         out["provenance_kind"] = "reconstructed"
         out["advisory_only"] = True
+
+    if is_neg_claim:
+        sr = out.get("search_radius")
+        if (isinstance(sr, dict) and bool(sr)) or (isinstance(sr, str) and bool(sr.strip())):
+            out["negative_scope_status"] = "scoped_negative"
+        else:
+            out["negative_scope_status"] = "unscoped_negative"
+            out["advisory_only"] = True
 
     if is_cited:
         src_ref = out.get("source_ref")

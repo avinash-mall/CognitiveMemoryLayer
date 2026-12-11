@@ -172,7 +172,7 @@ def _is_hidden_tombstone(cand: RetrievedMemory) -> bool:
     if st_val in {"deleted", "archived", "superseded"}:
         return True
     c_meta = getattr(rec, "metadata", None) or {}
-    return bool(c_meta.get("tombstone_hidden"))
+    return bool(c_meta.get("tombstone_hidden") or c_meta.get("caveat_superseded_by"))
 
 
 def _build_completeness_manifest(

@@ -44,7 +44,13 @@ _PENDING_EPISTEMIC_STATES = frozenset({"pending", "unverified", "quarantined"})
 def _is_pending_record(rec: MemoryRecord) -> bool:
     meta = rec.metadata if isinstance(rec.metadata, dict) else {}
     state = str(meta.get("epistemic_state") or "").strip().lower()
-    return state in _PENDING_EPISTEMIC_STATES
+    if state in _PENDING_EPISTEMIC_STATES:
+        return True
+    commit_status = str(meta.get("commit_status") or "").strip().lower()
+    if commit_status in {"simulated", "expired_intention"}:
+        return True
+    evidence_class = str(meta.get("evidence_class") or "").strip().upper()
+    return evidence_class == "ACK_ONLY"
 
 
 _PROMPT_VERSION = "v3.1-exhaustive-conway-hypergraph-1"
@@ -886,6 +892,18 @@ class WindowedMicroSleepConsolidator:
                         "fidelity_watermark": chap_fidelity["fidelity_watermark"],
                         "claim_pointers": chap_fidelity["claim_pointers"],
                         "source_content_hashes": chap_fidelity["source_content_hashes"],
+                        "inherited_modality": chap_fidelity["inherited_modality"],
+                        **(
+                            {"conflation_stubs": chap_fidelity["conflation_stubs"]}
+                            if chap_fidelity.get("conflation_stubs")
+                            else {}
+                        ),
+                        **(
+                            {"cost_anchors": chap_fidelity["cost_anchors"]}
+                            if chap_fidelity.get("cost_anchors")
+                            else {}
+                        ),
+                        **({"cost_stripped": True} if chap_fidelity.get("cost_stripped") else {}),
                         **(
                             {"provenance_kind": "reconstructed"}
                             if chap_fidelity.get("provenance_kind") == "reconstructed"

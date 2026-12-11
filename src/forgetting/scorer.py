@@ -146,6 +146,13 @@ class RelevanceScorer:
         else:
             epistemic_role = "narrative"
 
+        if epistemic_role not in {"constraint", "anomaly"}:
+            attn_delta = str(rec_meta.get("attention_delta") or "").strip().lower()
+            if attn_delta == "no_effect":
+                total *= 0.65
+            elif attn_delta == "observed_only":
+                total *= 0.88
+
         suggested = self._suggest_action(
             total,
             record_type,

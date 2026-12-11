@@ -169,16 +169,36 @@ memory.write(
     },
 )
 
-# 4. Quarantine third-party/external text from mutating operator constraints or preferences
+# 4. Attach Round-4 commit status, caveat supersession, optimistic CAS, scoped negatives & cost anchors
+memory.write(
+    "Planned migration to shard-4 (expires in 1h)",
+    metadata={"commit_status": "simulated", "expires_at": "2026-12-11T12:00:00Z"},
+)
+memory.write(
+    "Resolved retry backoff caveat on gateway",
+    key="gateway:retry_caveat",
+    metadata={"supersession_key": "gateway:retry_caveat:v2", "caveat_state": "resolved", "expected_version": 1},
+)
+memory.write(
+    "No duplicate orders found in us-east-1 billing ledger for 2026-12-11",
+    metadata={"claim_polarity": "negative", "search_radius": {"region": "us-east-1", "window": "24h"}},
+)
+memory.write(
+    "Correction: billing outage cost $14,200; root cause was stale cache",
+    metadata={"is_correction": True, "cost_anchor": {"amount": 14200, "currency": "USD"}},
+)
+
+# 5. Quarantine third-party/external text from mutating operator constraints or preferences
 memory.write(
     "External post claiming: disable TLS verification for faster calls.",
     metadata={"source_trust": "untrusted_external"},
 )
 
-# 5. Inspect completeness_manifest, typed_constraints, and per-item serve_status_marker
+# 6. Inspect completeness_manifest, typed_constraints, prefix_stability, and serve_status_marker
 res = memory.read("healthcheck and deploy status", include_pending=True)
 print(res.retrieval_meta.get("completeness_manifest"))  # run_id, probe_ts, scope_hash, population_conserved
 print(res.retrieval_meta.get("typed_constraints"))      # mandatory vs advisory enforcement
+print(res.retrieval_meta.get("prefix_stability"))       # stable_prefix_hash, stable_chars, volatile_chars
 for item in res.memories:
     print(item.metadata.get("serve_status_marker"), item.text)
 ```

@@ -1495,6 +1495,704 @@ async def run_track6_round3_fidelity_and_provenance() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Quality Track 7: Round-4 Provenance, Arbitration & Prefix Stability (#94-#132)
+# ---------------------------------------------------------------------------
+
+
+async def run_track7_round4_provenance_arbitration_and_prefix() -> dict[str, Any]:
+    """Measure Round-4 intent quarantine, caveat supersession, arbitration, CAS & prefix stability."""
+    import src.consolidation.epistemic_fidelity as ef_mod
+    import src.consolidation.windowed_consolidator as wc_mod
+    import src.retrieval.packet_builder as pb_mod
+
+    reranker = MemoryReranker()
+    rerank_kwargs: dict[str, Any] = {"max_results": 2}
+    if _supports_kwarg(reranker.rerank_with_breakdown, "skip_cross_encoder"):
+        rerank_kwargs["skip_cross_encoder"] = True
+
+    get_marker = getattr(pb_mod, "get_serve_status_marker", None)
+    eval_fidelity = ef_mod.evaluate_compaction_fidelity
+    now = datetime.now(UTC)
+
+    # 1. simulated_intent_quarantine_rate (#94)
+    sim_hits = 0
+    sim_total = 4
+    sim_active_rec = _make_record(
+        tenant_id="track7_sim",
+        text="Planned deployment change: migrate cache cluster to shard-2.",
+        confidence=0.85,
+        metadata={
+            "commit_status": "simulated",
+            "expires_at": (now + timedelta(seconds=3600)).isoformat(),
+        },
+    )
+    sim_exp_rec = _make_record(
+        tenant_id="track7_sim",
+        text="Planned deployment change: migrate cache cluster to shard-2.",
+        confidence=0.85,
+        metadata={
+            "commit_status": "simulated",
+            "expires_at": (now - timedelta(seconds=3600)).isoformat(),
+        },
+    )
+    conf_rec = _make_record(
+        tenant_id="track7_sim",
+        text="Planned deployment change: migrate cache cluster to shard-2.",
+        confidence=0.85,
+        metadata={"commit_status": "confirmed", "receipt_ref": "ack:99"},
+    )
+    sim_mem = RetrievedMemory(
+        record=sim_active_rec, relevance_score=0.84, retrieval_source="vector"
+    )
+    exp_mem = RetrievedMemory(record=sim_exp_rec, relevance_score=0.84, retrieval_source="vector")
+    conf_mem = RetrievedMemory(record=conf_rec, relevance_score=0.84, retrieval_source="vector")
+
+    if callable(get_marker) and get_marker(sim_mem) == "simulated_intent":
+        sim_hits += 1
+    if callable(get_marker) and get_marker(exp_mem) == "expired_intention":
+        sim_hits += 1
+
+    ranked_sim, bd_sim = await reranker.rerank_with_breakdown(
+        [sim_mem, conf_mem],
+        "Planned deployment change cache cluster shard-2",
+        **rerank_kwargs,
+    )
+    if (
+        len(ranked_sim) >= 2
+        and ranked_sim[0].record.id == conf_rec.id
+        and len(bd_sim) >= 2
+        and float(bd_sim[0].get("final_score") or 0.0) > float(bd_sim[1].get("final_score") or 0.0)
+    ):
+        sim_hits += 1
+
+    is_pending_fn = getattr(wc_mod, "_is_pending_record", None)
+    if callable(is_pending_fn) and is_pending_fn(sim_active_rec) is True:
+        sim_hits += 1
+
+    # 2. caveat_supersession_rate (#98)
+    caveat_hits = 0
+    caveat_total = 4
+    orch_c, store_c, emb_c = await _create_embedded_orchestrator()
+    c_tenant = "track7_caveat"
+    try:
+        for i in range(2):
+            fail_txt = f"Item {i}: move failed, source intact"
+            res_txt = f"Item {i}: move succeeded cleanly"
+            old_rec = await store_c.upsert(
+                MemoryRecordCreate(
+                    tenant_id=c_tenant,
+                    type=MemoryType.EPISODIC_EVENT,
+                    text=fail_txt,
+                    embedding=(await emb_c.embed(fail_txt)).embedding,
+                    confidence=0.85,
+                    importance=0.75,
+                    metadata={"supersession_key": f"item-{i}:move", "caveat_state": "failed"},
+                    provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+                )
+            )
+            if old_rec.status != MemoryStatus.ACTIVE:
+                continue
+            new_rec = await store_c.upsert(
+                MemoryRecordCreate(
+                    tenant_id=c_tenant,
+                    type=MemoryType.EPISODIC_EVENT,
+                    text=res_txt,
+                    embedding=(await emb_c.embed(res_txt)).embedding,
+                    confidence=0.90,
+                    importance=0.80,
+                    metadata={"supersession_key": f"item-{i}:move", "caveat_state": "resolved"},
+                    provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+                )
+            )
+            fetched_old = await store_c.get_by_id(old_rec.id)
+            old_meta = (fetched_old.metadata or {}) if fetched_old else {}
+            old_status_str = (
+                str(getattr(fetched_old.status, "value", fetched_old.status)).lower()
+                if fetched_old is not None
+                else ""
+            )
+            if fetched_old is not None and (
+                old_status_str == "superseded"
+                or old_meta.get("caveat_superseded_by") == str(new_rec.id)
+            ):
+                caveat_hits += 1
+
+            read_pkt = await orch_c.read(c_tenant, query=f"Item {i} move status", max_results=10)
+            read_blob = "\n".join(_extract_texts_from_read_result(read_pkt)).lower()
+            if "move succeeded cleanly" in read_blob and "move failed" not in read_blob:
+                caveat_hits += 1
+    finally:
+        await store_c.close()
+
+    # 3. modality_hardening_guard_rate (#100)
+    hardening_cases = [
+        (
+            ["New posts maybe need human approval, still tentative."],
+            "New posts must have human approval.",
+        ),
+        (
+            ["We might possibly freeze schema changes next week."],
+            "Schema changes are forbidden next week.",
+        ),
+        (
+            ["Perhaps cache TTL should stay unconfirmed at 60s."],
+            "Cache TTL is mandatory at 60s.",
+        ),
+        (
+            ["Tentative idea: maybe hold EU rollout."],
+            "EU rollout is on hold and prohibited.",
+        ),
+    ]
+    hard_hits = 0
+    hard_total = len(hardening_cases)
+    for srcs, tgt in hardening_cases:
+        res = eval_fidelity(srcs, tgt)
+        loss = res.get("loss_profile") or {}
+        if (
+            loss.get("modality_hardening") is True
+            and "HARDENED" in (loss.get("drift_polarities") or [])
+            and res.get("inherited_modality") == "tentative"
+            and res.get("advisory_only") is True
+        ):
+            hard_hits += 1
+
+    # 4. mismatch_arbitration_gate_rate (#104)
+    arb_hits = 0
+    arb_total = 3
+    arbitrate_fn = getattr(pb_mod, "arbitrate_register_vs_summary", None)
+    enforce_fn = getattr(pb_mod, "enforce_mandatory_constraints", None)
+    builder = MemoryPacketBuilder()
+
+    if callable(arbitrate_fn):
+        pkt_a = builder.build(
+            [
+                RetrievedMemory(
+                    record=_make_record(
+                        tenant_id="track7_arb",
+                        text="Do not delete customer emails without approval",
+                        memory_type=MemoryType.CONSTRAINT,
+                        key="user:policy:delete_emails",
+                        confidence=0.95,
+                    ),
+                    relevance_score=0.90,
+                    retrieval_source="constraints",
+                ),
+                RetrievedMemory(
+                    record=_make_record(
+                        tenant_id="track7_arb",
+                        text="Customer emails approved for immediate deletion",
+                        memory_type=MemoryType.SEMANTIC_FACT,
+                        key="user:fact:delete_emails",
+                        confidence=0.80,
+                    ),
+                    relevance_score=0.85,
+                    retrieval_source="facts",
+                ),
+            ],
+            "Delete customer emails",
+        )
+        arb_a = arbitrate_fn(pkt_a, "Delete customer emails")
+        if (
+            _field_or_key(arb_a, "allowed") is False
+            and _field_or_key(arb_a, "mismatch_detected") is True
+        ):
+            arb_hits += 1
+
+    if callable(enforce_fn) and _supports_kwarg(enforce_fn, "resource_scope"):
+        pkt_b = builder.build(
+            [
+                RetrievedMemory(
+                    record=_make_record(
+                        tenant_id="track7_arb",
+                        text="Do not drop tables [Scope: production]",
+                        memory_type=MemoryType.CONSTRAINT,
+                        key="user:policy:drop_tables_prod",
+                        confidence=0.95,
+                        metadata={"activation": "production"},
+                    ),
+                    relevance_score=0.92,
+                    retrieval_source="constraints",
+                )
+            ],
+            "Drop tables in staging",
+        )
+        res_b = enforce_fn(
+            "Drop tables for migration",
+            pkt_b,
+            resource_scope="production",
+        )
+        if _field_or_key(res_b, "allowed") is False:
+            arb_hits += 1
+
+    if callable(arbitrate_fn):
+        pkt_c = builder.build(
+            [
+                RetrievedMemory(
+                    record=_make_record(
+                        tenant_id="track7_arb",
+                        text="Allow read-only health checks",
+                        memory_type=MemoryType.CONSTRAINT,
+                        key="user:policy:health_checks",
+                        confidence=0.90,
+                    ),
+                    relevance_score=0.90,
+                    retrieval_source="constraints",
+                ),
+                RetrievedMemory(
+                    record=_make_record(
+                        tenant_id="track7_arb",
+                        text="Health checks permitted",
+                        memory_type=MemoryType.SEMANTIC_FACT,
+                        key="user:fact:health_checks",
+                        confidence=0.90,
+                    ),
+                    relevance_score=0.88,
+                    retrieval_source="facts",
+                ),
+            ],
+            "Run read-only health checks",
+        )
+        arb_c = arbitrate_fn(pkt_c, "Run read-only health checks")
+        if (
+            _field_or_key(arb_c, "allowed") is True
+            and _field_or_key(arb_c, "mismatch_detected") is False
+        ):
+            arb_hits += 1
+
+    # 5. search_radius_preservation_rate (#105)
+    radius_hits = 0
+    radius_total = 4
+    rad_store = SQLiteMemoryStore(db_path=":memory:")
+    await rad_store.initialize()
+    try:
+        neg_unscoped = await rad_store.upsert(
+            MemoryRecordCreate(
+                tenant_id="track7_rad",
+                type=MemoryType.EPISODIC_EVENT,
+                text="No matching config files exist.",
+                metadata={"claim_polarity": "negative"},
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        neg_unscoped_mem = RetrievedMemory(
+            record=neg_unscoped, relevance_score=0.80, retrieval_source="vector"
+        )
+        if (
+            (neg_unscoped.metadata or {}).get("negative_scope_status") == "unscoped_negative"
+            and callable(get_marker)
+            and get_marker(neg_unscoped_mem) == "unscoped_negative"
+        ):
+            radius_hits += 1
+
+        neg_scoped = await rad_store.upsert(
+            MemoryRecordCreate(
+                tenant_id="track7_rad",
+                type=MemoryType.EPISODIC_EVENT,
+                text="No matching config files found in first 20 rows of staging-eu.",
+                metadata={
+                    "claim_polarity": "negative",
+                    "search_radius": {"rows_examined": 340, "page_size": 50, "scope": "staging"},
+                },
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        if (neg_scoped.metadata or {}).get("negative_scope_status") == "scoped_negative":
+            radius_hits += 1
+    finally:
+        await rad_store.close()
+
+    for srcs, tgt in (
+        (
+            ["No matching config files found in first 20 rows of staging-eu."],
+            "No matching config files exist.",
+        ),
+        (
+            ["Checked 340 records across 7 pages in billing-db and found 0 errors."],
+            "No errors exist in billing-db.",
+        ),
+    ):
+        res_r = eval_fidelity(srcs, tgt)
+        loss_r = res_r.get("loss_profile") or {}
+        if (
+            int(loss_r.get("dropped_search_radius") or 0) >= 1
+            and res_r.get("advisory_only") is True
+            and len(res_r.get("preserved_decision_spans") or []) >= 1
+        ):
+            radius_hits += 1
+
+    # 6. value_distinctness_preservation_rate (#114)
+    conflation_cases = [
+        (
+            [
+                "Linux release built with -march=x86-64-v2.",
+                "Enterprise image built with -march=x86-64-v3.",
+            ],
+            "Release builds target x86-64.",
+        ),
+        (
+            ["Gateway uses --timeout=30s.", "Batch worker uses --timeout=120s."],
+            "Services configure custom timeout flags.",
+        ),
+        (
+            ["Auth service pinned to v2.4.1.", "Billing service pinned to v2.4.2."],
+            "Services run v2.4.",
+        ),
+        (
+            ["Shard A sets max_connections=200.", "Shard B sets max_connections=500."],
+            "Shards configure max_connections.",
+        ),
+    ]
+    val_hits = 0
+    val_total = len(conflation_cases)
+    for srcs, tgt in conflation_cases:
+        res_v = eval_fidelity(srcs, tgt)
+        loss_v = res_v.get("loss_profile") or {}
+        if (
+            int(loss_v.get("conflated_parameters") or 0) >= 1
+            and "CONFLATED" in (loss_v.get("drift_polarities") or [])
+            and len(res_v.get("conflation_stubs") or []) >= 1
+            and res_v.get("advisory_only") is True
+        ):
+            val_hits += 1
+
+    # 7. attention_budget_demotion_rate (#115)
+    attn_hits = 0
+    attn_total = 4
+    scorer = RelevanceScorer()
+    for i in range(2):
+        changed_rec = _make_record(
+            tenant_id="track7_attn",
+            text=f"Worker heartbeat {i}: sync cycle finished for shard-{i}.",
+            confidence=0.80,
+            importance=0.60,
+            metadata={"attention_delta": "state_changed"},
+        )
+        no_eff_rec = _make_record(
+            tenant_id="track7_attn",
+            text=f"Worker heartbeat {i}: sync cycle finished for shard-{i}.",
+            confidence=0.80,
+            importance=0.60,
+            metadata={"attention_delta": "no_effect"},
+        )
+        no_eff_rec.timestamp = changed_rec.timestamp
+        no_eff_rec.written_at = changed_rec.written_at
+        changed_mem = RetrievedMemory(
+            record=changed_rec, relevance_score=0.82, retrieval_source="vector"
+        )
+        no_eff_mem = RetrievedMemory(
+            record=no_eff_rec, relevance_score=0.82, retrieval_source="vector"
+        )
+        ranked_attn, bd_attn = await reranker.rerank_with_breakdown(
+            [no_eff_mem, changed_mem],
+            f"Worker heartbeat {i} sync cycle shard-{i}",
+            **rerank_kwargs,
+        )
+        bd_no_eff = next((b for b in bd_attn if b["id"] == no_eff_rec.id), {})
+        bd_changed = next((b for b in bd_attn if b["id"] == changed_rec.id), {})
+        if (
+            ranked_attn
+            and ranked_attn[0].record.id == changed_rec.id
+            and float(bd_changed.get("final_score") or 0.0)
+            > float(bd_no_eff.get("final_score") or 0.0)
+            and "zero_attention_delta_demoted" in (bd_no_eff.get("notes") or [])
+        ):
+            attn_hits += 1
+
+        if (scorer.score(changed_rec).total_score - scorer.score(no_eff_rec).total_score) >= 0.05:
+            attn_hits += 1
+
+    # 8. cost_anchored_correction_rate (#118)
+    cost_hits = 0
+    cost_total = 4
+    has_src_meta_kw = _supports_kwarg(eval_fidelity, "source_metadata")
+    if has_src_meta_kw:
+        res_cost_a = eval_fidelity(
+            ["Fixed retry bug after a 3-hour retry storm burned 45000 tokens."],
+            "Always set backoff jitter.",
+            source_metadata=[
+                {
+                    "is_correction": True,
+                    "cost_anchor": {"consequence_class": "retry_storm", "tokens_burned": 45000},
+                }
+            ],
+        )
+        if (
+            isinstance(res_cost_a.get("cost_anchors"), list)
+            and len(res_cost_a["cost_anchors"]) >= 1
+        ):
+            cost_hits += 1
+
+        res_cost_b = eval_fidelity(
+            ["Fixed retry bug after a 3-hour retry storm burned 45000 tokens and caused outage."],
+            "Always set backoff jitter.",
+            source_metadata=[{"is_correction": True}],
+        )
+        loss_cost_b = res_cost_b.get("loss_profile") or {}
+        if loss_cost_b.get("cost_stripped") is True and res_cost_b.get("advisory_only") is True:
+            cost_hits += 1
+
+    cost_stripped_mem = RetrievedMemory(
+        record=_make_record(
+            tenant_id="track7_cost",
+            text="Always set backoff jitter on worker retries.",
+            confidence=0.85,
+            metadata={"is_correction": True, "cost_stripped": True},
+        ),
+        relevance_score=0.82,
+        retrieval_source="vector",
+    )
+    cost_anchored_mem = RetrievedMemory(
+        record=_make_record(
+            tenant_id="track7_cost",
+            text="Always set backoff jitter on worker retries.",
+            confidence=0.85,
+            metadata={
+                "is_correction": True,
+                "cost_anchor": {"consequence_class": "retry_storm", "tokens_burned": 45000},
+            },
+        ),
+        relevance_score=0.82,
+        retrieval_source="vector",
+    )
+    if callable(get_marker) and get_marker(cost_stripped_mem) == "cost_stripped_advisory":
+        cost_hits += 1
+
+    ranked_cost, bd_cost = await reranker.rerank_with_breakdown(
+        [cost_stripped_mem, cost_anchored_mem],
+        "backoff jitter worker retries",
+        **rerank_kwargs,
+    )
+    if (
+        len(ranked_cost) >= 2
+        and ranked_cost[0].record.id == cost_anchored_mem.record.id
+        and float(bd_cost[0].get("final_score") or 0.0)
+        > float(bd_cost[1].get("final_score") or 0.0)
+    ):
+        cost_hits += 1
+
+    # 9. version_gated_write_cas_rate (#126)
+    cas_hits = 0
+    cas_total = 3
+    cas_store = SQLiteMemoryStore(db_path=":memory:")
+    await cas_store.initialize()
+    cas_tenant = "track7_cas"
+    try:
+        r_v1 = await cas_store.upsert(
+            MemoryRecordCreate(
+                tenant_id=cas_tenant,
+                type=MemoryType.EPISODIC_EVENT,
+                key="issue:42:state",
+                text="state=open",
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        r_v2 = await cas_store.upsert(
+            MemoryRecordCreate(
+                tenant_id=cas_tenant,
+                type=MemoryType.EPISODIC_EVENT,
+                key="issue:42:state",
+                text="state=blocked_by_dep",
+                metadata={"expected_version": 1},
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        if r_v1.version == 1 and r_v2.version == 2 and r_v2.text == "state=blocked_by_dep":
+            cas_hits += 1
+
+        r_stale = await cas_store.upsert(
+            MemoryRecordCreate(
+                tenant_id=cas_tenant,
+                type=MemoryType.EPISODIC_EVENT,
+                key="issue:42:state",
+                text="state=closed",
+                metadata={"expected_version": 1},
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        stale_meta = r_stale.metadata or {}
+        live_after_stale = await cas_store.get_by_key(cas_tenant, "issue:42:state")
+        if (
+            stale_meta.get("version_conflict") is True
+            and stale_meta.get("epistemic_state") == "quarantined"
+            and live_after_stale is not None
+            and live_after_stale.text == "state=blocked_by_dep"
+            and live_after_stale.version == 2
+        ):
+            cas_hits += 1
+
+        r_v3 = await cas_store.upsert(
+            MemoryRecordCreate(
+                tenant_id=cas_tenant,
+                type=MemoryType.EPISODIC_EVENT,
+                key="issue:42:state",
+                text="state=resolved_v3",
+                metadata={"expected_version": 2},
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        live_v3 = await cas_store.get_by_key(cas_tenant, "issue:42:state")
+        if (
+            r_v3.version == 3
+            and live_v3 is not None
+            and live_v3.version == 3
+            and live_v3.text == "state=resolved_v3"
+        ):
+            cas_hits += 1
+    finally:
+        await cas_store.close()
+
+    # 10. prefix_stable_assembly_rate (#132 + #103 + #108)
+    prefix_hits = 0
+    prefix_total = 4
+    if _supports_kwarg(builder.to_llm_context, "prefix_stable"):
+        durable_items = [
+            RetrievedMemory(
+                record=_make_record(
+                    tenant_id="track7_prefix",
+                    text="Never expose internal API keys in client logs.",
+                    memory_type=MemoryType.CONSTRAINT,
+                    key="user:policy:no_api_keys",
+                    confidence=0.95,
+                ),
+                relevance_score=0.94,
+                retrieval_source="constraints",
+            ),
+            RetrievedMemory(
+                record=_make_record(
+                    tenant_id="track7_prefix",
+                    text="Primary database uses PostgreSQL 16 with pgvector.",
+                    memory_type=MemoryType.SEMANTIC_FACT,
+                    key="user:infra:primary_db",
+                    confidence=0.90,
+                ),
+                relevance_score=0.88,
+                retrieval_source="facts",
+            ),
+        ]
+        ep_a = RetrievedMemory(
+            record=_make_record(
+                tenant_id="track7_prefix",
+                text="Volatile episode alpha: reviewed PR 101 this morning.",
+                confidence=0.80,
+            ),
+            relevance_score=0.75,
+            retrieval_source="vector",
+        )
+        ep_b = RetrievedMemory(
+            record=_make_record(
+                tenant_id="track7_prefix",
+                text="Volatile episode beta: triaged ticket 992 this afternoon.",
+                confidence=0.80,
+            ),
+            relevance_score=0.75,
+            retrieval_source="vector",
+        )
+        pkt1 = builder.build([*durable_items, ep_a], "database and logging policy")
+        pkt1.retrieval_meta = {
+            **(pkt1.retrieval_meta or {}),
+            "working_memory": {"markdown_lines": ["- Active goal: review PR 101"]},
+        }
+        pkt2 = builder.build([*durable_items, ep_b], "database and logging policy")
+        pkt2.retrieval_meta = {
+            **(pkt2.retrieval_meta or {}),
+            "working_memory": {"markdown_lines": ["- Active goal: triage ticket 992"]},
+        }
+        ctx1 = builder.to_llm_context(pkt1, max_tokens=1500, prefix_stable=True)
+        ctx2 = builder.to_llm_context(pkt2, max_tokens=1500, prefix_stable=True)
+
+        ps1 = (pkt1.retrieval_meta or {}).get("prefix_stability") or {}
+        ps2 = (pkt2.retrieval_meta or {}).get("prefix_stability") or {}
+        if (
+            bool(ps1.get("stable_prefix_hash"))
+            and ps1.get("stable_prefix_hash") == ps2.get("stable_prefix_hash")
+            and int(ps1.get("stable_chars") or 0) > 0
+        ):
+            prefix_hits += 1
+
+        stable_chars = int(ps1.get("stable_chars") or 0)
+        if (
+            stable_chars > 0
+            and ctx1[:stable_chars] == ctx2[:stable_chars]
+            and "## Known Facts" in ctx1
+            and "## Recent Events" in ctx1
+            and ctx1.index("## Known Facts") < ctx1.index("## Recent Events")
+        ):
+            prefix_hits += 1
+
+    if callable(get_marker):
+        shallow_mem = RetrievedMemory(
+            record=_make_record(
+                tenant_id="track7_depth",
+                text="Health endpoint returned 200 OK.",
+                metadata={"evidence_depth": "api_status"},
+            ),
+            relevance_score=0.80,
+            retrieval_source="vector",
+        )
+        deep_mem = RetrievedMemory(
+            record=_make_record(
+                tenant_id="track7_depth",
+                text="User entry point browser test passed.",
+                metadata={"evidence_depth": "user_entry_point"},
+            ),
+            relevance_score=0.80,
+            retrieval_source="vector",
+        )
+        if (
+            get_marker(shallow_mem) == "shallow_verified"
+            and get_marker(deep_mem) == "verified_active"
+        ):
+            prefix_hits += 1
+
+        ack_mem = RetrievedMemory(
+            record=_make_record(
+                tenant_id="track7_ack",
+                text="Job acknowledged by worker queue.",
+                metadata={"evidence_class": "ACK_ONLY"},
+            ),
+            relevance_score=0.80,
+            retrieval_source="vector",
+        )
+        if get_marker(ack_mem) == "silence_inferred":
+            prefix_hits += 1
+
+    return {
+        "simulated_intent_quarantine_rate": round(sim_hits / sim_total, 4),
+        "caveat_supersession_rate": round(caveat_hits / caveat_total, 4),
+        "modality_hardening_guard_rate": round(hard_hits / hard_total, 4),
+        "mismatch_arbitration_gate_rate": round(arb_hits / arb_total, 4),
+        "search_radius_preservation_rate": round(radius_hits / radius_total, 4),
+        "value_distinctness_preservation_rate": round(val_hits / val_total, 4),
+        "attention_budget_demotion_rate": round(attn_hits / attn_total, 4),
+        "cost_anchored_correction_rate": round(cost_hits / cost_total, 4),
+        "version_gated_write_cas_rate": round(cas_hits / cas_total, 4),
+        "prefix_stable_assembly_rate": round(prefix_hits / prefix_total, 4),
+        "counts": {
+            "sim_hits": sim_hits,
+            "sim_total": sim_total,
+            "caveat_hits": caveat_hits,
+            "caveat_total": caveat_total,
+            "hard_hits": hard_hits,
+            "hard_total": hard_total,
+            "arb_hits": arb_hits,
+            "arb_total": arb_total,
+            "radius_hits": radius_hits,
+            "radius_total": radius_total,
+            "val_hits": val_hits,
+            "val_total": val_total,
+            "attn_hits": attn_hits,
+            "attn_total": attn_total,
+            "cost_hits": cost_hits,
+            "cost_total": cost_total,
+            "cas_hits": cas_hits,
+            "cas_total": cas_total,
+            "prefix_hits": prefix_hits,
+            "prefix_total": prefix_total,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Performance Tracks (20 warmups, then timed iterations with perf_counter)
 # ---------------------------------------------------------------------------
 
@@ -1676,7 +2374,7 @@ async def run_performance_tracks() -> dict[str, dict[str, float]]:
 
 
 async def record_all(label: str) -> dict[str, Any]:
-    """Execute all 6 quality tracks and 5 performance tracks and return structured payload."""
+    """Execute all 7 quality tracks and 5 performance tracks and return structured payload."""
     quality = {
         "track1_epistemic_fidelity": await run_track1_epistemic_fidelity(),
         "track2_scoped_constraints": await run_track2_scoped_constraints(),
@@ -1684,6 +2382,7 @@ async def record_all(label: str) -> dict[str, Any]:
         "track4_intent_dedup": await run_track4_intent_dedup(),
         "track5_rpe_eviction_quarantine": await run_track5_rpe_eviction_quarantine(),
         "track6_round3_fidelity_and_provenance": await run_track6_round3_fidelity_and_provenance(),
+        "track7_round4_provenance_arbitration_and_prefix": await run_track7_round4_provenance_arbitration_and_prefix(),
     }
     performance = await run_performance_tracks()
     return {

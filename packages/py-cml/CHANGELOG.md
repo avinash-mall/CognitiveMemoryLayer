@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Round-4 Caveat Supersession, Atomic CAS & Provenance/Arbitration Parity (`cml.storage.sqlite_store`, `src/`)**:
+  - Added `supersession_key` + `caveat_state` failure-caveat archiving (`caveat_superseded_by`, `tombstone_hidden=True`) and atomic `expected_version` CAS (`:version_conflict:` quarantine + `stale_version_write_rejected` journal entry) in `SQLiteMemoryStore.upsert()`.
+  - Integrated `evaluate_commit_status()` (`simulated_intent` / `expired_intention` quarantine & consolidation blocking), `modality_hardening` (`HARDENED`), `arbitrate_register_vs_summary()` (`register_summary_mismatch` & `resource_scope`), `unscoped_negative` / `dropped_search_radius`, `conflated_parameters` (`CONFLATED` + `conflation_stubs`), `attention_delta` demotion, `cost_anchors` / `cost_stripped`, `evidence_depth` / `claim_volatility` decay, and `to_llm_context(..., prefix_stable=True)`.
+  - Verified **`32 / 32` (`1.0000`)** across all 7 quality tracks (`evaluation/results/v33_round4_2026-12-11_ab_summary.json`) with `-15.7%` p50 embedded write and `-1.8%` p50 embedded read latency improvements vs `control_v33_r3`.
 - **Swap-Time Anti-Resurrection & Attempt-Identity Dedup Isolation (`cml.storage.sqlite_store`)**:
   - Added retired-hash tracking and `swap_clause` generation in `SQLiteMemoryStore.upsert()` so unattributed replays of soft-deleted or hard-deleted records are quarantined (`epistemic_state="quarantined"`, `resurrection_detected=True`, `transition="resurrection_quarantined"`), while explicit `write_intent in {"revert", "deliberate_revert", "restore"}` restores active visibility with `transition="deliberate_revert"` and `prior_retired_id`.
   - Isolated `(logical_id, attempt_id)` attempt records in episodic dedup hashing and `WriteGate`, paired with `detect_attempt_identity_collisions()` and `CONFLICT:ATTEMPT_IDENTITY` journaling.

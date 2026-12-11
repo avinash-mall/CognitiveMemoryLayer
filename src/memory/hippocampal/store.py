@@ -460,6 +460,24 @@ class HippocampalStore:
                 "verifier_lineage",
                 "validator_runs",
                 "validator_disagreements",
+                "commit_status",
+                "expires_at",
+                "receipt_ref",
+                "op_intent",
+                "supersession_key",
+                "caveat_state",
+                "claim_polarity",
+                "is_negative_claim",
+                "search_radius",
+                "attention_delta",
+                "is_correction",
+                "cost_anchor",
+                "cost_stripped",
+                "expected_version",
+                "evidence_depth",
+                "evidence_class",
+                "checked_at",
+                "claim_volatility",
             ):
                 if _fwd_key in chunk_meta and _fwd_key not in system_metadata:
                     system_metadata[_fwd_key] = chunk_meta[_fwd_key]
@@ -612,17 +630,16 @@ class HippocampalStore:
             if isinstance(request_metadata, dict)
             else ""
         )
-        if _ep_state not in {"pending", "unverified", "quarantined"}:
-            _unquarantined = [
-                r
-                for r in results
-                if str((getattr(r, "metadata", None) or {}).get("epistemic_state") or "")
-                .strip()
-                .lower()
-                not in {"pending", "unverified", "quarantined"}
-            ]
-            if _unquarantined:
-                await self._store_prospective_indexes(_unquarantined, aligned_unified)
+        _commit_state = (
+            str((request_metadata or {}).get("commit_status") or "").strip().lower()
+            if isinstance(request_metadata, dict)
+            else ""
+        )
+        if _ep_state not in {"pending", "unverified", "quarantined"} and _commit_state not in {
+            "simulated",
+            "expired_intention",
+        }:
+            await self._store_prospective_indexes(results, aligned_unified)
 
         structlog.get_logger("encode_timing").info(
             "encode_batch_full_timing",
@@ -745,8 +762,14 @@ class HippocampalStore:
 
         pairs: list[tuple[MemoryRecord, str]] = []
         for record, unified in zip(records, unified_results, strict=False):
-            rec_ep = str((record.metadata or {}).get("epistemic_state") or "").strip().lower()
-            if rec_ep in {"pending", "unverified", "quarantined"}:
+            rec_meta = record.metadata if isinstance(record.metadata, dict) else {}
+            rec_ep = str(rec_meta.get("epistemic_state") or "").strip().lower()
+            rec_commit = str(rec_meta.get("commit_status") or "").strip().lower()
+            if (
+                rec_ep in {"pending", "unverified", "quarantined"}
+                or rec_commit in {"simulated", "expired_intention"}
+                or rec_meta.get("version_conflict") is True
+            ):
                 continue
             implications = getattr(unified, "prospective_implications", None) if unified else None
             if not implications:

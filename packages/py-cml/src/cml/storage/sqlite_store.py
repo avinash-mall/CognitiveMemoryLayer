@@ -408,7 +408,7 @@ class SQLiteMemoryStore(MemoryStoreBase):
             if record.key:
                 async with self._db.execute(
                     """
-                    SELECT id, status FROM memories
+                    SELECT id, status, version FROM memories
                     WHERE tenant_id = ? AND (key = ? OR content_hash = ?)
                     ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, written_at DESC
                     LIMIT 1
@@ -419,7 +419,7 @@ class SQLiteMemoryStore(MemoryStoreBase):
             else:
                 async with self._db.execute(
                     """
-                    SELECT id, status FROM memories
+                    SELECT id, status, version FROM memories
                     WHERE tenant_id = ? AND content_hash = ?
                     ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, written_at DESC
                     LIMIT 1
@@ -427,7 +427,30 @@ class SQLiteMemoryStore(MemoryStoreBase):
                     (record.tenant_id, content_hash),
                 ) as cursor:
                     row = await cursor.fetchone()
-            if row is not None and str(row[1]) == MemoryStatus.ACTIVE.value:
+
+            version_conflict = False
+            conflict_existing_id = ""
+            conflict_cur_ver = 1
+            conflict_exp_ver: int | None = None
+            if (
+                row is not None
+                and str(row[1]) == MemoryStatus.ACTIVE.value
+                and meta_dict.get("expected_version") is not None
+            ):
+                try:
+                    conflict_exp_ver = int(meta_dict["expected_version"])
+                except (TypeError, ValueError):
+                    conflict_exp_ver = None
+                conflict_cur_ver = int(row[2] or 1)
+                if conflict_exp_ver is not None and conflict_exp_ver != conflict_cur_ver:
+                    version_conflict = True
+                    conflict_existing_id = str(row[0])
+
+            if (
+                row is not None
+                and str(row[1]) == MemoryStatus.ACTIVE.value
+                and not version_conflict
+            ):
                 existing_id = UUID(row[0])
                 await self._db.execute(
                     """
@@ -470,30 +493,57 @@ class SQLiteMemoryStore(MemoryStoreBase):
                 target_id = existing_id
             else:
                 retired_match: tuple[str, str] | None = None
-                if row is not None and str(row[1]) != MemoryStatus.ACTIVE.value:
-                    retired_match = (str(row[0]), str(row[1]))
-                elif row is None:
-                    retired_match = self._retired_hashes.get(
-                        (record.tenant_id, content_hash)
-                    ) or self._retired_hashes.get((record.tenant_id, base_hash))
-                if (
-                    retired_match is not None
-                    and not write_intent
-                    and not meta_dict.get("allow_resurrect")
-                ):
-                    meta_dict["epistemic_state"] = "quarantined"
-                    meta_dict["resurrection_detected"] = True
-                    meta_dict["swap_clause"] = {
-                        "intent_tag": "none",
-                        "transition": "resurrection_quarantined",
-                        "prior_retired_id": retired_match[0],
-                        "prior_retired_status": retired_match[1],
-                        "actor": actor,
-                        "timestamp": now.isoformat(),
-                    }
+                if not version_conflict:
+                    if row is not None and str(row[1]) != MemoryStatus.ACTIVE.value:
+                        retired_match = (str(row[0]), str(row[1]))
+                    elif row is None:
+                        retired_match = self._retired_hashes.get(
+                            (record.tenant_id, content_hash)
+                        ) or self._retired_hashes.get((record.tenant_id, base_hash))
+                    if (
+                        retired_match is not None
+                        and not write_intent
+                        and not meta_dict.get("allow_resurrect")
+                    ):
+                        meta_dict["epistemic_state"] = "quarantined"
+                        meta_dict["resurrection_detected"] = True
+                        meta_dict["swap_clause"] = {
+                            "intent_tag": "none",
+                            "transition": "resurrection_quarantined",
+                            "prior_retired_id": retired_match[0],
+                            "prior_retired_status": retired_match[1],
+                            "actor": actor,
+                            "timestamp": now.isoformat(),
+                        }
 
                 record_id = uuid4()
-                if write_intent in {"repair", "retry", "reverify", "backfill"}:
+                insert_key = record.key
+                insert_hash = content_hash
+                if version_conflict:
+                    insert_key = (
+                        f"{record.key}:version_conflict:{uuid4().hex[:8]}" if record.key else None
+                    )
+                    insert_hash = self._hash_content(
+                        f"{record.text}|vc|{uuid4().hex}", record.tenant_id
+                    )
+                    meta_dict["version_conflict"] = True
+                    meta_dict["epistemic_state"] = "quarantined"
+                    meta_dict["actual_version"] = conflict_cur_ver
+                    meta_dict["expected_version"] = conflict_exp_ver
+                    meta_dict["conflict_target_key"] = record.key or ""
+                    try:
+                        from src.retrieval.reality_monitor import record_contradiction
+
+                        record_contradiction(
+                            record.tenant_id,
+                            record.key or record.text[:80],
+                            "stale_version_write_rejected",
+                            f"expected_version={conflict_exp_ver} != actual_version={conflict_cur_ver}",
+                            memory_ids=[conflict_existing_id],
+                        )
+                    except Exception:
+                        pass
+                elif write_intent in {"repair", "retry", "reverify", "backfill"}:
                     norm_text = record.text.lower().strip()
                     async with self._db.execute(
                         """
@@ -567,7 +617,7 @@ class SQLiteMemoryStore(MemoryStoreBase):
                         record.type.value,
                         MemoryStatus.ACTIVE.value,
                         record.text,
-                        record.key,
+                        insert_key,
                         record.namespace,
                         json.dumps(record.embedding) if record.embedding else None,
                         json.dumps([e.model_dump() for e in record.entities]),
@@ -581,7 +631,7 @@ class SQLiteMemoryStore(MemoryStoreBase):
                         now.isoformat(),
                         valid_from_iso,
                         valid_to_iso,
-                        content_hash,
+                        insert_hash,
                         sup_id_str,
                         record.provenance.model_dump_json(),
                         record.source_session_id,
@@ -590,6 +640,49 @@ class SQLiteMemoryStore(MemoryStoreBase):
                 )
                 await self._db.commit()
                 target_id = record_id
+
+            sup_key = str(meta_dict.get("supersession_key") or "").strip()
+            caveat_state = str(meta_dict.get("caveat_state") or "").strip().lower()
+            if (
+                not version_conflict
+                and sup_key
+                and caveat_state in {"resolved", "succeeded", "confirmed", "cleared"}
+            ):
+                async with self._db.execute(
+                    """
+                    SELECT id, metadata FROM memories
+                    WHERE tenant_id = ? AND status = ? AND id != ? AND metadata LIKE ?
+                    """,
+                    (
+                        record.tenant_id,
+                        MemoryStatus.ACTIVE.value,
+                        str(target_id),
+                        f"%{sup_key}%",
+                    ),
+                ) as cur_sup:
+                    sup_rows = await cur_sup.fetchall()
+                sup_updated = False
+                for old_id, raw_old_meta in sup_rows:
+                    try:
+                        old_meta = json.loads(raw_old_meta) if raw_old_meta else {}
+                    except Exception:
+                        old_meta = {}
+                    if not isinstance(old_meta, dict):
+                        continue
+                    if old_meta.get("supersession_key") != sup_key:
+                        continue
+                    old_state = str(old_meta.get("caveat_state") or "").strip().lower()
+                    if old_state in {"failed", "open", "caveat", "pending", "unresolved", ""}:
+                        old_meta["caveat_superseded_by"] = str(target_id)
+                        old_meta["caveat_superseded_at"] = now.isoformat()
+                        old_meta["tombstone_hidden"] = True
+                        await self._db.execute(
+                            "UPDATE memories SET status = ?, metadata = ? WHERE id = ?",
+                            (MemoryStatus.ARCHIVED.value, json.dumps(old_meta), str(old_id)),
+                        )
+                        sup_updated = True
+                if sup_updated:
+                    await self._db.commit()
         out = await self.get_by_id(target_id)
         if out is None:
             raise RuntimeError("upsert failed to return record")

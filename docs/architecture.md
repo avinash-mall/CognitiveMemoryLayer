@@ -302,18 +302,18 @@ Alongside `MemoryPacket` context reconstruction, CML includes the multi-model, 4
 | System-1 associative adapter | `AssociativeResidualAdapter` (low-rank residual + Proustian bridges + tombstone cache invalidation) | `src/retrieval/associative_adapter.py` |
 | Cognitive HyDE & Stage-2 grounding | `HyDEGenerator`, `evaluate_candidates_and_grounding()` | `src/retrieval/hyde.py` |
 | Prefrontal Cross-Encoder | `CrossEncoderScorer` (CUDA FP16 / `265ms` INT8 CPU reranking) | `src/retrieval/cross_encoder.py` |
-| CLS slot allocation & ACC loop | `MemoryReranker` (co-activation resonance, CLS slots, `multiple_trace_epistemic_shield`, pin expiry, silence decay, echo/rule-of-three witness caps, ACC 2-hop) | `src/retrieval/reranker.py` |
+| CLS slot allocation & ACC loop | `MemoryReranker` (co-activation resonance, CLS slots, `multiple_trace_epistemic_shield`, `simulated_intent`/`expired_intention`, pin/volatility/silence/depth decay, `unscoped_negative`, `attention_delta`, `cost_stripped`, echo/rule-of-three caps, ACC 2-hop) | `src/retrieval/reranker.py` |
 | CA1 comparator & OFC reality monitor | `CA1RealityMonitor`, `CONTRADICTION_JOURNAL` (`deque(maxlen=256)`), `attest_audit_window()`, `verify_window_attestation()` | `src/retrieval/reality_monitor.py` |
 | Hippocampal Time Cells (read side) | `HippocampalTimeCellEngine` (calendar deltas & timeline block) | `src/retrieval/temporal_engine.py` |
 | Hippocampal forward preplay | `HippocampalPreplaySimulator` (`POST /memory/simulate`) | `src/retrieval/preplay.py` |
-| Packet assembly & explainability | `MemoryPacketBuilder` (`[Scope: ...]`, `get_serve_status_marker()`, `evaluate_verification_pin()`, `extract_typed_constraints()`, `enforce_mandatory_constraints()`), `explain`, `augmenters`, `graph_expansion` | `src/retrieval/packet_builder.py`, `src/retrieval/augmenters.py`, `src/retrieval/explain.py`, `src/retrieval/graph_expansion.py` |
+| Packet assembly & explainability | `MemoryPacketBuilder` (`[Scope: ...]`, `prefix_stable=True` / `stable_prefix_hash`, `get_serve_status_marker()`, `evaluate_commit_status()`, `evaluate_verification_pin()`, `extract_typed_constraints()`, `enforce_mandatory_constraints(..., resource_scope=...)`, `arbitrate_register_vs_summary()`), `explain`, `augmenters`, `graph_expansion` | `src/retrieval/packet_builder.py`, `src/retrieval/augmenters.py`, `src/retrieval/explain.py`, `src/retrieval/graph_expansion.py` |
 
 ### `src/consolidation/` — Windowed Micro-Sleep, Epistemic Fidelity & SWR Replay
 
 | Biological Mechanism | Code Component | Module Path |
 | :--- | :--- | :--- |
-| Epistemic & deontic compaction shield | `evaluate_compaction_fidelity()` (`modality_inversions`, `hint_degradations`, `claim_pointers`), `verify_claim_addressability()`, `normalize_write_provenance_metadata()`, `detect_attempt_identity_collisions()`, `classify_deontic_modality()` | `src/consolidation/epistemic_fidelity.py` |
-| Windowed Micro-Sleep Consolidation | `WindowedMicroSleepConsolidator` (namespace-isolated CRC32 windows, SQLite cache, `CONFLICT:ATTEMPT_IDENTITY`, coref facts, hyperedges, Proustian cues, Conway Tier-2/3) | `src/consolidation/windowed_consolidator.py` |
+| Epistemic & deontic compaction shield | `evaluate_compaction_fidelity()` (`modality_inversions`, `modality_hardening`, `hint_degradations`, `dropped_search_radius`, `conflated_parameters`/`conflation_stubs`, `cost_anchors`/`cost_stripped`, `claim_pointers`), `verify_claim_addressability()`, `normalize_write_provenance_metadata()`, `detect_attempt_identity_collisions()`, `classify_deontic_modality()` | `src/consolidation/epistemic_fidelity.py` |
+| Windowed Micro-Sleep Consolidation | `WindowedMicroSleepConsolidator` (namespace-isolated CRC32 windows, `_is_pending_record` commit/ACK guard, SQLite cache, `CONFLICT:ATTEMPT_IDENTITY`, coref facts, hyperedges, Proustian cues, Conway Tier-2/3) | `src/consolidation/windowed_consolidator.py` |
 | Salience-weighted SWR replay | `EpisodeSampler`, `ConsolidationWorker` (`swr_links_induced`) | `src/consolidation/sampler.py`, `src/consolidation/worker.py` |
 | Semantic clustering & migration | `SemanticClusterer`, `GistExtractor`, `ConsolidationMigrator` | `src/consolidation/` |
 
@@ -329,7 +329,7 @@ Alongside `MemoryPacket` context reconstruction, CML includes the multi-model, 4
 
 | Biological Mechanism | Code Component | Module Path |
 | :--- | :--- | :--- |
-| 6-factor relevance scoring | `ForgettingScorer`, `ScorerConfig.type_bonuses`, `_PROTECTED_TYPES`, `anomaly_lane` exemption | `src/forgetting/scorer.py` |
+| 6-factor relevance scoring | `ForgettingScorer`, `ScorerConfig.type_bonuses`, `_PROTECTED_TYPES`, `attention_delta` demotion, `anomaly_lane` exemption | `src/forgetting/scorer.py` |
 | Proactive/retroactive interference | `InterferenceDetector` | `src/forgetting/interference.py` |
 | Five pruning actions, receipts & executor | `Keep` / `Decay` / `Silence` / `Compress` / `Delete`, `ForgettingResult.eviction_receipts`, `skipped_uncovered`, `verify_destruction_coverage()`, `ForgettingExecutor`, `ForgettingWorker` | `src/forgetting/actions.py`, `src/forgetting/executor.py`, `src/forgetting/worker.py` |
 
@@ -337,9 +337,9 @@ Alongside `MemoryPacket` context reconstruction, CML includes the multi-model, 4
 
 | Subsystem | Code Component | Module Path |
 | :--- | :--- | :--- |
-| PostgreSQL (`pgvector` + `tsvector` GIN) | `PostgresMemoryStore` (`sparse_lexical_search`, `propagate_tombstones`, `normalize_write_provenance_metadata`, HNSW `iterative_scan`, `004_multivariate_tenant_stats`) | `src/storage/postgres.py` |
+| PostgreSQL (`pgvector` + `tsvector` GIN) | `PostgresMemoryStore` (`sparse_lexical_search`, `propagate_tombstones`, `normalize_write_provenance_metadata`, `expected_version` CAS, `supersession_key` caveat retirement, HNSW `iterative_scan`, `004_multivariate_tenant_stats`) | `src/storage/postgres.py` |
 | Neo4j cortical graph | `Neo4jGraphStore` (`personalized_pagerank`, `get_entity_facts_batch`) | `src/storage/neo4j.py` |
-| Embedded SQLite parity (`py-cml`) | `SQLiteMemoryStore` (`FTS5` `bm25()`, composite `(tenant_id, content_hash, status)` / `(tenant_id, key, status)` indexes, `swap_clause` anti-resurrection, `(logical_id, attempt_id)` isolation, `propagate_tombstones`), `SQLiteFactStore`, `SQLiteGraphStore` | `packages/py-cml/src/cml/storage/sqlite_store.py`, `packages/py-cml/src/cml/storage/sqlite_neocortical.py` |
+| Embedded SQLite parity (`py-cml`) | `SQLiteMemoryStore` (`FTS5` `bm25()`, composite `(tenant_id, content_hash, status)` / `(tenant_id, key, status)` indexes, `expected_version` CAS, `supersession_key` caveat retirement, `swap_clause` anti-resurrection, `(logical_id, attempt_id)` isolation, `propagate_tombstones`), `SQLiteFactStore`, `SQLiteGraphStore` | `packages/py-cml/src/cml/storage/sqlite_store.py`, `packages/py-cml/src/cml/storage/sqlite_neocortical.py` |
 | Extraction, scopes & Time Cell anchoring | `UnifiedWritePathExtractor`, `ConstraintExtractor` (`extract_activation`, `constraint_fact_key`, predicate-bounded supersession), `temporal_resolver.py` (`TemporalGranularity`) | `src/extraction/unified_write_extractor.py`, `src/extraction/constraint_extractor.py`, `src/extraction/temporal_resolver.py` |
 | Subcortical System 1 & Core Types | `LayaSystem1Engine`, `MemoryType`, `Settings` | `src/core/laya_system1.py`, `src/core/enums.py`, `src/core/config.py` |
 | ActiveCML Intrinsic Memory | `IntrinsicController`, `IntrinsicModelRuntime`, `ModelProfileRegistry`, `TokenizerRegistry`, `CrossSpaceProjector`, `KNNMemoryLogitsProcessor`, `SynapticKVInjector`, `MultiTenantLoRALinear`, `TieredIntrinsicStore` | `src/intrinsic/controller.py`, `src/intrinsic/runtime.py`, `src/intrinsic/model_profiles.py`, `src/intrinsic/logit_interface.py`, `src/intrinsic/activation_hooks.py`, `src/intrinsic/prefix_synaptic.py`, `src/intrinsic/lora_trainer.py`, `src/intrinsic/lora_router.py`, `src/intrinsic/tiered_store.py` |

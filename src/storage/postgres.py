@@ -101,6 +101,40 @@ class PostgresMemoryStore(MemoryStoreBase):
         if len(self._retired_hashes) > 4096:
             self._retired_hashes.popitem(last=False)
 
+    async def _supersede_caveats(
+        self,
+        session: Any,
+        *,
+        tenant_id: str,
+        target_id: UUID,
+        meta_dict: dict[str, Any],
+        now_iso: str,
+    ) -> None:
+        sup_key = str(meta_dict.get("supersession_key") or "").strip()
+        caveat_state = str(meta_dict.get("caveat_state") or "").strip().lower()
+        if not sup_key or caveat_state not in {"resolved", "succeeded", "confirmed", "cleared"}:
+            return
+        res = await session.execute(
+            select(MemoryRecordModel).where(
+                and_(
+                    MemoryRecordModel.tenant_id == tenant_id,
+                    MemoryRecordModel.status == MemoryStatus.ACTIVE.value,
+                    MemoryRecordModel.id != target_id,
+                )
+            )
+        )
+        for old_model in res.scalars().all():
+            old_meta = dict(old_model.meta or {})
+            if old_meta.get("supersession_key") != sup_key:
+                continue
+            old_state = str(old_meta.get("caveat_state") or "").strip().lower()
+            if old_state in {"failed", "open", "caveat", "pending", "unresolved", ""}:
+                old_meta["caveat_superseded_by"] = str(target_id)
+                old_meta["caveat_superseded_at"] = now_iso
+                old_meta["tombstone_hidden"] = True
+                old_model.status = MemoryStatus.ARCHIVED.value
+                old_model.meta = old_meta
+
     async def upsert(self, record: MemoryRecordCreate) -> MemoryRecord:
         meta_dict = normalize_write_provenance_metadata(dict(record.metadata or {}))
         write_intent = (
@@ -159,53 +193,113 @@ class PostgresMemoryStore(MemoryStoreBase):
                 )
                 existing_record = existing_hash.scalar_one_or_none()
 
-            if existing_record and existing_record.status == MemoryStatus.ACTIVE.value:
+            version_conflict = False
+            conflict_existing_id = ""
+            conflict_cur_ver = 1
+            conflict_exp_ver: int | None = None
+            if (
+                existing_record
+                and existing_record.status == MemoryStatus.ACTIVE.value
+                and meta_dict.get("expected_version") is not None
+            ):
+                try:
+                    conflict_exp_ver = int(meta_dict["expected_version"])
+                except (TypeError, ValueError):
+                    conflict_exp_ver = None
+                conflict_cur_ver = int(existing_record.version or 1)
+                if conflict_exp_ver is not None and conflict_exp_ver != conflict_cur_ver:
+                    version_conflict = True
+                    conflict_existing_id = str(existing_record.id)
+
+            if (
+                existing_record
+                and existing_record.status == MemoryStatus.ACTIVE.value
+                and not version_conflict
+            ):
                 # Update existing active record
                 existing_record.access_count += 1
                 existing_record.last_accessed_at = _naive_utc(datetime.now(UTC))
                 existing_record.confidence = max(existing_record.confidence, record.confidence)
 
-                # If we found it by key but content changed, update content & hash
+                # If we found it by key and content changed or CAS version was validated, update & bump version
                 if (
                     record.key
                     and existing_record.key == record.key
-                    and existing_record.content_hash != content_hash
+                    and (
+                        existing_record.content_hash != content_hash
+                        or meta_dict.get("expected_version") is not None
+                    )
                 ):
                     existing_record.text = record.text
                     existing_record.content_hash = content_hash
                     existing_record.embedding = record.embedding
-                    # Update other fields that might have changed
                     existing_record.meta = meta_dict
+                    existing_record.version = int(existing_record.version or 1) + 1
 
+                if "supersession_key" in meta_dict:
+                    await self._supersede_caveats(
+                        session,
+                        tenant_id=record.tenant_id,
+                        target_id=cast("UUID", existing_record.id),
+                        meta_dict=meta_dict,
+                        now_iso=datetime.now(UTC).isoformat(),
+                    )
                 await session.commit()
                 return cast("MemoryRecord", self._to_schema(existing_record))
 
             retired_match: tuple[str, str] | None = None
-            if existing_record and existing_record.status != MemoryStatus.ACTIVE.value:
-                retired_match = (str(existing_record.id), str(existing_record.status))
-            elif existing_record is None:
-                retired_match = self._retired_hashes.get(
-                    (record.tenant_id, content_hash)
-                ) or self._retired_hashes.get((record.tenant_id, base_hash))
-            if (
-                retired_match is not None
-                and not write_intent
-                and not meta_dict.get("allow_resurrect")
-            ):
-                meta_dict["epistemic_state"] = "quarantined"
-                meta_dict["resurrection_detected"] = True
-                meta_dict["swap_clause"] = {
-                    "intent_tag": "none",
-                    "transition": "resurrection_quarantined",
-                    "prior_retired_id": retired_match[0],
-                    "prior_retired_status": retired_match[1],
-                    "actor": actor,
-                    "timestamp": datetime.now(UTC).isoformat(),
-                }
+            if not version_conflict:
+                if existing_record and existing_record.status != MemoryStatus.ACTIVE.value:
+                    retired_match = (str(existing_record.id), str(existing_record.status))
+                elif existing_record is None:
+                    retired_match = self._retired_hashes.get(
+                        (record.tenant_id, content_hash)
+                    ) or self._retired_hashes.get((record.tenant_id, base_hash))
+                if (
+                    retired_match is not None
+                    and not write_intent
+                    and not meta_dict.get("allow_resurrect")
+                ):
+                    meta_dict["epistemic_state"] = "quarantined"
+                    meta_dict["resurrection_detected"] = True
+                    meta_dict["swap_clause"] = {
+                        "intent_tag": "none",
+                        "transition": "resurrection_quarantined",
+                        "prior_retired_id": retired_match[0],
+                        "prior_retired_status": retired_match[1],
+                        "actor": actor,
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
 
             new_id = uuid4()
             eff_supersedes_id = record.supersedes_id
-            if write_intent in {"repair", "retry", "reverify", "backfill"}:
+            insert_key = record.key
+            insert_hash = content_hash
+            if version_conflict:
+                insert_key = (
+                    f"{record.key}:version_conflict:{uuid4().hex[:8]}" if record.key else None
+                )
+                insert_hash = self._hash_content(
+                    f"{record.text}|vc|{uuid4().hex}", record.tenant_id
+                )
+                meta_dict["version_conflict"] = True
+                meta_dict["epistemic_state"] = "quarantined"
+                meta_dict["actual_version"] = conflict_cur_ver
+                meta_dict["expected_version"] = conflict_exp_ver
+                meta_dict["conflict_target_key"] = record.key or ""
+                try:
+                    from ..retrieval.reality_monitor import record_contradiction
+
+                    record_contradiction(
+                        record.tenant_id,
+                        record.key or record.text[:80],
+                        "stale_version_write_rejected",
+                        f"expected_version={conflict_exp_ver} != actual_version={conflict_cur_ver}",
+                        memory_ids=[conflict_existing_id],
+                    )
+                except Exception:
+                    pass
+            elif write_intent in {"repair", "retry", "reverify", "backfill"}:
                 norm_text = record.text.lower().strip()
                 prior_res = await session.execute(
                     select(MemoryRecordModel.id)
@@ -291,7 +385,7 @@ class PostgresMemoryStore(MemoryStoreBase):
                 namespace=record.namespace,
                 type=record.type.value,
                 text=record.text,
-                key=record.key,
+                key=insert_key,
                 embedding=record.embedding if record.embedding else None,
                 entities=[e.model_dump() for e in record.entities],
                 relations=[r.model_dump() for r in record.relations],
@@ -306,9 +400,17 @@ class PostgresMemoryStore(MemoryStoreBase):
                 importance=record.importance,
                 decay_rate=record.decay_rate if record.decay_rate is not None else 0.01,
                 provenance=record.provenance.model_dump(),
-                content_hash=content_hash,
+                content_hash=insert_hash,
             )
             session.add(model)
+            if not version_conflict and "supersession_key" in meta_dict:
+                await self._supersede_caveats(
+                    session,
+                    tenant_id=record.tenant_id,
+                    target_id=new_id,
+                    meta_dict=meta_dict,
+                    now_iso=datetime.now(UTC).isoformat(),
+                )
             await session.commit()
             return cast("MemoryRecord", self._to_schema(model))
 

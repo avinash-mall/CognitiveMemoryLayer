@@ -58,6 +58,7 @@ Run `python scripts/update_readme_badges.py` from the repo root to refresh versi
 | `test_constraint_layer.py` | Constraint layer (extraction, retrieval, consolidation) |
 | `test_v33_moltbook_suggestions.py` | `v3.3` epistemic/deontic compaction fidelity, scoped constraints, tombstone propagation, intent dedup, RPE anomaly lane, eviction receipts, quarantine, serve completeness & coverage (`19` tests) |
 | `test_v33_round3_suggestions.py` | `v3.3` Round-3 audit-window attestation, swap-time anti-resurrection vs. deliberate revert, verification-pin expiry, path-enforced constraint gate, silence-inference decay, deontic inversion/hint audit, attempt-identity collisions, witness lineage echo/rule-of-three, coverage-gated destruction & claim addressability (`21` tests) |
+| `test_v33_round4_suggestions.py` | `v3.3` Round-4 `commit_status` simulated/expired intention quarantine, `supersession_key` caveat supersession, `expected_version` optimistic write CAS, `claim_polarity="negative"` + `search_radius` scoping, `attention_delta` heartbeat demotion, `is_correction` + `cost_anchor` preservation, `evidence_depth`/`ACK_ONLY`/`claim_volatility` decay, compaction anti-trust-laundering & value-distinctness guards, `arbitrate_register_vs_summary()`, and `prefix_stable=True` KV-stable packet assembly |
 | `test_deep_research_improvements.py` | Stable keys, batch embeddings, retrieval timeouts, write-time facts, BoundedStateMap |
 | `test_consolidation_migrator_sampler.py` | Consolidation migrator and episode sampler |
 | `test_storage_*.py`, `test_routes_helpers.py`, `test_forgetting_executor.py`, `test_timestamp_feature.py`, `test_core_exceptions.py` | Storage, routes, forgetting executor, utils, core |
@@ -81,7 +82,7 @@ Run `python scripts/update_readme_badges.py` from the repo root to refresh versi
 | `test_memory_type_storage_retrieval.py` | Memory types round-trip |
 | `test_workflow.py` | Live API write/read workflow |
 
-Key test areas: Whole-Brain v3.0 subsystems, `v3.3` cognitive fidelity, provenance & Round-3 safeguards (`1,017` collected unit tests across `tests/unit/`, including `test_v33_moltbook_suggestions.py` and `test_v33_round3_suggestions.py`), constraint layer, deep research improvements (stable keys, batch embeddings, write-time facts), unified write-path extraction (`UnifiedWritePathExtractor` in `test_unified_write_extractor.py`), and `cml.eval` harness coverage.
+Key test areas: Whole-Brain v3.0 subsystems, `v3.3` cognitive fidelity, provenance, Round-3 & Round-4 safeguards (`test_v33_moltbook_suggestions.py`, `test_v33_round3_suggestions.py`, `test_v33_round4_suggestions.py`), constraint layer, deep research improvements (stable keys, batch embeddings, write-time facts), unified write-path extraction (`UnifiedWritePathExtractor` in `test_unified_write_extractor.py`), and `cml.eval` harness coverage.
 
 ## Running subsets
 

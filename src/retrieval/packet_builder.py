@@ -1,5 +1,6 @@
 """Memory packet builder for LLM consumption."""
 
+import hashlib
 import json
 import re
 from datetime import UTC, datetime, timedelta
@@ -73,6 +74,28 @@ def evaluate_verification_pin(
     return {"pinned": True, "expired": expired, "pin_ref": pin_ref}
 
 
+def evaluate_commit_status(
+    meta: dict[str, Any] | None,
+    *,
+    now: datetime | None = None,
+) -> str:
+    """Evaluate simulated/planned commit status and intention expiry without side effects."""
+    if not meta or "commit_status" not in meta:
+        return ""
+    cs = str(meta.get("commit_status") or "").strip().lower()
+    if cs == "expired_intention":
+        return "expired_intention"
+    if cs in {"simulated", "planned"}:
+        exp_raw = meta.get("expires_at")
+        if exp_raw:
+            exp_dt = _parse_utc_dt(exp_raw)
+            ref_now = _parse_utc_dt(now) or datetime.now(UTC)
+            if exp_dt is not None and ref_now > exp_dt:
+                return "expired_intention"
+        return "simulated_intent"
+    return cs
+
+
 def get_serve_status_marker(mem: RetrievedMemory) -> str:
     """Compute a normalized serve-time epistemic/provenance status marker for *mem*."""
     if _is_quarantined(mem):
@@ -101,6 +124,14 @@ def get_serve_status_marker(mem: RetrievedMemory) -> str:
         mem
     ) == "echo":
         return "echo_verified"
+    if "commit_status" in meta:
+        cs_state = evaluate_commit_status(meta)
+        if cs_state in {"simulated_intent", "expired_intention"}:
+            return cs_state
+    if meta.get("negative_scope_status") == "unscoped_negative":
+        return "unscoped_negative"
+    if meta.get("cost_stripped") is True:
+        return "cost_stripped_advisory"
     if "verification_pin" in meta:
         pin_info = evaluate_verification_pin(meta)
         if pin_info["pinned"]:
@@ -109,8 +140,21 @@ def get_serve_status_marker(mem: RetrievedMemory) -> str:
                 if pin_info["expired"]
                 else f"verified_pinned:{pin_info['pin_ref']}"
             )
-    if str(meta.get("evidence_kind") or "").strip().lower() == "silence_inference":
+    if "checked_at" in meta and "claim_volatility" in meta:
+        checked_dt = _parse_utc_dt(meta.get("checked_at"))
+        if checked_dt is not None:
+            vol_key = str(meta.get("claim_volatility") or "").strip().lower()
+            ttl_hours = {"volatile": 6.0, "slowly_moving": 72.0, "stable": 720.0}.get(vol_key, 72.0)
+            age_hours = max(0.0, (datetime.now(UTC) - checked_dt).total_seconds() / 3600.0)
+            if age_hours > ttl_hours * 2.0:
+                return "stale_verified"
+    if (
+        str(meta.get("evidence_kind") or "").strip().lower() == "silence_inference"
+        or str(meta.get("evidence_class") or "").strip().upper() == "ACK_ONLY"
+    ):
         return "silence_inferred"
+    if str(meta.get("evidence_depth") or "").strip().lower() in {"api_status", "never_checked"}:
+        return "shallow_verified"
     if meta.get("silently_resolved") or meta.get("priority_drift"):
         return "advisory_silently_resolved"
     if meta.get("advisory_only") or meta.get("modality_drift"):
@@ -199,11 +243,13 @@ def enforce_mandatory_constraints(
     packet: MemoryPacket,
     *,
     tenant_id: str | None = None,
+    resource_scope: str | None = None,
 ) -> dict[str, Any]:
     """Pure-CPU consumer-side compliance gate against mandatory prohibition/hold constraints."""
     from .reality_monitor import record_contradiction
 
     typed = extract_typed_constraints(packet)
+    eff_resource_scope = str(resource_scope or "").strip().lower()
     action_lower = (proposed_action or "").lower()
     action_tokens = set(re.findall(r"[a-z0-9]{3,}", action_lower))
     action_is_negated = (
@@ -220,8 +266,15 @@ def enforce_mandatory_constraints(
 
     violations: list[dict[str, Any]] = []
     advisory_warnings: list[dict[str, Any]] = []
+    mandatory_checked = 0
 
     for item in typed:
+        if eff_resource_scope:
+            item_scope = str(item.get("scope") or "global").strip().lower()
+            if item_scope != "global" and item_scope != eff_resource_scope:
+                continue
+        if item["enforcement"] == "mandatory":
+            mandatory_checked += 1
         target_tokens = {
             w
             for w in re.findall(r"[a-z0-9]{3,}", item["text"].lower())
@@ -278,7 +331,110 @@ def enforce_mandatory_constraints(
         "allowed": len(violations) == 0,
         "violations": violations,
         "advisory_warnings": advisory_warnings,
-        "mandatory_checked": sum(1 for x in typed if x["enforcement"] == "mandatory"),
+        "mandatory_checked": mandatory_checked,
+    }
+
+
+def arbitrate_register_vs_summary(
+    packet: MemoryPacket,
+    proposed_action: str | None = None,
+    *,
+    resource_scope: str | None = None,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
+    """Pre-action consistency check between verbatim constraint register and compacted summaries."""
+    from ..consolidation.epistemic_fidelity import classify_deontic_modality
+    from .reality_monitor import record_contradiction
+
+    eff_action = proposed_action or packet.query or ""
+    gate_res = enforce_mandatory_constraints(
+        eff_action,
+        packet,
+        tenant_id=tenant_id,
+        resource_scope=resource_scope,
+    )
+
+    typed = extract_typed_constraints(packet)
+    eff_resource_scope = str(resource_scope or "").strip().lower()
+    summary_items = [
+        item
+        for item in [*getattr(packet, "facts", ()), *getattr(packet, "recent_episodes", ())]
+        if getattr(getattr(item, "record", None), "type", None) != MemoryType.CONSTRAINT
+    ]
+
+    mismatches: list[dict[str, Any]] = []
+    for c_item in typed:
+        if c_item["enforcement"] != "mandatory" or c_item["modality"] not in {
+            "prohibition",
+            "hold",
+        }:
+            continue
+        if eff_resource_scope:
+            c_scope = str(c_item.get("scope") or "global").strip().lower()
+            if c_scope != "global" and c_scope != eff_resource_scope:
+                continue
+        c_target_toks = {
+            w
+            for w in re.findall(r"[a-z0-9]{3,}", c_item["text"].lower())
+            if w not in _CONSTRAINT_STOPWORDS
+        }
+        if not c_target_toks:
+            continue
+
+        for f_mem in summary_items:
+            f_rec = getattr(f_mem, "record", None)
+            if f_rec is None:
+                continue
+            f_text = MemoryPacketBuilder._clean_fact_or_constraint_text(
+                str(getattr(f_rec, "text", "") or "")
+            )
+            if not f_text:
+                continue
+            f_lower = f_text.lower()
+            f_toks = {
+                w for w in re.findall(r"[a-z0-9]{3,}", f_lower) if w not in _CONSTRAINT_STOPWORDS
+            }
+            overlap = len(c_target_toks & f_toks)
+            if not (
+                (overlap >= 2 or (len(c_target_toks) == 1 and overlap >= 1))
+                and (overlap / max(1, len(c_target_toks))) >= 0.4
+            ):
+                continue
+            f_mod = classify_deontic_modality(f_text)
+            f_all_toks = set(re.findall(r"[a-z0-9']{2,}", f_lower))
+            has_neg_or_hold = (
+                bool(f_all_toks & _ACTION_NEGATION_TOKENS)
+                or "do not" in f_lower
+                or "don't" in f_lower
+                or "not " in f_lower
+                or "never " in f_lower
+            )
+            if f_mod not in {"prohibition", "hold"} and not has_neg_or_hold:
+                mismatches.append(
+                    {
+                        "constraint_id": c_item["constraint_id"],
+                        "register_verdict": c_item["modality"],
+                        "summary_verdict": f_mod,
+                        "register_text": c_item["text"],
+                        "summary_text": f_text,
+                    }
+                )
+                record_contradiction(
+                    tenant_id,
+                    eff_action,
+                    "register_summary_mismatch",
+                    f"Constraint register ({c_item['modality']}) disagrees with summary ({f_mod})",
+                    [c_item["source_id"], str(f_rec.id)],
+                )
+
+    mismatch_detected = len(mismatches) > 0
+    allowed = bool(gate_res["allowed"]) and not mismatch_detected
+    return {
+        "allowed": allowed,
+        "mismatch_detected": mismatch_detected,
+        "mismatches": mismatches,
+        "violations": gate_res["violations"],
+        "resource_scope": resource_scope or "",
     }
 
 
@@ -740,10 +896,13 @@ class MemoryPacketBuilder:
         format: str = "markdown",
         *,
         prepend_synaptic_prefix: bool = False,
+        include_explanations: bool = False,
+        prefix_stable: bool = False,
     ) -> str:
         """Format packet for LLM context injection."""
+        _ = include_explanations
         if format == "markdown":
-            rendered = self._format_markdown(packet, max_tokens)
+            rendered = self._format_markdown(packet, max_tokens, prefix_stable=prefix_stable)
         elif format == "json":
             rendered = self._format_json(packet, max_tokens)
         else:
@@ -833,6 +992,16 @@ class MemoryPacketBuilder:
             return " [stale-verified — pin expired]"
         if marker == "silence_inferred":
             return " [silence-inferred — unverified]"
+        if marker == "simulated_intent":
+            return " [simulated-intent — unconfirmed]"
+        if marker == "expired_intention":
+            return " [expired-intention — unexecuted]"
+        if marker == "unscoped_negative":
+            return " [unscoped-negative — search radius unknown]"
+        if marker == "cost_stripped_advisory":
+            return " [cost-stripped — verify incident source]"
+        if marker == "shallow_verified":
+            return " [shallow-verified — api status only]"
         meta = getattr(getattr(mem, "record", None), "metadata", None) or {}
         if marker in {"advisory_silently_resolved", "advisory_only"} or (
             meta.get("advisory_only") or meta.get("modality_drift")
@@ -864,11 +1033,20 @@ class MemoryPacketBuilder:
             return f"(from {turn_id})"
         return ""
 
-    def _format_markdown(self, packet: MemoryPacket, max_tokens: int) -> str:
+    def _format_markdown(
+        self,
+        packet: MemoryPacket,
+        max_tokens: int,
+        *,
+        prefix_stable: bool = False,
+    ) -> str:
         """Format as markdown with constraint-first token budget.
 
         Constraints get a reserved budget so they are never truncated.
         Facts, preferences, and episodes share the remaining budget.
+        When ``prefix_stable=True``, durable sections are emitted first in
+        deterministic canonical order before volatile per-turn sections so
+        prefix caches (KV/APC) remain stable across turns.
         """
         max_chars = max_tokens * 4
         main_header = "# Retrieved Memory Context\n\n"
@@ -905,6 +1083,7 @@ class MemoryPacketBuilder:
 
         sections: list[str] = []
         used = 0
+        remaining = sections_budget
         seen_surface_stems: list[set[str]] = []
 
         # Adaptive episode budget & Cognitive cue protection via System 1 routing
@@ -982,7 +1161,7 @@ class MemoryPacketBuilder:
             if (e.record.metadata or {}).get("_llm_selected")
             or (e.record.metadata or {}).get("_proustian_promoted")
         ]
-        vlpfc_gate_active = bool(is_cognitive_cue and promoted_eps)
+        vlpfc_gate_active = bool(not prefix_stable and is_cognitive_cue and promoted_eps)
         vlpfc_anchor_words: set[str] = set()
         if vlpfc_gate_active:
             vlpfc_anchor_words = _vlpfc_content_words(packet.query)
@@ -994,15 +1173,21 @@ class MemoryPacketBuilder:
                 return True
             return bool(_vlpfc_content_words(text) & vlpfc_anchor_words)
 
+        def _durable_sort_key(mem: RetrievedMemory) -> tuple[str, str]:
+            return (str(getattr(mem.record, "key", None) or ""), str(mem.record.text or ""))
+
         # 1. Hard Invariant Constraints Block (reserved budget; all 4 axes + policy/gotcha enforced)
         if packet.constraints:
-            c_slice_cap = 8 if is_cognitive_cue else 5
+            c_slice_cap = 8 if (is_cognitive_cue or prefix_stable) else 5
 
             visible_constraints = [
                 c
                 for c in packet.constraints
                 if not (c.record.metadata or {}).get("proustian_cue_pointer")
-            ][:c_slice_cap]
+            ]
+            if prefix_stable:
+                visible_constraints.sort(key=_durable_sort_key)
+            visible_constraints = visible_constraints[:c_slice_cap]
             if vlpfc_gate_active:
                 visible_constraints = [
                     c
@@ -1049,36 +1234,40 @@ class MemoryPacketBuilder:
 
         remaining = sections_budget - used
 
-        # 1.5. Warnings & CA1 Reality Monitoring (high-priority, never truncated by episodes)
-        if packet.warnings and remaining > 80:
-            header = "## Warnings\n"
-            warn_lines = [f"- {w}\n" for w in packet.warnings]
-            s = header + "".join(warn_lines) + "\n"
-            if len(s) <= remaining:
-                sections.append(s)
-                used += len(s)
-                remaining -= len(s)
-
-        # 1.75. Active Working Memory (active goals, sub-tasks, recent tool/env errors, session turns)
-        wm_meta = (getattr(packet, "retrieval_meta", None) or {}).get("working_memory") or {}
-        wm_md_lines = list(wm_meta.get("markdown_lines") or [])
-        if wm_md_lines and remaining > 120:
-            wm_header = "## Active Working Memory\n"
-            wm_kept: list[str] = []
-            for wline in wm_md_lines[:6]:
-                ln_fmt = f"{wline}\n" if not str(wline).endswith("\n") else str(wline)
-                if len(wm_header) + sum(len(x) for x in wm_kept) + len(ln_fmt) <= min(
-                    remaining, 900
-                ):
-                    wm_kept.append(ln_fmt)
-            if wm_kept:
-                wm_block = wm_header + "".join(wm_kept) + "\n"
-                sections.append(wm_block)
-                used += len(wm_block)
-                remaining -= len(wm_block)
-
         rmeta = getattr(packet, "retrieval_meta", None) or {}
         proc_lines = rmeta.get("procedural_skills") or []
+        if prefix_stable:
+            proc_lines = sorted(str(ln) for ln in proc_lines)
+
+        def _render_warnings_section() -> None:
+            nonlocal used, remaining
+            if packet.warnings and remaining > 80:
+                header = "## Warnings\n"
+                warn_lines = [f"- {w}\n" for w in packet.warnings]
+                s = header + "".join(warn_lines) + "\n"
+                if len(s) <= remaining:
+                    sections.append(s)
+                    used += len(s)
+                    remaining -= len(s)
+
+        def _render_working_memory_section() -> None:
+            nonlocal used, remaining
+            wm_meta = (getattr(packet, "retrieval_meta", None) or {}).get("working_memory") or {}
+            wm_md_lines = list(wm_meta.get("markdown_lines") or [])
+            if wm_md_lines and remaining > 120:
+                wm_header = "## Active Working Memory\n"
+                wm_kept: list[str] = []
+                for wline in wm_md_lines[:6]:
+                    ln_fmt = f"{wline}\n" if not str(wline).endswith("\n") else str(wline)
+                    if len(wm_header) + sum(len(x) for x in wm_kept) + len(ln_fmt) <= min(
+                        remaining, 900
+                    ):
+                        wm_kept.append(ln_fmt)
+                if wm_kept:
+                    wm_block = wm_header + "".join(wm_kept) + "\n"
+                    sections.append(wm_block)
+                    used += len(wm_block)
+                    remaining -= len(wm_block)
 
         def _fmt_speaker_prefix(spk_val: str, raw_txt: str) -> str:
             s_clean = (spk_val or "").strip()
@@ -1096,7 +1285,7 @@ class MemoryPacketBuilder:
                 return
             header = "## Known Facts\n"
             fact_lines: list[str] = []
-            if relevant_episodes:
+            if not prefix_stable and relevant_episodes:
                 note = "(Consolidated gists — defer to verbatim dated events for exact phrasing, speakers, and relative dates)\n"
                 if len(header) + len(note) + 80 <= remaining:
                     fact_lines.append(note)
@@ -1111,6 +1300,9 @@ class MemoryPacketBuilder:
                 if str(f.record.text or "").startswith("[Chapter Summary")
                 and "] Session dialogue (" not in str(f.record.text or "")
             ]
+            if prefix_stable:
+                atomic_f.sort(key=_durable_sort_key)
+                chapter_f.sort(key=_durable_sort_key)
             ordered_facts = atomic_f[:8] + chapter_f[:2]
             added_fact = False
             for f in ordered_facts[:10]:
@@ -1136,8 +1328,11 @@ class MemoryPacketBuilder:
             if not (packet.preferences and remaining > 100):
                 return
             header = "## User Preferences\n"
+            prefs = list(packet.preferences)
+            if prefix_stable:
+                prefs.sort(key=_durable_sort_key)
             pref_lines: list[str] = []
-            for p in packet.preferences[:8]:
+            for p in prefs[:8]:
                 line = f"- {p.record.text}{self._source_label(p)}{self._advisory_suffix(p)}\n"
                 if len(header) + sum(len(x) for x in pref_lines) + len(line) <= remaining:
                     pref_lines.append(line)
@@ -1230,8 +1425,11 @@ class MemoryPacketBuilder:
             if not ((packet.procedures or proc_lines) and remaining > 120):
                 return False
             p_hdr = "## Procedural Skill Playbooks\n"
+            procs = list(packet.procedures)
+            if prefix_stable:
+                procs.sort(key=_durable_sort_key)
             p_items = list(proc_lines[:3]) + [
-                f"{p.record.text}{self._advisory_suffix(p)}" for p in packet.procedures[:3]
+                f"{p.record.text}{self._advisory_suffix(p)}" for p in procs[:3]
             ]
             p_body = "".join(f"- {ln}\n" for ln in p_items[:4])
             p_block = p_hdr + p_body + "\n"
@@ -1242,9 +1440,112 @@ class MemoryPacketBuilder:
                 return True
             return False
 
-        # Multiple Trace Theory (MTT) Epistemic Framing:
-        # On temporal and single-hop factual queries, surface verbatim dated hippocampal
-        # episodes BEFORE consolidated gists so exact dates/speakers/phrasings dominate.
+        def _render_dmn_section() -> None:
+            nonlocal used, remaining
+            dmn_self_lines = list(rmeta.get("dmn_self_profiles") or [])
+            if vlpfc_gate_active:
+                dmn_self_lines = [ln for ln in dmn_self_lines if _vlpfc_congruent(str(ln))]
+            if prefix_stable:
+                dmn_self_lines = sorted(str(ln) for ln in dmn_self_lines)
+            should_render = bool(dmn_self_lines and remaining > 120) and (
+                prefix_stable
+                or is_cognitive_cue
+                or routing_intent in ("common_sense", "cognitive", "cognitive_empathy")
+            )
+            if should_render:
+                s_hdr = "## Autobiographical Self-Model (Conway DMN)\n"
+                dmn_kept: list[str] = []
+                for ln in dmn_self_lines[:3]:
+                    sig = _surface_stem_sig(str(ln))
+                    if _is_duplicate_surface(sig, seen_surface_stems):
+                        continue
+                    dmn_kept.append(f"- {ln}\n")
+                    if sig:
+                        seen_surface_stems.append(sig)
+                if dmn_kept:
+                    s_block = s_hdr + "".join(dmn_kept) + "\n"
+                    if len(s_block) <= remaining:
+                        sections.append(s_block)
+                        used += len(s_block)
+                        remaining -= len(s_block)
+
+        def _render_preplay_and_tom_sections() -> None:
+            nonlocal used, remaining
+            preplay_notes = list(rmeta.get("preplay_alerts") or [])
+            if vlpfc_gate_active:
+                preplay_notes = [ln for ln in preplay_notes if _vlpfc_congruent(str(ln))]
+            if preplay_notes and remaining > 100:
+                pp_hdr = "## Hippocampal Preplay & Constraint Check\n"
+                pp_kept: list[str] = []
+                for ln in preplay_notes[:3]:
+                    sig = _surface_stem_sig(str(ln))
+                    if _is_duplicate_surface(sig, seen_surface_stems):
+                        continue
+                    pp_kept.append(f"- {ln}\n")
+                    if sig:
+                        seen_surface_stems.append(sig)
+                if pp_kept:
+                    pp_block = pp_hdr + "".join(pp_kept) + "\n"
+                    if len(pp_block) <= remaining:
+                        sections.append(pp_block)
+                        used += len(pp_block)
+                        remaining -= len(pp_block)
+
+            # 4.5. Default Mode Network (DMN / mPFC) Theory-of-Mind & Mentalizing Context
+            try:
+                from ..core.config import get_settings as _get_dmn_settings
+
+                dmn_on = getattr(_get_dmn_settings().features, "dmn_theory_of_mind_enabled", True)
+            except Exception:
+                dmn_on = True
+            if dmn_on and remaining > 120:
+                from ..memory.dmn import DefaultModeNetwork
+
+                if DefaultModeNetwork.is_mentalizing_query(packet.query):
+                    dmn_lines = DefaultModeNetwork.synthesize_mental_model(packet)
+                    if dmn_lines:
+                        header = "## Theory-of-Mind & Psychological Context\n"
+                        formatted_dmn = [f"- {line}\n" for line in dmn_lines]
+                        s = header + "".join(formatted_dmn) + "\n"
+                        if len(s) <= remaining:
+                            sections.append(s)
+                            used += len(s)
+                            remaining -= len(s)
+
+        if prefix_stable:
+            # Canonical durable prefix first: Constraints -> Known Facts -> Preferences -> Procedures -> DMN
+            _render_facts_section()
+            _render_preferences_section()
+            _render_procedures_section()
+            _render_dmn_section()
+
+            stable_prefix_str = main_header + "".join(sections)
+            stable_chars = len(stable_prefix_str)
+            stable_prefix_hash = hashlib.sha256(stable_prefix_str.encode("utf-8")).hexdigest()[:16]
+
+            # Volatile per-turn suffix: Warnings -> Working Memory -> Recent Events -> Preplay/ToM
+            _render_warnings_section()
+            _render_working_memory_section()
+            _render_episodes_section()
+            _render_preplay_and_tom_sections()
+
+            result = main_header + "".join(sections)
+            if len(result) > max_chars:
+                result = result[:max_chars] + "\n... (truncated)"
+            meta_copy = dict(getattr(packet, "retrieval_meta", None) or {})
+            meta_copy["prefix_stability"] = {
+                "prefix_stable": True,
+                "stable_prefix_hash": stable_prefix_hash,
+                "stable_chars": stable_chars,
+                "volatile_chars": max(0, len(result) - stable_chars),
+            }
+            packet.retrieval_meta = meta_copy
+            return result
+
+        # Default (prefix_stable=False): preserve exact legacy section ordering
+        _render_warnings_section()
+        _render_working_memory_section()
+
         episodes_first = (
             routing_intent in ("temporal", "single_hop", "multi_hop")
             and not is_cognitive_cue
@@ -1266,77 +1567,10 @@ class MemoryPacketBuilder:
                 procedures_rendered = _render_procedures_section()
             _render_episodes_section()
 
-        # 4.3. Conway Tier-3 Persistent DMN Self-Profiles & Procedural Playbooks
-        dmn_self_lines = list(rmeta.get("dmn_self_profiles") or [])
-        if vlpfc_gate_active:
-            dmn_self_lines = [ln for ln in dmn_self_lines if _vlpfc_congruent(str(ln))]
-        if (
-            dmn_self_lines
-            and remaining > 120
-            and (
-                is_cognitive_cue
-                or routing_intent in ("common_sense", "cognitive", "cognitive_empathy")
-            )
-        ):
-            s_hdr = "## Autobiographical Self-Model (Conway DMN)\n"
-            dmn_kept: list[str] = []
-            for ln in dmn_self_lines[:3]:
-                sig = _surface_stem_sig(str(ln))
-                if _is_duplicate_surface(sig, seen_surface_stems):
-                    continue
-                dmn_kept.append(f"- {ln}\n")
-                if sig:
-                    seen_surface_stems.append(sig)
-            if dmn_kept:
-                s_block = s_hdr + "".join(dmn_kept) + "\n"
-                if len(s_block) <= remaining:
-                    sections.append(s_block)
-                    used += len(s_block)
-                    remaining -= len(s_block)
-
+        _render_dmn_section()
         if not procedures_rendered:
             _render_procedures_section()
-
-        preplay_notes = list(rmeta.get("preplay_alerts") or [])
-        if vlpfc_gate_active:
-            preplay_notes = [ln for ln in preplay_notes if _vlpfc_congruent(str(ln))]
-        if preplay_notes and remaining > 100:
-            pp_hdr = "## Hippocampal Preplay & Constraint Check\n"
-            pp_kept: list[str] = []
-            for ln in preplay_notes[:3]:
-                sig = _surface_stem_sig(str(ln))
-                if _is_duplicate_surface(sig, seen_surface_stems):
-                    continue
-                pp_kept.append(f"- {ln}\n")
-                if sig:
-                    seen_surface_stems.append(sig)
-            if pp_kept:
-                pp_block = pp_hdr + "".join(pp_kept) + "\n"
-                if len(pp_block) <= remaining:
-                    sections.append(pp_block)
-                    used += len(pp_block)
-                    remaining -= len(pp_block)
-
-        # 4.5. Default Mode Network (DMN / mPFC) Theory-of-Mind & Mentalizing Context
-        try:
-            from ..core.config import get_settings as _get_dmn_settings
-
-            dmn_on = getattr(_get_dmn_settings().features, "dmn_theory_of_mind_enabled", True)
-        except Exception:
-            dmn_on = True
-        if dmn_on and remaining > 120:
-            from ..memory.dmn import DefaultModeNetwork
-
-            if DefaultModeNetwork.is_mentalizing_query(packet.query):
-                dmn_lines = DefaultModeNetwork.synthesize_mental_model(packet)
-                if dmn_lines:
-                    header = "## Theory-of-Mind & Psychological Context\n"
-                    formatted_dmn = [f"- {line}\n" for line in dmn_lines]
-                    s = header + "".join(formatted_dmn) + "\n"
-                    if len(s) <= remaining:
-                        sections.append(s)
-                        used += len(s)
-                        remaining -= len(s)
+        _render_preplay_and_tom_sections()
 
         result = main_header + "".join(sections)
         if len(result) > max_chars:

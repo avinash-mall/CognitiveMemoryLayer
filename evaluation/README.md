@@ -226,6 +226,7 @@ Outputs are written to `evaluation/outputs/locomo_plus/locomo_plus_predictions.j
 - **Cognitive Fidelity, Quarantine, Provenance & Attestation A/B (`scripts/eval_v33_suggestions_ab.py`):**
   - Tracks 1–5 (`v3.2` vs `v3.3`, `12/12` quality metrics at `1.0000`): [`results/v33_cognitive_fidelity_2026-12-09_ab_summary.json`](results/v33_cognitive_fidelity_2026-12-09_ab_summary.json)
   - Round-3 Tracks 1–6 (`v3.3.0` vs `Round-3`, `22/22` quality metrics at `1.0000`, `-6.7%` to `-52.6%` p50 latency across 5 hot-path tracks): [`results/v33_round3_2026-12-10_ab_summary.json`](results/v33_round3_2026-12-10_ab_summary.json)
+  - Round-4 Tracks 1–7 (`control_v33_r3` vs `treatment_round4`, `32/32` quality metrics at `1.0000`, `-15.7%` p50 embedded write / `-1.8%` p50 embedded read / `-3.2%` constraint supersession / `-2.3%` packet builder): [`results/v33_round4_2026-12-11_ab_summary.json`](results/v33_round4_2026-12-11_ab_summary.json)
 
 ---
 
