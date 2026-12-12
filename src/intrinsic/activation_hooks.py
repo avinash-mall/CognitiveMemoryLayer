@@ -630,6 +630,7 @@ class HiddenToEmbeddingProjector:
             h_c = h_mat - mu_h
 
             k = min(int(remove_top_pcs), d_h - 1, n_samples - 2)
+            h_clean: np.ndarray
             if remove_top_pcs > 0 and n_samples >= remove_top_pcs + 3 and k > 0:
                 _, _, vt_pc = np.linalg.svd(h_c, full_matrices=False)
                 top_pcs = vt_pc[:k, :].astype(np.float32)
