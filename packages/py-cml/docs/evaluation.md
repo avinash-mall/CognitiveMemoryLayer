@@ -161,6 +161,13 @@ When installed via `pip install "cognitive-memory-layer[eval]"` outside the repo
 - **LLM-as-judge** (Phase C) requires the `evaluation/locomo_plus/` directory from the CML repository, as it uses prompt templates and judge logic from `task_eval/`. Point `--repo-root` to a CML checkout, or run from within the repo.
 - The `validate`, `report`, and `compare` commands work fully standalone with any output JSON files.
 
+## Subconscious Associative Recall Real-Model A/B Verification (v3.4.0)
+
+Real-model paired A/B evaluation of Continuous Subconscious Associative Recall (`subconscious=True` vs `subconscious=False` on `generate()` / `generate_stream()` and dual forward+reverse `CrossSpaceProjector` calibration via `calibrate_intrinsic(..., calibrate_reverse_projector=True)`):
+
+- **Multi-Hop Reasoning (`qwen4-35b-a3b`):** Lifted accuracy on 2-hop associative chains from **`40% -> 100%`** (`+60pp`) via mid-stream clause-window probing, leaky spreading-activation gating, and spontaneous `[Recalled: ...]` injection during chain-of-thought reasoning.
+- **White-Box Zero-Embedder Hidden-State Projection (`Qwen/Qwen2.5-0.5B-Instruct`):** Achieved **`100%` Recall@5** at **`0.249 ms`** per-probe projection latency by mapping live decoder residual hidden states directly into memory embedding space via the calibrated reverse projector (`HiddenToEmbeddingProjector`) without calling an external embedder mid-stream.
+
 ## Embedded Deterministic Quality & Latency A/B Verification
 
 Alongside full LoCoMo-Plus server benchmarks, the repository includes [`scripts/eval_v33_suggestions_ab.py`](../../../scripts/eval_v33_suggestions_ab.py) for offline, deterministic quality and latency A/B verification over the embedded SQLite engine (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`).

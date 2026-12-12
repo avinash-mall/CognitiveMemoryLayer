@@ -5,7 +5,7 @@ import os
 import structlog
 from fastapi import Request
 
-from ...core.config import FeatureFlags, IntrinsicSettings
+from ...core.config import FeatureFlags, IntrinsicSettings, SubconsciousSettings
 from ...storage.connection import DatabaseManager
 from ..schemas import (
     BulkActionRequest,
@@ -199,6 +199,7 @@ _EDITABLE_SETTINGS = frozenset(
         "perirhinal_media_root",
         *(f"features.{fk}" for fk in FeatureFlags.model_fields),
         *(f"intrinsic.{ik}" for ik in IntrinsicSettings.model_fields),
+        *(f"subconscious.{sk}" for sk in SubconsciousSettings.model_fields),
     }
 )
 
@@ -260,6 +261,8 @@ for _fk in FeatureFlags.model_fields:
     _CONFIG_KEY_TO_ENV[f"features.{_fk}"] = f"FEATURES__{_fk.upper()}"
 for _ik in IntrinsicSettings.model_fields:
     _CONFIG_KEY_TO_ENV[f"intrinsic.{_ik}"] = f"INTRINSIC__{_ik.upper()}"
+for _sk in SubconsciousSettings.model_fields:
+    _CONFIG_KEY_TO_ENV[f"subconscious.{_sk}"] = f"SUBCONSCIOUS__{_sk.upper()}"
 _CONFIG_KEY_TO_ENV["perirhinal_media_root"] = "FEATURES__PERIRHINAL_MEDIA_ROOT"
 
 # Fields whose values must be masked in the config output.

@@ -23,8 +23,8 @@ from src.core.schemas import MemoryRecordCreate, MemorySource, Provenance
 
 
 def test_version_and_hatch_build_320(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify cml.__version__ and hatch_build.get_version() both report 3.3.0."""
-    assert cml.__version__ == "3.3.0"
+    """Verify cml.__version__ and hatch_build.get_version() both report 3.4.0."""
+    assert cml.__version__ == "3.4.0"
 
     repo_root = Path(__file__).resolve().parents[4]
     hatch_path = repo_root / "hatch_build.py"
@@ -34,7 +34,7 @@ def test_version_and_hatch_build_320(monkeypatch: pytest.MonkeyPatch) -> None:
     assert spec is not None and spec.loader is not None
     hatch_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hatch_mod)
-    assert hatch_mod.get_version(repo_root) == "3.3.0"
+    assert hatch_mod.get_version(repo_root) == "3.4.0"
 
 
 def test_read_response_v32_properties_and_window_consolidate() -> None:

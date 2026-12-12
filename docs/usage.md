@@ -1,10 +1,10 @@
 # CML Usage Documentation
 
-Last verified: 2026-12-11
+Last verified: 2026-12-12
 
 > **Related Docs:** [README](../README.md) · [Architecture & Neuroscience](./architecture.md) · [Evaluations & Benchmarks](./evaluations.md) · [Architecture State](./STATE.md)
 
-This document is the canonical server-side usage, installation, and API guide for Cognitive Memory Layer (CML v3.3). It is aligned to the current implementation in `src/` and `py-cml` `3.3.0`.
+This document is the canonical server-side usage, installation, and API guide for Cognitive Memory Layer (CML v3.4). It is aligned to the current implementation in `src/` and `py-cml` `3.4.0`.
 
 ## Overview
 
@@ -80,6 +80,7 @@ All neuro-inspired and intrinsic-memory subsystems are independently toggleable 
 | `FEATURES__DMN_THEORY_OF_MIND_ENABLED` | `true` | Default Mode Network (mPFC/TPJ) mentalizing synthesis (`src/memory/dmn.py`) |
 | `FEATURES__MULTI_HOP_RECOLLECTION_ENABLED` | `true` | Feeling-of-Knowing gated 2nd-hop bridge entity recollection |
 | `FEATURES__INTRINSIC_MEMORY_ENABLED` | `true` | ActiveCML tiered intrinsic memory (`src/intrinsic/`: logit bias, steering hooks, KV-prefix, LoRA routing) |
+| `FEATURES__SUBCONSCIOUS_RECALL_ENABLED` | `true` | Continuous Subconscious Associative Recall (`src/subconscious/`: background 4-pathway probing, leaky accumulator, boundary delivery gate, 3-tier execution) |
 | `FEATURES__ADAPTIVE_EPISODE_BUDGET_ENABLED` | `true` | Adapts episode cap by query intent (`12` for temporal/multi-hop/common-sense, `6` for focused/cognitive) + protects verbatim somatic episodes on Cognitive cues |
 | `FEATURES__LAYA_SYSTEM1_ENABLED` | `false` | Enables Convai **Laya** (`convaiinnovations/laya`, ~20ms GPU) for calibrated System 1 query routing and CA1 grounding verification (`src/core/laya_system1.py`). Requires `pip install laya` with `transformers==5.12.1` when paired with `nomic-embed-text-v2-moe`. |
 | `FEATURES__THALAMIC_TRIAGE_ENABLED` | `false` | Surprise-gated System 1/System 2 write triage (`FEATURES__THALAMIC_SURPRISE_THRESHOLD=0.45`) |
@@ -169,8 +170,9 @@ Important tenancy rule:
 | `POST /memory/turn` | Working Memory + Read + Write + Reconsolidation | Seamless conversational turn handler (`user_message` + `assistant_response`) |
 | `POST /memory/read` | 4-Pathway Ecphory + Cross-Encoder + ACC + CA1 | Reconstruct `MemoryPacket` with timeline deltas, reality-monitor alerts & model-targeted ActiveCML payload (`target_model`) |
 | `POST /memory/read/stream` | Streaming Ecphory | Server-Sent Events (SSE) stream of read items and final metadata |
-| `POST /memory/generate` | ActiveCML Multi-Provider Intrinsic Generation | Retrieve memories, synthesize model-aware `IntrinsicInjectionSpec`, and generate via white-box HF or OpenAI/Anthropic/Gemini |
-| `POST /memory/intrinsic/calibrate` | ActiveCML Cross-Space Calibration | Fit and persist a `CrossSpaceProjector` from `(embeddings, hidden_by_layer)` pairs or a registered HF model |
+| `POST /memory/generate` | ActiveCML + Continuous Subconscious | Retrieve memories, synthesize ActiveCML spec, and run continuous subconscious recall (`subconscious=true` default) via white-box HF, `/v1/completions` pause-inject-resume, or Cloud SSE |
+| `POST /memory/generate/stream` | Streaming Subconscious SSE | Server-Sent Events stream emitting `thinking`, `token`, `subconscious_recall`, `summary`, and `done` events |
+| `POST /memory/intrinsic/calibrate` | ActiveCML Forward + Reverse Calibration | Fit and persist `CrossSpaceProjector` & `HiddenToEmbeddingProjector` (`calibrate_reverse_projector=true`, `sample_tenant_memories=true`) or a registered HF model |
 | `POST /memory/update` | Reconsolidation & Lineage | Update existing memory fields or validity bounds |
 | `POST /memory/forget` | Rac1/Cofilin Active Pruning | Trigger targeted or policy-based forgetting / archiving |
 | `POST /memory/consolidate_windowed` | Micro-Sleep + Cortical Hypergraph + Conway SMS | Distill dialogue windows into facts, N-ary hyperedges, Proustian cues, gists & DMN profiles |
@@ -246,8 +248,9 @@ Security behavior:
   - **Attention Budget & Cost-Anchored Corrections:** Set `attention_delta="state_changed" | "observed_only" | "no_effect"` to demote zero-delta heartbeat logs in `MemoryReranker` and `RelevanceScorer`; set `is_correction=True` + `cost_anchor={...}` to preserve `cost_anchors` across compaction (flagging stripped anchors via `cost_stripped=True` and `serve_status_marker="cost_stripped_advisory"`).
   - **Evidence Depth, `ACK_ONLY` & Volatility TTL:** Set `evidence_depth="user_entry_point" | "api_status" | "never_checked"` (flags `shallow_verified`), `evidence_class="ACK_ONLY"` (aliases `silence_inferred`), and `checked_at` + `claim_volatility="volatile" | "slowly_moving" | "stable"` (decays/marks `stale_verified` past `2x` volatility TTL).
   - `anomaly_flag`: `true` — marks anomaly-lane traces for forgetting duplicate-pruning protection (automatically tagged as `anomaly_lane` on `/memory/feedback` when `|rpe_delta| >= 0.35`).
-- `POST /memory/generate` (`IntrinsicGenerateRequest`) retrieves memories and executes ActiveCML intrinsic generation (`provider="auto"|"hf_whitebox"|"openai_compatible"|"anthropic"|"gemini"`).
-- `POST /memory/intrinsic/calibrate` (`IntrinsicCalibrateRequest`) calibrates a `CrossSpaceProjector` (`rank`, `reg`) for `model_id` from explicit `(embeddings, hidden_by_layer)` pairs or a registered white-box HF model.
+- `POST /memory/generate` (`IntrinsicGenerateRequest`) retrieves memories and executes ActiveCML + Continuous Subconscious Associative Recall (`subconscious=true` enabled by default when `FEATURES__SUBCONSCIOUS_RECALL_ENABLED=true`, `provider="auto"|"hf_whitebox"|"openai_compatible"|"anthropic"|"gemini"`). Supports `subconscious_mode` (`"auto" | "explicit_cue" | "latent_steering" | "side_channel_only"`), `listener_mode` (`"auto" | "token_window" | "hidden_state" | "hybrid"`), `refractory_tokens`, `firing_threshold`, `max_injections`, and `strip_recall_tags=true`. `IntrinsicGenerateResponse` returns `subconscious_recalls` (`list[SubconsciousRecallItem]`), `internal_context_text` (optional unstripped reasoning trace), and `stream_interrupts`.
+- `POST /memory/generate/stream` (`IntrinsicGenerateRequest`) streams Server-Sent Events (`event: thinking`, `event: token`, `event: subconscious_recall`, `event: summary`, `event: done`, `event: error`) across Tier 1 (white-box HF `stream_hf_subconscious`), Tier 2 (Open-Weights `/v1/completions` pause-inject-resume preserving mid-`<think>` continuity), and Tier 3 (Cloud Chat APIs `side_channel_only`).
+- `POST /memory/intrinsic/calibrate` (`IntrinsicCalibrateRequest`) calibrates a `CrossSpaceProjector` (`rank`, `reg`) and optional reverse `HiddenToEmbeddingProjector` (`calibrate_reverse_projector=true`, `sample_tenant_memories=true`, `max_calibration_samples=1024`) for `model_id` from explicit `(embeddings, hidden_by_layer)` pairs or a registered white-box HF model (`calibrate_both_projectors`), returning `reverse_projector_calibrated` and `calibration_samples_used`.
 - `GET /api/v1/dashboard/intrinsic/overview` (`DashboardIntrinsicOverviewResponse`, admin auth) reports `enabled`, `default_target_model`, `vram_guardrail_allow_hf_load`, `registered_hf_models`, `calibrated_projectors`, `domain_lora_adapters`, `cache_stats`, and `supported_families`.
 - `ReadMemoryRequest.format` supports `packet`, `list`, and `llm_context`.
 - `ReadMemoryResponse` includes optional `retrieval_meta` (including `working_memory`, `associative_adapter`, `neuromodulation`, `llm_grounding`, `pathway_diagnostics`, `quarantine`, `exclusion_summary`, `completeness_manifest`, `typed_constraints`, `prefix_stability`, and `intrinsic_injection` with `steering_vectors_b64` / `steering_layer_scales` for multi-layer Basalt/HTTP steering). Specifically:
@@ -318,6 +321,7 @@ Source of truth: `src/core/config.py`.
 - `FEATURES__*`
 - `RETRIEVAL__*`
 - `INTRINSIC__*`
+- `SUBCONSCIOUS__*`
 
 ### ActiveCML Multi-Model Intrinsic Settings (`INTRINSIC__*`)
 
@@ -336,6 +340,28 @@ Source of truth: `IntrinsicSettings` in `src/core/config.py`:
 | `INTRINSIC__VLLM_LORA_ROUTING` | `false` | Route vLLM OpenAI-compatible requests to `lora_adapter_id` via the `model` field |
 | `INTRINSIC__LOCAL_HF_MODEL_ID` | `null` | Optional HF CausalLM ID/path for opt-in server-side `/memory/generate` |
 | `INTRINSIC__ALLOW_IN_SERVER_HF_LOAD` | `false` | VRAM guardrail allowing in-process HF model loading inside the API server |
+
+### Continuous Subconscious Associative Recall Settings (`SUBCONSCIOUS__*`)
+
+Source of truth: `SubconsciousSettings` in `src/core/config.py`:
+
+| Env Var | Default | Purpose |
+| :--- | :---: | :--- |
+| `SUBCONSCIOUS__LISTENER_MODE` | `hybrid` | Signal listener mode: `token_window \| hidden_state \| hybrid` |
+| `SUBCONSCIOUS__INJECTION_STYLE` | `explicit_cue` | Cue delivery style: `explicit_cue \| latent_steering \| side_channel_only` |
+| `SUBCONSCIOUS__PROBE_STRIDE_TOKENS` | `12` | Token stride between background resonance probes (`2`–`128`) |
+| `SUBCONSCIOUS__WINDOW_CLAUSES` | `2` | Trailing clauses retained in the rolling probe window (`1`–`8`) |
+| `SUBCONSCIOUS__FIRING_THRESHOLD` | `0.36` | Accumulated spreading activation energy required to fire a recall (`0.05`–`2.0`) |
+| `SUBCONSCIOUS__NOISE_FLOOR` | `0.58` | Minimum similarity score below which candidate resonance is suppressed (`0.1`–`0.95`) |
+| `SUBCONSCIOUS__DECAY_LAMBDA` | `0.965` | Per-probe exponential decay applied to accumulated activation energy (`0.5`–`1.0`) |
+| `SUBCONSCIOUS__CONVERGENCE_BONUS` | `0.14` | Bonus activation added when multiple independent pathways converge (`0.0`–`1.0`) |
+| `SUBCONSCIOUS__REFRACTORY_TOKENS` | `80` | Minimum tokens between consecutive subconscious recall injections (`8`–`1024`) |
+| `SUBCONSCIOUS__INITIAL_WARMUP_TOKENS` | `16` | Initial decoded token warmup before subconscious firing is allowed (`0`–`512`) |
+| `SUBCONSCIOUS__MAX_INJECTIONS_PER_TURN` | `3` | Maximum subconscious injections permitted in a single turn (`0`–`16`) |
+| `SUBCONSCIOUS__NOVELTY_MAX_COSINE` | `0.82` | Maximum cosine similarity allowed against already-injected cues (`0.3`–`0.99`) |
+| `SUBCONSCIOUS__NOVELTY_MAX_JACCARD` | `0.45` | Maximum token Jaccard overlap allowed against already-injected cues (`0.1`–`0.99`) |
+| `SUBCONSCIOUS__STRIP_RECALL_TAGS` | `true` | Strip internal `[Recalled: ...]` tags from user-facing response text |
+| `SUBCONSCIOUS__RESONANCE_CACHE_TTL_SECONDS` | `60.0` | TTL (seconds) for cached per-tenant resonance projections (`1.0`–`3600.0`) |
 
 ### ActiveCML CLI Tools & Eval Modes
 
@@ -697,6 +723,50 @@ curl -X POST "http://localhost:8000/api/v1/memory/feedback" \
     "outcome_reward": 1.0,
     "query": "suggest dinner options",
     "preferred_steps": ["Check allergy constraints", "Book vegetarian bistro"]
+  }'
+```
+
+### Generate & Stream with Continuous Subconscious Recall
+
+```bash
+# Synchronous generation (subconscious=true by default)
+curl -X POST "http://localhost:8000/api/v1/memory/generate" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ${AUTH__API_KEY}" \
+  -d '{
+    "prompt": "Prepare the Project Helios deployment checklist.",
+    "target_model": "qwen4-35b-a3b",
+    "max_results": 2,
+    "subconscious": true,
+    "subconscious_mode": "auto",
+    "listener_mode": "hybrid",
+    "refractory_tokens": 80,
+    "firing_threshold": 0.36,
+    "max_injections": 3,
+    "strip_recall_tags": true
+  }'
+
+# Streaming SSE generation (emits thinking, token, subconscious_recall, summary, done)
+curl -N -X POST "http://localhost:8000/api/v1/memory/generate/stream" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ${AUTH__API_KEY}" \
+  -d '{
+    "prompt": "Prepare the Project Helios deployment checklist.",
+    "target_model": "qwen4-35b-a3b",
+    "max_results": 2,
+    "subconscious": true
+  }'
+
+# Calibrate forward CrossSpaceProjector + reverse HiddenToEmbeddingProjector
+curl -X POST "http://localhost:8000/api/v1/memory/intrinsic/calibrate" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ${AUTH__API_KEY}" \
+  -d '{
+    "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+    "rank": 32,
+    "calibrate_reverse_projector": true,
+    "sample_tenant_memories": true,
+    "max_calibration_samples": 1024
   }'
 ```
 

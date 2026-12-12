@@ -73,10 +73,11 @@ Integration and e2e tests use **`CML_TEST_URL`** (default `http://localhost:8000
 
 ## Embedded Configuration
 
-For **EmbeddedCognitiveMemoryLayer**, use `EmbeddedConfig` (or pass constructor args).
+For **EmbeddedCognitiveMemoryLayer**, use `EmbeddedConfig` (or pass constructor args). For quick setup, `EmbeddedConfig` also accepts top-level convenience kwargs `db_path` and `embedding_provider` (e.g. `EmbeddedConfig(db_path="./my_memories.db", embedding_provider="local")`).
 
 | Area | Options |
 |------|--------|
+| **convenience kwargs** | `db_path` (maps to `sqlite+aiosqlite:///<db_path>` in `database.database_url`), `embedding_provider` (sets `embedding.provider`, e.g. `"local"` \| `"mock"` \| `"openai"` \| `"openai_compatible"` \| `"vllm"` \| `"ollama"`) |
 | **storage_mode** | `lite` (default), `standard`, `full` — only `lite` is implemented (SQLite + local embeddings) |
 | **database** | `EmbeddedDatabaseConfig`: `database_url` (default SQLite), optional Neo4j/Redis |
 | **embedding** | `EmbeddedEmbeddingConfig`: `provider`, `model` (set `EMBEDDING_INTERNAL__MODEL` in .env), `dimensions` (set `EMBEDDING_INTERNAL__DIMENSIONS` in .env; default 768), `api_key`, `base_url` |
@@ -88,12 +89,13 @@ For **EmbeddedCognitiveMemoryLayer**, use `EmbeddedConfig` (or pass constructor 
 
 ## Server-side feature flags and retrieval
 
-Server behavior (write-time facts, retrieval timeouts, cached embeddings, batch embeddings, constraint extraction, etc.) is controlled by **server** environment variables (`FEATURES__*`, `RETRIEVAL__*`), not by the SDK. The SDK does not set these; they are configured where the CML server runs. For the full list and defaults, see the main project [Usage Documentation — Configuration Reference](../../../docs/usage.md#configuration-reference).
+Server behavior (write-time facts, retrieval timeouts, cached embeddings, batch embeddings, constraint extraction, subconscious recall, etc.) is controlled by **server** environment variables (`FEATURES__*`, `RETRIEVAL__*`, `SUBCONSCIOUS__*`), not by the SDK. The SDK does not set these; they are configured where the CML server runs. For the full list and defaults, see the main project [Usage Documentation — Configuration Reference](../../../docs/usage.md#configuration-reference).
 
 Key server-side flags that affect SDK responses:
 
 | Server Variable | Default | Effect on SDK |
 |----------------|---------|---------------|
+| `FEATURES__SUBCONSCIOUS_RECALL_ENABLED` | `true` | Enables Continuous Subconscious Associative Recall on `generate()` and `generate_stream()` (`subconscious=True` by default; pass `subconscious=False` to opt out per call). |
 | `FEATURES__BATCH_WRITE_SYSTEM1_FASTPATH` | `true` | Fast-paths `/memory/write_batch` (`write_batch()`) through System-1 GPU encoding at `>300 turns/s`, leaving multi-turn LLM extraction to `consolidate_windowed()`. |
 | `FEATURES__WORKING_MEMORY_CONTEXT_BINDING_ENABLED` | `true` | Enables Redis-backed executive working memory (`WorkingMemoryManager`), populating `ReadResponse.working_memory` (`active_goals`, `active_subtasks`, `recent_errors`, `recent_turns`, `entity_focus`). |
 | `FEATURES__CONSTRAINT_EXTRACTION_ENABLED` | `true` | When enabled, the server extracts cognitive constraints (goals, values, policies, states, causal rules) at write time. `ReadResponse.constraints` will contain constraint memories when a decision-style query triggers constraint retrieval. |
@@ -104,6 +106,28 @@ Key server-side flags that affect SDK responses:
 | `FEATURES__USE_LLM_MEMORY_TYPE` | `true` | When on, memory type is classified by the LLM in the unified extraction call; when omitted in `write()`, the LLM's classification is used. API override still takes precedence. |
 | `FEATURES__WRITE_TIME_FACTS_ENABLED` | `true` | Populates `ReadResponse.facts` with write-time facts (LLM or rule-based per `USE_LLM_WRITE_TIME_FACTS`). |
 | `FEATURES__RETRIEVAL_TIMEOUTS_ENABLED` | `true` | Per-step and total retrieval timeouts; may affect result count if a step times out. |
+
+### Subconscious Associative Recall (`SUBCONSCIOUS__*`)
+
+Default thresholds and listener settings for `generate()`, `generate_stream()`, and `EmbeddedCognitiveMemoryLayer` subconscious streaming (can be overridden per request via `subconscious_mode`, `listener_mode`, `refractory_tokens`, `firing_threshold`, `max_injections`, and `strip_recall_tags`):
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SUBCONSCIOUS__LISTENER_MODE` | `hybrid` | Signal listener mode (`token_window` \| `hidden_state` \| `hybrid`) |
+| `SUBCONSCIOUS__INJECTION_STYLE` | `explicit_cue` | Injection style (`explicit_cue` \| `latent_steering` \| `side_channel_only`) |
+| `SUBCONSCIOUS__PROBE_STRIDE_TOKENS` | `12` | Token stride between background resonance probes |
+| `SUBCONSCIOUS__WINDOW_CLAUSES` | `2` | Trailing clauses retained in the rolling probe window |
+| `SUBCONSCIOUS__FIRING_THRESHOLD` | `0.36` | Accumulated spreading-activation energy required to fire a recall |
+| `SUBCONSCIOUS__NOISE_FLOOR` | `0.58` | Minimum similarity score below which candidate resonance is suppressed |
+| `SUBCONSCIOUS__DECAY_LAMBDA` | `0.965` | Per-probe exponential decay applied to accumulated activation energy |
+| `SUBCONSCIOUS__CONVERGENCE_BONUS` | `0.14` | Bonus activation added when multiple independent pathways converge |
+| `SUBCONSCIOUS__REFRACTORY_TOKENS` | `80` | Minimum tokens between consecutive subconscious recall injections |
+| `SUBCONSCIOUS__INITIAL_WARMUP_TOKENS` | `16` | Initial decoded token warmup before subconscious firing is allowed |
+| `SUBCONSCIOUS__MAX_INJECTIONS_PER_TURN` | `3` | Maximum subconscious injections permitted in a single turn |
+| `SUBCONSCIOUS__NOVELTY_MAX_COSINE` | `0.82` | Maximum cosine similarity allowed against already-injected cues |
+| `SUBCONSCIOUS__NOVELTY_MAX_JACCARD` | `0.45` | Maximum token Jaccard overlap allowed against already-injected cues |
+| `SUBCONSCIOUS__STRIP_RECALL_TAGS` | `true` | Strip internal `[Recalled: ...]` tags from user-facing response text |
+| `SUBCONSCIOUS__RESONANCE_CACHE_TTL_SECONDS` | `60.0` | TTL (seconds) for cached per-tenant resonance projections |
 
 ## LLM Internal (server-side & embedded, enabled by default)
 

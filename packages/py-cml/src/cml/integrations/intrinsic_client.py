@@ -16,12 +16,15 @@ for integrating ActiveCML across four model ecosystems:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import inspect
-from collections.abc import Callable, Sequence
+import queue
+import threading
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from types import SimpleNamespace
 from typing import Any, Literal
 
-from cml.models import MemoryItem, ReadResponse
+from cml.models import IntrinsicGenerateResponse, MemoryItem, ReadResponse, SubconsciousRecallItem
 
 _NO_LOGIT_BIAS_ENDPOINTS: set[str] = set()
 
@@ -339,6 +342,137 @@ def _resolve_tenant_id(memory_client: Any, explicit_tenant_id: str | None = None
     return str(cfg_tid) if isinstance(cfg_tid, str) and cfg_tid else None
 
 
+def _resolve_optional_runtime(override: Any | None = None) -> Any | None:
+    if override is not None:
+        return override
+    try:
+        from src.intrinsic.runtime import get_intrinsic_runtime
+
+        return get_intrinsic_runtime()
+    except Exception:
+        return None
+
+
+def _resolve_llm_transport_kwargs(memory_client: Any) -> dict[str, Any]:
+    cfg = getattr(memory_client, "_config", None)
+    llm_cfg = getattr(cfg, "llm", None)
+    if llm_cfg is None:
+        return {"llm_base_url": None, "llm_api_key": None, "extra_body": None}
+    return {
+        "llm_base_url": getattr(llm_cfg, "base_url", None),
+        "llm_api_key": getattr(llm_cfg, "api_key", None),
+        "extra_body": getattr(llm_cfg, "extra_body", None),
+    }
+
+
+def _resolve_effective_model(
+    memory_client: Any,
+    target_model: str | None,
+    model: str | None,
+) -> str | None:
+    if target_model is not None:
+        return target_model
+    if model is not None:
+        return model
+    cfg = getattr(memory_client, "_config", None)
+    llm_cfg = getattr(cfg, "llm", None)
+    cfg_model = getattr(llm_cfg, "model", None)
+    return str(cfg_model) if isinstance(cfg_model, str) and cfg_model else None
+
+
+def _build_subconscious_config(
+    *,
+    subconscious_mode: Literal["auto", "explicit_cue", "latent_steering", "side_channel_only"],
+    listener_mode: Literal["auto", "token_window", "hidden_state", "hybrid"],
+    refractory_tokens: int | None,
+    firing_threshold: float | None,
+    max_injections: int | None,
+    strip_recall_tags: bool,
+) -> Any:
+    from src.subconscious.schemas import SubconsciousConfig
+
+    kwargs: dict[str, Any] = {"strip_recall_tags": strip_recall_tags}
+    if subconscious_mode != "auto":
+        kwargs["injection_style"] = subconscious_mode
+    if listener_mode != "auto":
+        kwargs["listener_mode"] = listener_mode
+    if refractory_tokens is not None:
+        kwargs["refractory_tokens"] = refractory_tokens
+    if firing_threshold is not None:
+        kwargs["firing_threshold"] = firing_threshold
+    if max_injections is not None:
+        kwargs["max_injections_per_turn"] = max_injections
+    return SubconsciousConfig(**kwargs)
+
+
+def _subconscious_result_to_response(
+    result: dict[str, Any],
+    *,
+    fallback_model: str,
+    fallback_provider: str,
+) -> IntrinsicGenerateResponse:
+    recalls = [
+        SubconsciousRecallItem(**r) if isinstance(r, dict) else r
+        for r in (result.get("subconscious_recalls") or [])
+    ]
+    return IntrinsicGenerateResponse(
+        text=str(result.get("text", "") or ""),
+        target_model=str(result.get("target_model") or fallback_model),
+        provider_used=str(result.get("provider_used") or fallback_provider),
+        memories_retrieved=int(result.get("memories_retrieved", 0) or 0),
+        selected_depths=list(result.get("selected_depths") or []),
+        applied_mechanisms=list(result.get("applied_mechanisms") or []),
+        intrinsic_injection=result.get("intrinsic_injection"),
+        elapsed_ms=float(result.get("elapsed_ms", 0.0) or 0.0),
+        subconscious_recalls=recalls,
+        internal_context_text=result.get("internal_context_text"),
+        stream_interrupts=int(result.get("stream_interrupts", 0) or 0),
+    )
+
+
+def _run_coro_sync(coro_fn: Callable[[], Any]) -> Any:
+    """Run an async coroutine from synchronous code, safely handling active loops."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro_fn())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(lambda: asyncio.run(coro_fn())).result()
+
+
+def _iter_async_sync(
+    agen_fn: Callable[[], AsyncIterator[dict[str, Any]]],
+) -> Iterator[dict[str, Any]]:
+    """Drain an async iterator synchronously via a background thread and queue."""
+    out_q: queue.Queue[tuple[bool, Any]] = queue.Queue()
+
+    def _runner() -> None:
+        async def _consume() -> None:
+            async for item in agen_fn():
+                out_q.put((True, item))
+
+        try:
+            asyncio.run(_consume())
+        except BaseException as exc:
+            out_q.put((False, exc))
+        else:
+            out_q.put((False, None))
+
+    thread = threading.Thread(target=_runner, daemon=True)
+    thread.start()
+    try:
+        while True:
+            has_item, payload = out_q.get()
+            if has_item:
+                yield payload
+                continue
+            if payload is not None:
+                raise payload
+            break
+    finally:
+        thread.join(timeout=1.0)
+
+
 class CMLIntrinsicClient:
     """Synchronous ActiveCML client spanning HF white-box, OpenAI/vLLM, Anthropic, and Gemini."""
 
@@ -360,14 +494,25 @@ class CMLIntrinsicClient:
         embed_fn: Callable[[list[str]], list[list[float]]],
         anchor_texts: list[str] | None = None,
         rank: int = 32,
+        calibrate_reverse: bool = True,
+        sample_texts: list[str] | None = None,
     ) -> Any:
-        """Fit and register a CrossSpaceProjector for a registered HF model."""
-        return self._get_runtime().calibrate_model_projector(
+        """Fit and register a CrossSpaceProjector (and optional reverse projector) for an HF model."""
+        runtime = self._get_runtime()
+        projector = runtime.calibrate_model_projector(
             model_id,
             embed_fn,
             anchor_texts=anchor_texts,
             rank=rank,
         )
+        if calibrate_reverse:
+            runtime.calibrate_reverse_projector(
+                model_id,
+                embed_fn,
+                sample_texts=sample_texts or anchor_texts,
+                rank=max(rank, 64),
+            )
+        return projector
 
     def distill_lora(
         self,
@@ -608,6 +753,289 @@ class CMLIntrinsicClient:
             )
         return assistant_message
 
+    def chat_subconscious(
+        self,
+        user_message: str,
+        *,
+        query: str | None = None,
+        target_model: str | None = None,
+        model: str | None = None,
+        provider: Literal[
+            "auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"
+        ] = "auto",
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        session_id: str | None = None,
+        namespace: str | None = None,
+        max_results: int = 10,
+        max_new_tokens: int = 256,
+        temperature: float = 0.2,
+        fast_mode: bool = False,
+        store_turn: bool = True,
+        subconscious_mode: Literal[
+            "auto", "explicit_cue", "latent_steering", "side_channel_only"
+        ] = "auto",
+        listener_mode: Literal["auto", "token_window", "hidden_state", "hybrid"] = "auto",
+        refractory_tokens: int | None = None,
+        firing_threshold: float | None = None,
+        max_injections: int | None = None,
+        strip_recall_tags: bool = True,
+    ) -> IntrinsicGenerateResponse:
+        """Run subconscious memory-streamed generation via embedded orchestrator or HTTP client."""
+        effective_model = _resolve_effective_model(self.memory, target_model, model)
+        orchestrator = getattr(self.memory, "_orchestrator", None)
+        if orchestrator is not None:
+            ensure_init = getattr(self.memory, "_ensure_initialized", None)
+            if callable(ensure_init):
+                ensure_init()
+            from src.subconscious.stream_orchestrator import SubconsciousStreamOrchestrator
+
+            sub_cfg = _build_subconscious_config(
+                subconscious_mode=subconscious_mode,
+                listener_mode=listener_mode,
+                refractory_tokens=refractory_tokens,
+                firing_threshold=firing_threshold,
+                max_injections=max_injections,
+                strip_recall_tags=strip_recall_tags,
+            )
+            stream_orch = SubconsciousStreamOrchestrator(
+                orchestrator,
+                runtime=_resolve_optional_runtime(self._runtime),
+            )
+            llm_kwargs = _resolve_llm_transport_kwargs(self.memory)
+            result = _run_coro_sync(
+                lambda: stream_orch.generate(
+                    tenant_id=_resolve_tenant_id(self.memory) or "default",
+                    prompt=user_message,
+                    query=query,
+                    target_model=effective_model,
+                    provider=provider,
+                    system_prompt=system_prompt,
+                    session_id=session_id,
+                    namespace=namespace,
+                    max_results=max_results,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    fast_mode=fast_mode,
+                    store_turn=store_turn,
+                    subconscious_config=sub_cfg,
+                    **llm_kwargs,
+                )
+            )
+            return _subconscious_result_to_response(
+                result,
+                fallback_model=effective_model or "default",
+                fallback_provider=provider,
+            )
+
+        return self.memory.generate(
+            user_message,
+            query=query,
+            target_model=effective_model,
+            provider=provider,
+            system_prompt=system_prompt,
+            session_id=session_id,
+            namespace=namespace,
+            max_results=max_results,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            fast_mode=fast_mode,
+            store_turn=store_turn,
+            subconscious=True,
+            subconscious_mode=subconscious_mode,
+            listener_mode=listener_mode,
+            refractory_tokens=refractory_tokens,
+            firing_threshold=firing_threshold,
+            max_injections=max_injections,
+            strip_recall_tags=strip_recall_tags,
+        )
+
+    def stream_subconscious(
+        self,
+        user_message: str,
+        *,
+        query: str | None = None,
+        target_model: str | None = None,
+        model: str | None = None,
+        provider: Literal[
+            "auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"
+        ] = "auto",
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        session_id: str | None = None,
+        namespace: str | None = None,
+        max_results: int = 10,
+        max_new_tokens: int = 256,
+        temperature: float = 0.2,
+        fast_mode: bool = False,
+        store_turn: bool = True,
+        subconscious_mode: Literal[
+            "auto", "explicit_cue", "latent_steering", "side_channel_only"
+        ] = "auto",
+        listener_mode: Literal["auto", "token_window", "hidden_state", "hybrid"] = "auto",
+        refractory_tokens: int | None = None,
+        firing_threshold: float | None = None,
+        max_injections: int | None = None,
+        strip_recall_tags: bool = True,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream subconscious tokens and recall events via embedded orchestrator or HTTP SSE."""
+        effective_model = _resolve_effective_model(self.memory, target_model, model)
+        orchestrator = getattr(self.memory, "_orchestrator", None)
+        if orchestrator is not None:
+            ensure_init = getattr(self.memory, "_ensure_initialized", None)
+            if callable(ensure_init):
+                ensure_init()
+            from src.subconscious.stream_orchestrator import SubconsciousStreamOrchestrator
+
+            sub_cfg = _build_subconscious_config(
+                subconscious_mode=subconscious_mode,
+                listener_mode=listener_mode,
+                refractory_tokens=refractory_tokens,
+                firing_threshold=firing_threshold,
+                max_injections=max_injections,
+                strip_recall_tags=strip_recall_tags,
+            )
+            stream_orch = SubconsciousStreamOrchestrator(
+                orchestrator,
+                runtime=_resolve_optional_runtime(self._runtime),
+            )
+            llm_kwargs = _resolve_llm_transport_kwargs(self.memory)
+            yield from _iter_async_sync(
+                lambda: stream_orch.stream_generate(
+                    tenant_id=_resolve_tenant_id(self.memory) or "default",
+                    prompt=user_message,
+                    query=query,
+                    target_model=effective_model,
+                    provider=provider,
+                    system_prompt=system_prompt,
+                    session_id=session_id,
+                    namespace=namespace,
+                    max_results=max_results,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    fast_mode=fast_mode,
+                    store_turn=store_turn,
+                    subconscious_config=sub_cfg,
+                    **llm_kwargs,
+                )
+            )
+            return
+
+        yield from self.memory.generate_stream(
+            user_message,
+            query=query,
+            target_model=effective_model,
+            provider=provider,
+            system_prompt=system_prompt,
+            session_id=session_id,
+            namespace=namespace,
+            max_results=max_results,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            fast_mode=fast_mode,
+            store_turn=store_turn,
+            subconscious=True,
+            subconscious_mode=subconscious_mode,
+            listener_mode=listener_mode,
+            refractory_tokens=refractory_tokens,
+            firing_threshold=firing_threshold,
+            max_injections=max_injections,
+            strip_recall_tags=strip_recall_tags,
+        )
+
+    def chat_hf_subconscious(
+        self,
+        user_message: str,
+        *,
+        model_id: str,
+        query: str | None = None,
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        session_id: str | None = None,
+        namespace: str | None = None,
+        max_results: int = 10,
+        max_new_tokens: int = 128,
+        temperature: float = 0.2,
+        fast_mode: bool = False,
+        store_turn: bool = True,
+        subconscious_mode: Literal[
+            "auto", "explicit_cue", "latent_steering", "side_channel_only"
+        ] = "auto",
+        listener_mode: Literal["auto", "token_window", "hidden_state", "hybrid"] = "auto",
+        refractory_tokens: int | None = None,
+        firing_threshold: float | None = None,
+        max_injections: int | None = None,
+        strip_recall_tags: bool = True,
+    ) -> dict[str, Any]:
+        """Run white-box HF subconscious generation using local runtime or remote HF provider."""
+        orchestrator = getattr(self.memory, "_orchestrator", None)
+        runtime = _resolve_optional_runtime(self._runtime)
+        hf_models = getattr(runtime, "_hf_models", None)
+        has_local_hf = isinstance(hf_models, dict) and model_id in hf_models
+
+        if orchestrator is not None or has_local_hf:
+            if orchestrator is not None:
+                ensure_init = getattr(self.memory, "_ensure_initialized", None)
+                if callable(ensure_init):
+                    ensure_init()
+            from src.subconscious.stream_orchestrator import SubconsciousStreamOrchestrator
+
+            sub_cfg = _build_subconscious_config(
+                subconscious_mode=subconscious_mode,
+                listener_mode=listener_mode,
+                refractory_tokens=refractory_tokens,
+                firing_threshold=firing_threshold,
+                max_injections=max_injections,
+                strip_recall_tags=strip_recall_tags,
+            )
+            stream_orch = SubconsciousStreamOrchestrator(
+                orchestrator,
+                runtime=runtime,
+                http_client=None if orchestrator is not None else self.memory,
+            )
+            llm_kwargs = _resolve_llm_transport_kwargs(self.memory)
+            return dict(
+                _run_coro_sync(
+                    lambda: stream_orch.generate(
+                        tenant_id=_resolve_tenant_id(self.memory) or "default",
+                        prompt=user_message,
+                        query=query,
+                        target_model=model_id,
+                        provider="hf_whitebox",
+                        system_prompt=system_prompt,
+                        session_id=session_id,
+                        namespace=namespace,
+                        max_results=max_results,
+                        max_new_tokens=max_new_tokens,
+                        temperature=temperature,
+                        fast_mode=fast_mode,
+                        store_turn=store_turn,
+                        subconscious_config=sub_cfg,
+                        **llm_kwargs,
+                    )
+                )
+            )
+
+        resp = self.memory.generate(
+            user_message,
+            query=query,
+            target_model=model_id,
+            provider="hf_whitebox",
+            system_prompt=system_prompt,
+            session_id=session_id,
+            namespace=namespace,
+            max_results=max_results,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            fast_mode=fast_mode,
+            store_turn=store_turn,
+            subconscious=True,
+            subconscious_mode=subconscious_mode,
+            listener_mode=listener_mode,
+            refractory_tokens=refractory_tokens,
+            firing_threshold=firing_threshold,
+            max_injections=max_injections,
+            strip_recall_tags=strip_recall_tags,
+        )
+        return resp.model_dump()
+
 
 class AsyncCMLIntrinsicClient:
     """Asynchronous ActiveCML client supporting AsyncCognitiveMemoryLayer & EmbeddedCognitiveMemoryLayer."""
@@ -630,8 +1058,10 @@ class AsyncCMLIntrinsicClient:
         embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
         anchor_texts: list[str] | None = None,
         rank: int = 32,
+        calibrate_reverse: bool = True,
+        sample_texts: list[str] | None = None,
     ) -> Any:
-        """Fit and register a CrossSpaceProjector for a registered HF model."""
+        """Fit and register a CrossSpaceProjector (and optional reverse projector) for an HF model."""
         runtime = self._get_runtime()
         effective_embed_fn = embed_fn
         if effective_embed_fn is None:
@@ -663,13 +1093,22 @@ class AsyncCMLIntrinsicClient:
 
             effective_embed_fn = _sync_embed_fn
 
-        return await asyncio.to_thread(
+        projector = await asyncio.to_thread(
             runtime.calibrate_model_projector,
             model_id,
             effective_embed_fn,
             anchor_texts=anchor_texts,
             rank=rank,
         )
+        if calibrate_reverse:
+            await asyncio.to_thread(
+                runtime.calibrate_reverse_projector,
+                model_id,
+                effective_embed_fn,
+                sample_texts=sample_texts or anchor_texts,
+                rank=max(rank, 64),
+            )
+        return projector
 
     async def distill_lora(
         self,
@@ -963,6 +1402,285 @@ class AsyncCMLIntrinsicClient:
                 )
             )
         return assistant_message
+
+    async def chat_subconscious(
+        self,
+        user_message: str,
+        *,
+        query: str | None = None,
+        target_model: str | None = None,
+        model: str | None = None,
+        provider: Literal[
+            "auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"
+        ] = "auto",
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        session_id: str | None = None,
+        namespace: str | None = None,
+        max_results: int = 10,
+        max_new_tokens: int = 256,
+        temperature: float = 0.2,
+        fast_mode: bool = False,
+        store_turn: bool = True,
+        subconscious_mode: Literal[
+            "auto", "explicit_cue", "latent_steering", "side_channel_only"
+        ] = "auto",
+        listener_mode: Literal["auto", "token_window", "hidden_state", "hybrid"] = "auto",
+        refractory_tokens: int | None = None,
+        firing_threshold: float | None = None,
+        max_injections: int | None = None,
+        strip_recall_tags: bool = True,
+    ) -> IntrinsicGenerateResponse:
+        """Async subconscious memory-streamed generation via embedded orchestrator or HTTP."""
+        effective_model = _resolve_effective_model(self.memory, target_model, model)
+        orchestrator = getattr(self.memory, "_orchestrator", None)
+        if orchestrator is not None:
+            ensure_init = getattr(self.memory, "_ensure_initialized", None)
+            if callable(ensure_init):
+                ensure_init()
+            from src.subconscious.stream_orchestrator import SubconsciousStreamOrchestrator
+
+            sub_cfg = _build_subconscious_config(
+                subconscious_mode=subconscious_mode,
+                listener_mode=listener_mode,
+                refractory_tokens=refractory_tokens,
+                firing_threshold=firing_threshold,
+                max_injections=max_injections,
+                strip_recall_tags=strip_recall_tags,
+            )
+            stream_orch = SubconsciousStreamOrchestrator(
+                orchestrator,
+                runtime=_resolve_optional_runtime(self._runtime),
+            )
+            llm_kwargs = _resolve_llm_transport_kwargs(self.memory)
+            result = await stream_orch.generate(
+                tenant_id=_resolve_tenant_id(self.memory) or "default",
+                prompt=user_message,
+                query=query,
+                target_model=effective_model,
+                provider=provider,
+                system_prompt=system_prompt,
+                session_id=session_id,
+                namespace=namespace,
+                max_results=max_results,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                fast_mode=fast_mode,
+                store_turn=store_turn,
+                subconscious_config=sub_cfg,
+                **llm_kwargs,
+            )
+            return _subconscious_result_to_response(
+                result,
+                fallback_model=effective_model or "default",
+                fallback_provider=provider,
+            )
+
+        return await self.memory.generate(
+            user_message,
+            query=query,
+            target_model=effective_model,
+            provider=provider,
+            system_prompt=system_prompt,
+            session_id=session_id,
+            namespace=namespace,
+            max_results=max_results,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            fast_mode=fast_mode,
+            store_turn=store_turn,
+            subconscious=True,
+            subconscious_mode=subconscious_mode,
+            listener_mode=listener_mode,
+            refractory_tokens=refractory_tokens,
+            firing_threshold=firing_threshold,
+            max_injections=max_injections,
+            strip_recall_tags=strip_recall_tags,
+        )
+
+    async def stream_subconscious(
+        self,
+        user_message: str,
+        *,
+        query: str | None = None,
+        target_model: str | None = None,
+        model: str | None = None,
+        provider: Literal[
+            "auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"
+        ] = "auto",
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        session_id: str | None = None,
+        namespace: str | None = None,
+        max_results: int = 10,
+        max_new_tokens: int = 256,
+        temperature: float = 0.2,
+        fast_mode: bool = False,
+        store_turn: bool = True,
+        subconscious_mode: Literal[
+            "auto", "explicit_cue", "latent_steering", "side_channel_only"
+        ] = "auto",
+        listener_mode: Literal["auto", "token_window", "hidden_state", "hybrid"] = "auto",
+        refractory_tokens: int | None = None,
+        firing_threshold: float | None = None,
+        max_injections: int | None = None,
+        strip_recall_tags: bool = True,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Async stream of subconscious tokens and recall events via embedded or HTTP SSE."""
+        effective_model = _resolve_effective_model(self.memory, target_model, model)
+        orchestrator = getattr(self.memory, "_orchestrator", None)
+        if orchestrator is not None:
+            ensure_init = getattr(self.memory, "_ensure_initialized", None)
+            if callable(ensure_init):
+                ensure_init()
+            from src.subconscious.stream_orchestrator import SubconsciousStreamOrchestrator
+
+            sub_cfg = _build_subconscious_config(
+                subconscious_mode=subconscious_mode,
+                listener_mode=listener_mode,
+                refractory_tokens=refractory_tokens,
+                firing_threshold=firing_threshold,
+                max_injections=max_injections,
+                strip_recall_tags=strip_recall_tags,
+            )
+            stream_orch = SubconsciousStreamOrchestrator(
+                orchestrator,
+                runtime=_resolve_optional_runtime(self._runtime),
+            )
+            llm_kwargs = _resolve_llm_transport_kwargs(self.memory)
+            async for event in stream_orch.stream_generate(
+                tenant_id=_resolve_tenant_id(self.memory) or "default",
+                prompt=user_message,
+                query=query,
+                target_model=effective_model,
+                provider=provider,
+                system_prompt=system_prompt,
+                session_id=session_id,
+                namespace=namespace,
+                max_results=max_results,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                fast_mode=fast_mode,
+                store_turn=store_turn,
+                subconscious_config=sub_cfg,
+                **llm_kwargs,
+            ):
+                yield event
+            return
+
+        async for event in self.memory.generate_stream(
+            user_message,
+            query=query,
+            target_model=effective_model,
+            provider=provider,
+            system_prompt=system_prompt,
+            session_id=session_id,
+            namespace=namespace,
+            max_results=max_results,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            fast_mode=fast_mode,
+            store_turn=store_turn,
+            subconscious=True,
+            subconscious_mode=subconscious_mode,
+            listener_mode=listener_mode,
+            refractory_tokens=refractory_tokens,
+            firing_threshold=firing_threshold,
+            max_injections=max_injections,
+            strip_recall_tags=strip_recall_tags,
+        ):
+            yield event
+
+    async def chat_hf_subconscious(
+        self,
+        user_message: str,
+        *,
+        model_id: str,
+        query: str | None = None,
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        session_id: str | None = None,
+        namespace: str | None = None,
+        max_results: int = 10,
+        max_new_tokens: int = 128,
+        temperature: float = 0.2,
+        fast_mode: bool = False,
+        store_turn: bool = True,
+        subconscious_mode: Literal[
+            "auto", "explicit_cue", "latent_steering", "side_channel_only"
+        ] = "auto",
+        listener_mode: Literal["auto", "token_window", "hidden_state", "hybrid"] = "auto",
+        refractory_tokens: int | None = None,
+        firing_threshold: float | None = None,
+        max_injections: int | None = None,
+        strip_recall_tags: bool = True,
+    ) -> dict[str, Any]:
+        """Run async white-box HF subconscious generation via local runtime or HTTP."""
+        orchestrator = getattr(self.memory, "_orchestrator", None)
+        runtime = _resolve_optional_runtime(self._runtime)
+        hf_models = getattr(runtime, "_hf_models", None)
+        has_local_hf = isinstance(hf_models, dict) and model_id in hf_models
+
+        if orchestrator is not None or has_local_hf:
+            if orchestrator is not None:
+                ensure_init = getattr(self.memory, "_ensure_initialized", None)
+                if callable(ensure_init):
+                    ensure_init()
+            from src.subconscious.stream_orchestrator import SubconsciousStreamOrchestrator
+
+            sub_cfg = _build_subconscious_config(
+                subconscious_mode=subconscious_mode,
+                listener_mode=listener_mode,
+                refractory_tokens=refractory_tokens,
+                firing_threshold=firing_threshold,
+                max_injections=max_injections,
+                strip_recall_tags=strip_recall_tags,
+            )
+            stream_orch = SubconsciousStreamOrchestrator(
+                orchestrator,
+                runtime=runtime,
+                http_client=None if orchestrator is not None else self.memory,
+            )
+            llm_kwargs = _resolve_llm_transport_kwargs(self.memory)
+            return dict(
+                await stream_orch.generate(
+                    tenant_id=_resolve_tenant_id(self.memory) or "default",
+                    prompt=user_message,
+                    query=query,
+                    target_model=model_id,
+                    provider="hf_whitebox",
+                    system_prompt=system_prompt,
+                    session_id=session_id,
+                    namespace=namespace,
+                    max_results=max_results,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    fast_mode=fast_mode,
+                    store_turn=store_turn,
+                    subconscious_config=sub_cfg,
+                    **llm_kwargs,
+                )
+            )
+
+        resp = await self.memory.generate(
+            user_message,
+            query=query,
+            target_model=model_id,
+            provider="hf_whitebox",
+            system_prompt=system_prompt,
+            session_id=session_id,
+            namespace=namespace,
+            max_results=max_results,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            fast_mode=fast_mode,
+            store_turn=store_turn,
+            subconscious=True,
+            subconscious_mode=subconscious_mode,
+            listener_mode=listener_mode,
+            refractory_tokens=refractory_tokens,
+            firing_threshold=firing_threshold,
+            max_injections=max_injections,
+            strip_recall_tags=strip_recall_tags,
+        )
+        return resp.model_dump()
 
 
 __all__ = ["AsyncCMLIntrinsicClient", "CMLIntrinsicClient"]

@@ -142,3 +142,43 @@ class EmbeddedConfig(BaseModel):
         default=False,
         description="Automatically run active forgetting periodically",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_convenience_kwargs(cls, data: object) -> object:
+        """Map top-level ``db_path`` and ``embedding_provider`` kwargs into nested configs."""
+        if not isinstance(data, dict):
+            return data
+        updated = dict(data)
+        db_path = updated.pop("db_path", None)
+        if db_path is not None:
+            db_url = (
+                "sqlite+aiosqlite:///:memory:"
+                if db_path == ":memory:"
+                else (db_path if "://" in str(db_path) else f"sqlite+aiosqlite:///{db_path}")
+            )
+            existing_db = updated.get("database")
+            if existing_db is None:
+                updated["database"] = {"database_url": db_url}
+            elif isinstance(existing_db, dict):
+                if "database_url" not in existing_db and "postgres_url" not in existing_db:
+                    updated["database"] = {**existing_db, "database_url": db_url}
+            elif isinstance(existing_db, EmbeddedDatabaseConfig):
+                if "database_url" not in existing_db.model_fields_set:
+                    updated["database"] = existing_db.model_copy(update={"database_url": db_url})
+
+        embedding_provider = updated.pop("embedding_provider", None)
+        if embedding_provider is not None:
+            existing_emb = updated.get("embedding")
+            if existing_emb is None:
+                updated["embedding"] = {"provider": embedding_provider}
+            elif isinstance(existing_emb, dict):
+                if "provider" not in existing_emb or not existing_emb["provider"]:
+                    updated["embedding"] = {**existing_emb, "provider": embedding_provider}
+            elif isinstance(existing_emb, EmbeddedEmbeddingConfig):
+                if "provider" not in existing_emb.model_fields_set:
+                    updated["embedding"] = existing_emb.model_copy(
+                        update={"provider": embedding_provider}
+                    )
+
+        return updated

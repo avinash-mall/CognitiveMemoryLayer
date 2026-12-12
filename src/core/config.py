@@ -301,6 +301,11 @@ class FeatureFlags(PydanticBaseModel):
         description="ActiveCML Intrinsic Memory Controller: synthesize logit_bias, residual-stream "
         "activation steering vectors, canonical KV-prefix blocks, and dynamic LoRA routing.",
     )
+    subconscious_recall_enabled: bool = Field(
+        default=True,
+        description="Continuous Subconscious Associative Recall: decouple decoding from background "
+        "token-window/hidden-state resonance, spreading activation gating, and mid-stream KV prefill.",
+    )
     laya_system1_enabled: bool = Field(
         default=False,
         description="Enable Convai Laya non-autoregressive System 1 decision model (~20ms GPU) "
@@ -521,6 +526,100 @@ class IntrinsicSettings(BaseSettings):
     }
 
 
+class SubconsciousSettings(BaseSettings):
+    """Continuous Subconscious Associative Recall settings. Env: SUBCONSCIOUS__*."""
+
+    listener_mode: Literal["token_window", "hidden_state", "hybrid"] = Field(
+        default="hybrid",
+        description="Signal listener mode for continuous resonance probing.",
+    )
+    injection_style: Literal["explicit_cue", "latent_steering", "side_channel_only"] = Field(
+        default="explicit_cue",
+        description="How triggered subconscious memories are injected into generation.",
+    )
+    probe_stride_tokens: int = Field(
+        default=12,
+        ge=2,
+        le=128,
+        description="Token stride between background resonance probes.",
+    )
+    window_clauses: int = Field(
+        default=2,
+        ge=1,
+        le=8,
+        description="Number of trailing clauses retained in the rolling probe window.",
+    )
+    firing_threshold: float = Field(
+        default=0.36,
+        ge=0.05,
+        le=2.0,
+        description="Accumulated spreading activation energy required to fire a recall.",
+    )
+    noise_floor: float = Field(
+        default=0.58,
+        ge=0.1,
+        le=0.95,
+        description="Minimum similarity score below which candidate resonance is suppressed.",
+    )
+    decay_lambda: float = Field(
+        default=0.965,
+        ge=0.5,
+        le=1.0,
+        description="Per-probe exponential decay applied to accumulated activation energy.",
+    )
+    convergence_bonus: float = Field(
+        default=0.14,
+        ge=0.0,
+        le=1.0,
+        description="Bonus activation added when multiple independent pathways converge.",
+    )
+    refractory_tokens: int = Field(
+        default=80,
+        ge=8,
+        le=1024,
+        description="Minimum tokens between consecutive subconscious recall injections.",
+    )
+    initial_warmup_tokens: int = Field(
+        default=16,
+        ge=0,
+        le=512,
+        description="Initial decoded token warmup before subconscious firing is allowed.",
+    )
+    max_injections_per_turn: int = Field(
+        default=3,
+        ge=0,
+        le=16,
+        description="Maximum number of subconscious injections permitted in a single turn.",
+    )
+    novelty_max_cosine: float = Field(
+        default=0.82,
+        ge=0.3,
+        le=0.99,
+        description="Maximum cosine similarity allowed against already-injected cues.",
+    )
+    novelty_max_jaccard: float = Field(
+        default=0.45,
+        ge=0.1,
+        le=0.99,
+        description="Maximum token Jaccard overlap allowed against already-injected cues.",
+    )
+    strip_recall_tags: bool = Field(
+        default=True,
+        description="Strip internal subconscious recall tags from the user-facing response text.",
+    )
+    resonance_cache_ttl_seconds: float = Field(
+        default=60.0,
+        ge=1.0,
+        le=3600.0,
+        description="TTL (seconds) for cached per-tenant resonance projections.",
+    )
+
+    model_config = {
+        "env_prefix": "SUBCONSCIOUS__",
+        "extra": "ignore",
+    }
+
+
 class Settings(BaseSettings):
     """Application settings with nested configuration."""
 
@@ -546,6 +645,7 @@ class Settings(BaseSettings):
     retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
     performance: PerformanceSettings = Field(default_factory=PerformanceSettings)
     intrinsic: IntrinsicSettings = Field(default_factory=IntrinsicSettings)
+    subconscious: SubconsciousSettings = Field(default_factory=SubconsciousSettings)
 
     model_config = {
         "env_file": ".env",

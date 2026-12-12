@@ -7,8 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-12
+
 ### Added
 
+- **Continuous Subconscious Associative Recall (`cml.client`, `cml.async_client`, `cml.embedded`, `cml.integrations`, `cml_contracts.models`)**:
+  - Updated `generate()` (`POST /api/v1/memory/generate`) with `subconscious: bool = True` active by default, plus `subconscious_mode` (`"auto" | "explicit_cue" | "latent_steering" | "side_channel_only"`), `listener_mode` (`"auto" | "token_window" | "hidden_state" | "hybrid"`), `refractory_tokens`, `firing_threshold`, `max_injections`, and `strip_recall_tags`. `IntrinsicGenerateResponse` now returns `subconscious_recalls: list[SubconsciousRecallItem]`, `internal_context_text`, and `stream_interrupts`.
+  - Added `generate_stream()` (`POST /api/v1/memory/generate/stream`) across `CognitiveMemoryLayer`, `AsyncCognitiveMemoryLayer`, `EmbeddedCognitiveMemoryLayer`, `NamespacedClient`, and `AsyncNamespacedClient`, streaming `thinking`, `token`, `subconscious_recall`, and `summary`/`done` SSE events.
+  - Updated `calibrate_intrinsic()` (`POST /api/v1/memory/intrinsic/calibrate`) with `calibrate_reverse_projector: bool = True`, `sample_tenant_memories: bool = True`, and `max_calibration_samples: int = 1024` for dual forward (`CrossSpaceProjector`) + reverse (`HiddenToEmbeddingProjector`) projector calibration (`reverse_projector_calibrated`, `calibration_samples_used`), reusing `TenantResonanceIndex` precomputed embeddings in embedded mode.
+  - Added `SubconsciousRecallItem` contract model and `CMLIntrinsicClient` / `AsyncCMLIntrinsicClient` subconscious helpers: `chat_subconscious()`, `stream_subconscious()`, and `chat_hf_subconscious()`.
+- **Full Dashboard & Workbench SDK Parity (`cml.client`, `cml.async_client`, `cml_contracts.models`)**:
+  - Relocated 28 shared dashboard/workbench contract models into `cml_contracts.models` (and re-exported from `cml.models`) as the single source of truth across server and SDK.
+  - Added 17 new admin/workbench methods on `CognitiveMemoryLayer`, `AsyncCognitiveMemoryLayer`, `NamespacedClient`, and `AsyncNamespacedClient`: `dashboard_memory_lineage`, `dashboard_fact_detail`, `dashboard_fact_evidence`, `dashboard_export_facts`, `explain_retrieval`, `simulate_write`, `preview_forgetting`, `get_reconsolidation_sessions`, `dashboard_quality_overview`, `dashboard_ops_metrics`, `dashboard_evaluation_summary`, `get_job`, `get_consolidation_runs`, `get_reconsolidation_runs`, `admin_consolidate_windowed`, `admin_simulate`, and `admin_feedback`.
+- **Top-Level `cml` Exports & `EmbeddedConfig` Ergonomics (`cml`, `cml.embedded_config`)**:
+  - Exported `IntrinsicGenerateRequest`, `IntrinsicGenerateResponse`, `IntrinsicCalibrateRequest`, `IntrinsicCalibrateResponse`, `SubconsciousRecallItem`, `ForgetResponse`, `UpdateResponse`, `StatsResponse`, `MemoryItem`, `SessionResponse`, and `SessionContextResponse` directly from `cml`.
+  - Added convenience `EmbeddedConfig(db_path=..., embedding_provider=...)` construction support.
 - **Round-4 Caveat Supersession, Atomic CAS & Provenance/Arbitration Parity (`cml.storage.sqlite_store`, `src/`)**:
   - Added `supersession_key` + `caveat_state` failure-caveat archiving (`caveat_superseded_by`, `tombstone_hidden=True`) and atomic `expected_version` CAS (`:version_conflict:` quarantine + `stale_version_write_rejected` journal entry) in `SQLiteMemoryStore.upsert()`.
   - Integrated `evaluate_commit_status()` (`simulated_intent` / `expired_intention` quarantine & consolidation blocking), `modality_hardening` (`HARDENED`), `arbitrate_register_vs_summary()` (`register_summary_mismatch` & `resource_scope`), `unscoped_negative` / `dropped_search_radius`, `conflated_parameters` (`CONFLATED` + `conflation_stubs`), `attention_delta` demotion, `cost_anchors` / `cost_stripped`, `evidence_depth` / `claim_volatility` decay, and `to_llm_context(..., prefix_stable=True)`.

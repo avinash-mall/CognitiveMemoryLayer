@@ -1,18 +1,18 @@
 <div align="center">
 
-# Cognitive Memory Layer (CML v3.3)
+# Cognitive Memory Layer (CML v3.4)
 
 ### A Whole-Brain Neuro-Inspired Memory System for AI
 
 *Store. Retrieve. Consolidate. Simulate. Adapt. Forget.*
-*From fast hippocampal episodes to cortical hypergraphs, executive working memory, forward preplay, and dopaminergic skill learning.*
+*From fast hippocampal episodes to cortical hypergraphs, executive working memory, continuous subconscious associative recall, forward preplay, and dopaminergic skill learning.*
 
 <br/>
 
 [![Quick Start](https://img.shields.io/badge/Quick%20Start-5%20min-success?style=for-the-badge&logo=rocket)](#quick-start)
 [![Docs](https://img.shields.io/badge/Docs-Full%20API-blue?style=for-the-badge&logo=gitbook)](./docs/usage.md)
-[![Tests](https://img.shields.io/badge/Tests-1429-brightgreen?style=for-the-badge&logo=pytest)](./tests/README.md)
-[![Version](https://img.shields.io/badge/version-3.3.0-blue?style=for-the-badge)](#)
+[![Tests](https://img.shields.io/badge/Tests-1484-brightgreen?style=for-the-badge&logo=pytest)](./tests/README.md)
+[![Version](https://img.shields.io/badge/version-3.4.0-blue?style=for-the-badge)](#)
 
 <br/>
 
@@ -32,7 +32,7 @@
 <div align="center">
 
 **[The Problem](#the-problem)** &#8226;
-**[What's New in v3.3](#whats-new-in-v33)** &#8226;
+**[What's New in v3.4](#whats-new-in-v34)** &#8226;
 **[Architecture](#architecture)** &#8226;
 **[Quick Start](#quick-start)** &#8226;
 **[Evaluation](#evaluation)** &#8226;
@@ -59,31 +59,37 @@ Standard LLMs and flat vector-RAG pipelines operate with **fixed context windows
 | **Pre-action counterfactual verification** | Unsafe or misaligned responses fire before checking | Hippocampal forward preplay simulates actions against constraints & pitfalls |
 | **Graceful active forgetting** | Context bloat & catastrophic retrieval interference | Rac1/Cofilin synaptic pruning decays, silences, or compresses obsolete traces |
 
-The **Cognitive Memory Layer (CML v3.3)** translates **eight interacting mechanisms from cognitive neuroscience** into a production FastAPI server (`PostgreSQL + pgvector + Neo4j + Redis`) and a **100%-feature-equivalent single-file embedded Python SDK** (`SQLite + FTS5`, zero server required).
+The **Cognitive Memory Layer (CML v3.4)** translates **eight interacting mechanisms from cognitive neuroscience** (plus **Continuous Subconscious Associative Recall** during generation) into a production FastAPI server (`PostgreSQL + pgvector + Neo4j + Redis`) and a **100%-feature-equivalent single-file embedded Python SDK** (`SQLite + FTS5`, zero server required).
 
 ---
 
-## What's New in v3.3
+## What's New in v3.4
 
-1. **6 Neuro-Computational Pillars:**
+1. **Continuous Subconscious Associative Recall (`src/subconscious/`, `v3.4.0`, `2026-12-12`):**
+   - **Decoupled Asynchronous Resonance:** Decouples conscious LLM decoding from background 4-pathway associative probing — `dense` / zero-embedder `hidden_proj` (via `HiddenStatePooler` + `HiddenToEmbeddingProjector` `hidden_dim -> 768` All-but-the-Top Ridge/SVD in `<0.25 ms`), `associative_bridge`, grounded entity-anchor bipartite `hypergraph_ppr`, and `<1 ms` IDF `lexical` overlap (`0.33 – 1.16 ms` boundary probe latency).
+   - **Leaky Accumulator & Boundary Delivery Gate (`SubconsciousAccumulator`, `DeliveryGate`):** Integrates activation across token-indexed probes with exponential decay (`decay_lambda=0.965`), multi-pathway synergy (`convergence_bonus=0.14`), prompt-packet novelty & prompt-anchor echo discounting, soft lateral inhibition, refractory token cooldown (`80` tokens), BPE-aware sentence/discourse boundary detection (suppressing code fences, tool calls, and JSON), first-person declarative `[Recalled: ...]` framing, and automatic visible/write-back tag sanitization (`strip_recalled_tags`).
+   - **3-Tier Execution Architecture (`SubconsciousStreamOrchestrator`):** **Tier 1** White-Box HuggingFace stepwise `DynamicCache` loop (`stream_hf_subconscious` / `generate_hf_subconscious`) with monotonic incremental `explicit_cue` KV prefill, `<1 ms` zero-token `latent_steering` + `logit_bias` hot-swaps (`ActiveSteeringState.hot_swap`), and single-pass `calibrate_both_projectors`; **Tier 2** Open-Weights inference servers (`vLLM` / `SGLang` / `llama.cpp` / OpenAI-compatible) via prefix-cached `/v1/completions` pause-inject-resume preserving mid-`<think>` continuity; **Tier 3** Cloud Chat APIs (`OpenAI` / `Anthropic` / `Gemini`) via non-disruptive `side_channel_only` SSE `subconscious_recall` telemetry.
+   - **API & `py-cml` `3.4.0` Full Workbench Parity:** `POST /api/v1/memory/generate` (`subconscious=true` by default), SSE streaming `POST /api/v1/memory/generate/stream` (`thinking`, `token`, `subconscious_recall`, `done`/`summary`), `POST /api/v1/memory/intrinsic/calibrate` (`calibrate_reverse_projector=true`, `sample_tenant_memories=true`, `max_calibration_samples=1024`), and full `py-cml` `3.4.0` client/contract parity.
+   - **Real-Model Subconscious A/B Gains:** On `qwen4-35b-a3b` (`max_results=2`), pass rate jumped from **`2 / 5` (`40%`)** static RAG to **`5 / 5` (`100%`)** with `3.4x` faster 2-hop resolution (`12.2 s` vs `41.7 s`), `0` false interruptions on Python code generation, and `0` `[Recalled: ...]` leaks; on white-box CPU `Qwen/Qwen2.5-0.5B-Instruct`, dual calibration completes in **`9.6 s`** (`14.2x` speedup) with **`Recall@5 = 1.00` (`100%`)** at **`0.249 ms` / projection**.
+2. **6 Neuro-Computational Pillars:**
    - **Multiple Trace Theory (MTT) Verbatim Shield:** Protects raw episodic traces from abstraction loss via stratified CLS slot allocation.
    - **`BA10` Prospective Goal/Value Indexing:** Indexes future intention triggers (`+9.00pp` on LoCoMo-Plus `goal`, reaching `55.00%`).
    - **`vlPFC` Interference Gating:** Suppresses competing or off-namespace distractors during candidate selection.
    - **`CA3–PFC` Session-`IOR` Multi-Hop Loop:** Inhibition-of-Return prevents bridge-entity loops across iterative 2-hop recollection.
    - **Prefrontal Diagnostic Recall-to-Reject:** Verifies missing evidence before answering, lifting LongMemEval-V2 abstention to **`64.84%` (`2.37x` over `v3.1`)**.
    - **Basal Ganglia `ProceduralSkill` + Bi-Temporal Reconsolidation:** Compiles workflow/gotcha playbooks from RPE feedback and enforces AGM `valid_to` supersession across all retrieval paths.
-2. **3-Tier Retrieval Latency Optimizations & `fast_mode`:**
+3. **3-Tier Retrieval Latency Optimizations & `fast_mode`:**
    - **`211ms` median `fast_mode=True` reads** (`15.6x` faster; `1.72s` on 4-subquery 50,896-row Enterprise fan-outs).
    - **`0.025ms` L1 embedding LRU** + binary `float32` Redis cache, **`27.4ms` 50k-row `pgvector` HNSW `iterative_scan`** with `004_multivariate_tenant_stats` (`0` timeouts), and **`265ms` INT8 CPU Cross-Encoder**.
-3. **`py-cml` `3.3.0` Embedded SQLite Parity:** Single-file `SQLite + FTS5` + `SQLiteFactStore` + `SQLiteGraphStore` + Bipartite Cortical Hypergraph + formal AGM belief revision + `fast_mode` + `write_batch` (`>300 turns/s`) + composite `idx_memories_tenant_hash` / `idx_memories_tenant_key` indexes.
-4. **All-Time 100%-Local `$0.00` API Cost SOTA (`2026-12-05`):**
+4. **`py-cml` `3.4.0` Embedded SQLite & Workbench Parity:** Single-file `SQLite + FTS5` + `SQLiteFactStore` + `SQLiteGraphStore` + Bipartite Cortical Hypergraph + formal AGM belief revision + `fast_mode` + `write_batch` (`>300 turns/s`) + composite `idx_memories_tenant_hash` / `idx_memories_tenant_key` indexes + full `generate` / `generate_stream` / reverse-projector calibration parity.
+5. **All-Time 100%-Local `$0.00` API Cost SOTA (`2026-12-05`):**
    - **LoCoMo-Plus (`2,387` samples, `0` errors):** **`72.16%` Overall** (**`75.60%` Factual**, `79.43%` Single-hop, `55.32%` Multi-hop, `91.26%` Adversarial, `55.00%` Cognitive `goal`).
    - **LongMemEval-V2 (`451` Qs, `0` errors):** **`61.86%` Full-Set** (**`64.84%` Abstention**, **`58.26` LAFS [`+2.50` Pareto Frontier gain]**, **`76.42%` Workflow**, **`65.52%` Gotchas**) at **`12.10s` mean latency**, outperforming Cloud `AgentRunbook-R` (`58.60%` @ `26.90s`) at `2.22x` lower latency.
-5. **Multi-Model 4-Depth ActiveCML Intrinsic Memory (`Phases I-1..I-10`, `2026-12-06`):**
+6. **Multi-Model 4-Depth ActiveCML Intrinsic Memory (`Phases I-1..I-10`, `2026-12-06`):**
    - **Universal 3-Tier Model Routing (`target_model=`):** White-box HuggingFace CausalLMs (`Qwen`, `Llama`, `Mistral`, `Gemma`, `Phi`, `GPT-NeoX`, `GPT-2`), local serving engines (`vLLM`, `SGLang`, `basalt` / `llama.cpp`, `Ollama`), and cloud APIs (`OpenAI`, `Anthropic`, `Gemini`, `OpenRouter`) via `CMLIntrinsicClient` / `AsyncCMLIntrinsicClient` and `/api/v1/memory/generate`.
    - **4 Intrinsic Depths & Multi-Layer Basalt/HTTP Steering:** Model-aligned first-subword `logit_bias` + white-box `kNN-LM` (`147.6x` target entity lift), calibrated `CrossSpaceProjector` + live `CAA` residual-stream steering + per-layer base64 `float32` `steering_vectors_b64` / `steering_layer_scales` (`Qwen4-35B-A3B` 40L/2048D geometry + `INTRINSIC__CACHE_DIR`), `DynamicCache` KV injection + `float32` delta-RoPE composition (`cos_sim = 0.999999`) + APC/Anthropic/Gemini cache blocks, and `MultiTenantLoRALinear` micro-sleep SFT + PEFT export.
    - **Zero-PyTorch Routing & Paired A/B Gains:** `<95 MiB` RSS lazy import footprint (`0.13 ms` median routing via Rust `tokenizers`); on live paired `qwen4-35b-a3b` benchmarks, ActiveCML APC Prefix lifted **LoCoMo-Plus `25.0% -> 50.0%` (`+25.0pp`, `6.0x` Cognitive recall, `33.7%` GPU KV hit ratio)**, lifted **LongMemEval-V2 `15.0% -> 20.0%` (`0` losses, `39.4%` GPU KV hit ratio)**, and delivered **`22.6x` `basalt` TTFT speedup (`673.2 ms -> 29.8 ms`)** on cached prefixes.
-6. **Epistemic Fidelity, Provenance Arbitration, Quarantine & Prefix Stability (`v3.3.0` + `Unreleased`, `2026-12-11`):**
+7. **Epistemic Fidelity, Provenance Arbitration, Quarantine & Prefix Stability (`v3.3.0` + `v3.4.0` Rounds 3–4):**
    - **Epistemic & Deontic Fidelity Shield (`src/consolidation/epistemic_fidelity.py`):** Profiles dropped negations/hedges/deontic holds/numbers/open questions/exit conditions/dissent, multi-constraint `priority_drift` / `silently_resolved`, `minted_numbers`, silent `modality_inversions` (`INVERTED`), trust-laundering `modality_hardening` (`HARDENED` / `inherited_modality="tentative"`), `dropped_search_radius` on negative claims, `conflated_parameters` (`CONFLATED` + `conflation_stubs`), `cost_anchors` / `cost_stripped`, and vague `hint_degradations`; preserves `<=25%` decision spans with `compaction_lineage` + `fidelity_watermark`, enforces `multiple_trace_epistemic_shield`, and renders inline status markers without polluting `packet.warnings`.
    - **Per-Claim Addressability, Witness Lineage, Commit Status & Decay/Pin Guards:** Emits `claim_pointers` + `source_content_hashes` (`stale_witness` / `dangling_pointer`), demotes unaddressable prose citations to `provenance_kind="reconstructed"` and unscoped negatives to `unscoped_negative`, quarantines `commit_status="simulated"` / `"expired_intention"`, decays `silence_inference` / `ACK_ONLY` / `claim_volatility` (`checked_at`) and `attention_delta="no_effect"`, discounts `evidence_depth="api_status"` (`shallow_verified`) and expired `verification_pin` contracts, and enforces same-lineage `echo_verified` + rule-of-three witness caps.
    - **Scope-Keyed Constraints, Register Arbitration, Atomic CAS, Swap/Caveat Clauses & Coverage-Gated Forgetting:** `ConstraintExtractor.extract_activation` scopes conditional rules (`[Scope: ...]`), `arbitrate_register_vs_summary()` + `enforce_mandatory_constraints(..., resource_scope=...)` gate register-vs-summary contradictions, and `to_llm_context(..., prefix_stable=True)` locks durable sections into an immutable KV-cacheable prefix (`stable_prefix_hash`). `SQLiteMemoryStore` / `PostgresMemoryStore` enforce `expected_version` CAS (`:version_conflict:`), `supersession_key` caveat retirement, `write_intent="repair"` lineage, `(logical_id, attempt_id)` attempt isolation, swap-time anti-resurrection quarantine (`resurrection_detected` vs `deliberate_revert`), `include_pending` quarantine, `(0.5 ** depth)` `propagate_tombstones()`, `attest_audit_window()`, and coverage-gated `ForgettingExecutor`/`ForgettingWorker` (`skipped_uncovered`).
@@ -102,6 +108,7 @@ flowchart TB
     ORCH --> WRITE["Write & Perirhinal Multimodal Path"]
     ORCH --> SLEEP["Windowed Micro-Sleep Consolidator"]
     ORCH --> READ["4-Pathway Ecphory & CA3-PFC Session-IOR"]
+    ORCH --> SUB["Continuous Subconscious Recall (/generate, /stream)"]
     ORCH --> SIM["Hippocampal Forward Preplay (/simulate)"]
     ORCH --> FB["Dopaminergic RPE & Procedural (/feedback)"]
     ORCH --> FORGET["Rac1/Cofilin Active Forgetting"]
@@ -112,15 +119,17 @@ flowchart TB
     READ --> FUSE["Dense + Dentate Gyrus BM25 + <5ms Hypergraph PPR + Proustian Cues"]
     FUSE --> RERANK["Cross-Encoder (CUDA/INT8) + vlPFC Gate + CA1 Reality Monitor"]
     RERANK --> PACKET["MemoryPacket + Timeline Deltas + ActiveCML Intrinsic"]
+    SUB --> PACKET
 
     GATE --> STORE[("Server: Postgres (pgvector + tsvector) + Neo4j + Redis\nEmbedded: Single-File SQLite + FTS5 + SQLiteGraph/FactStore")]
     CONWAY --> STORE
     STORE --> FUSE
+    STORE --> SUB
     FB --> STORE
     SIM --> FUSE
 ```
 
-| Subsystem | Neuroscience Basis | Key Mechanism in CML v3.3 |
+| Subsystem | Neuroscience Basis | Key Mechanism in CML v3.4 |
 | :--- | :--- | :--- |
 | **Sensory & Working Memory** | Atkinson & Shiffrin / Baddeley / Perirhinal | `PerirhinalSensoryEncoder` (`media=`) + Redis-backed `WorkingMemoryManager` + `SemchunkChunker` + `write_intent` salted dedup |
 | **Hippocampal + Dentate Gyrus** | CLS + Multiple Trace Theory | One-shot `HippocampalStore` + `tsvector`/`FTS5` sparse lexical traces + `epistemic_fidelity.py` MTT shield & `source_trust`/`epistemic_state` quarantine |
@@ -128,8 +137,9 @@ flowchart TB
 | **Cortical Hypergraph & `CA3-PFC`** | HippoRAG + Session-IOR Spreading Activation | `CorticalHypergraphEngine` (`<5ms` PPR, `prune_episodes`) + `Session-IOR` 2-hop loop + zero-decay `gotcha`/`state_transition` |
 | **Hippocampal Time Cells** | Eichenbaum Multi-Scale Time Cells | Granularity-aware anchors (`day`/`month`/`year`) + deterministic `Computed Event Timeline` |
 | **`BA10`, `vlPFC` & `CA1` Control** | Prospective Memory + Reality Monitoring + AGM | `ProspectiveMemoryEngine` (`BA10`), `vlPFC` gating, `CA1RealityMonitor` + `CONTRADICTION_JOURNAL`, `include_pending` quarantine, `pathway_diagnostics` |
+| **Continuous Subconscious Recall** | Asynchronous Spreading Activation + Boundary Gating | `SubconsciousStreamOrchestrator` (3-tier HF / `/v1/completions` / SSE), `SubconsciousProbeEngine` (`hidden_proj` `<0.25ms`, `associative_bridge`, `hypergraph_ppr`, `lexical`), `SubconsciousAccumulator` & `DeliveryGate` |
 | **Basal Ganglia & Preplay** | VTA Dopaminergic RPE + Hippocampal Preplay | `DopamineRPEEngine` (`|rpe_delta| >= 0.35` `anomaly_lane` + skill compilation) + `HippocampalPreplaySimulator` (`/simulate`) |
-| **ActiveCML Intrinsic Memory** | Synaptic Plasticity + Neuromodulatory Steering | 4-depth `IntrinsicController` (`logit_bias`/`kNN-LM`, `CrossSpaceProjector`+`CAA`+`steering_vectors_b64`, `DynamicCache`/APC KV, `MultiTenantLoRALinear`) |
+| **ActiveCML Intrinsic Memory** | Synaptic Plasticity + Neuromodulatory Steering | 4-depth `IntrinsicController` (`logit_bias`/`kNN-LM`, `CrossSpaceProjector`+`HiddenToEmbeddingProjector`+`CAA`+`steering_vectors_b64`, `DynamicCache`/APC KV, `MultiTenantLoRALinear`) |
 | **Rac1/Cofilin Active Forgetting** | Active Synaptic Pruning | 6-factor `ForgettingScorer`: Keep / Decay / Silence / Compress / Delete + `propagate_tombstones()` (`0.5 ** depth`) + `eviction_receipts` |
 
 See [docs/architecture.md](./docs/architecture.md) for all 8 theories, the 17 `MemoryType` profiles, ActiveCML intrinsic memory, and full module tables.
@@ -232,8 +242,9 @@ uvicorn src.api.app:app --host 0.0.0.0 --port 8000
 | `POST /api/v1/memory/turn` | Working Memory + Read + Write + AGM | Unified conversational turn handler (`user_message` + `assistant_response`) |
 | `POST /api/v1/memory/simulate` | Hippocampal Forward Preplay | Counterfactual verification against constraints & procedural pitfalls |
 | `POST /api/v1/memory/feedback` | Basal Ganglia + VTA Dopaminergic RPE | Reward `[-1.0, +1.0]` synaptic weight updates & `ProceduralSkill` compilation |
-| `POST /api/v1/memory/generate` | Multi-Model ActiveCML Runtime | Memory-augmented generation via white-box HF 4-depth or OpenAI/Anthropic/Gemini/vLLM |
-| `POST /api/v1/memory/intrinsic/calibrate` | Cross-Space Projector + Micro-Sleep LoRA | Calibrate embedding-to-hidden projectors or distill tenant LoRA adapters |
+| `POST /api/v1/memory/generate` | Multi-Model ActiveCML + Subconscious | Memory-augmented generation (`subconscious=true` default) via white-box HF 4-depth, `/v1/completions` pause-inject-resume, or Cloud SSE |
+| `POST /api/v1/memory/generate/stream` | Streaming Subconscious SSE | Real-time SSE stream emitting `thinking`, `token`, `subconscious_recall`, `summary`, and `done` events |
+| `POST /api/v1/memory/intrinsic/calibrate` | Forward + Reverse Space Projectors | Calibrate `CrossSpaceProjector` & `HiddenToEmbeddingProjector` (`calibrate_reverse_projector=true`, `sample_tenant_memories=true`) or LoRA |
 | `POST /api/v1/memory/forget` | Rac1/Cofilin Active Pruning | Trigger targeted or policy-based forgetting / archiving |
 
 See [docs/usage.md](./docs/usage.md) for the complete REST endpoint reference, `curl` examples, `.env` configuration, and local `uvicorn` setup, and [packages/py-cml/README.md](./packages/py-cml/README.md) for full SDK documentation.
@@ -280,11 +291,20 @@ See [docs/usage.md](./docs/usage.md) for the complete REST endpoint reference, `
 | **OPS-Agentic-Memory-v1 / AgentRunbook-C / Codex** | Coding Sandbox | `gpt-5.4-mini` (`xhigh`) bash/grep + `gpt-5.2` | `80.4–87.8%` | `67.0–81.1%` | `57.5–76.4%` | `48.3–58.6%` | `69.9–81.4%` | `108–177s` | Cloud |
 | **Frontier Parametric Only** *(No Memory)* | LLM Weights Only | `Kimi-K2.5` / `Claude Opus 4.6` / `GPT-5.2` | `0.0–18.3%` | `0.0–19.7%` | `3.2–14.7%` | `17.1–37.9%` | `4.7–14.1%` | `0s` | Cloud |
 
+### Continuous Subconscious Associative Recall A/B Benchmark (`v3.4.0`, `2026-12-12`)
+
+Real-model paired A/B evaluation verifying decoupled asynchronous 4-pathway associative recall during live decoding:
+
+| Suite & Model | Baseline (Static Pre-Turn) | Subconscious Treatment (`v3.4.0`) | Key Latency, Accuracy & Safety Highlights |
+| :--- | :---: | :---: | :--- |
+| **Suite 1: Open-Weights Reasoning** (`qwen4-35b-a3b` + `nomic-embed-text-v2-moe`, `max_results=2`) | **`2 / 5` (`40%`)** | **`5 / 5` (`100%`, `+60pp`)** | Resolved all 4 2-hop chains (`Project Helios -> Vault-9 -> YubiHSM2 / No S3` in **`12.2 s` vs `41.7 s` [`3.4x` faster]**; `Kyoto Lead -> Dr. Kenji Sato -> Sesame/Shellfish Anaphylaxis`; `Checkout Worker -> Envoy-Edge-North -> 25s HTTP/2 idle_timeout`; `Billing-Ledger SDK -> Sentinel-Auth-v3 -> mTLS + X-Sentinel-HMAC-SHA512`); **`0.33 – 1.16 ms`** boundary probe latency; **`0`** false interruptions on Python codegen; **`100%`** refractory & lateral inhibition compliance; **`0`** `[Recalled: ...]` leaks |
+| **Suite 2: White-Box HF CPU** (`Qwen/Qwen2.5-0.5B-Instruct`, `37` memories) | Static `generate_hf` | **`explicit_cue` & `latent_steering`** | Dual forward+reverse calibration in **`9.6 s`** (**`14.2x` speedup** via batched truncated single-pass calibration); zero-embedder `HiddenToEmbeddingProjector` **`Recall@5 = 1.00` (`100%`)** at **`0.249 ms` / projection** (`0.711 ms` full 4-pathway `probe_sync`); both `explicit_cue` `DynamicCache` prefill and zero-token `latent_steering` hot-swaps outperform static `generate_hf` |
+
 ### Cognitive Fidelity, Provenance & Safety A/B (`scripts/eval_v33_suggestions_ab.py`)
 
 Deterministic offline A/B verification across **7 quality tracks (`32` metrics)** and **5 performance tracks** ([`v33_round4_2026-12-11_ab_summary.json`](evaluation/results/v33_round4_2026-12-11_ab_summary.json), extending [`v33_round3_2026-12-10_ab_summary.json`](evaluation/results/v33_round3_2026-12-10_ab_summary.json) and [`v33_cognitive_fidelity_2026-12-09_ab_summary.json`](evaluation/results/v33_cognitive_fidelity_2026-12-09_ab_summary.json)) scores **`100%` (`32 / 32` at `1.0000`)** — up on all `10` Round-4 simulated-intent, caveat-supersession, modality-hardening, arbitration, search-radius, parameter-distinctness, attention-budget, cost-anchor, CAS, and prefix-stability tracks with zero regressions across Tracks 1–6 — while reducing embedded write/read `p50` latency:
 
-| Track / Benchmark | Control (`v3.3_r3`) | Treatment (`Unreleased` Round-4) | Delta |
+| Track / Benchmark | Control (`v3.3_r3`) | Treatment (`v3.4.0` Round-4) | Delta |
 | :--- | :---: | :---: | :---: |
 | **Quality: Tracks 1–6 (`22` v3.3.0 + Round-3 metrics)** | `1.0000` (`22 / 22`) | **`1.0000` (`22 / 22`)** | **`+0.0000`** (zero regressions) |
 | **Quality: Track 7 (`10` Round-4 arbitration, CAS, hardening, search-radius, parameter & prefix metrics)** | `0.0000` on `9` tracks (`0.3333` CAS) | **`1.0000` (`10 / 10`)** | **`+1.0000`** on `9` tracks (`+0.6667` CAS) |
@@ -298,8 +318,8 @@ Deterministic offline A/B verification across **7 quality tracks (`32` metrics)*
 ## Testing & Admin Dashboard
 
 ```bash
-pytest tests/unit -q                                              # 957 hermetic unit tests (no DB/LLM)
-pytest tests/integration tests/e2e packages/py-cml/tests -q       # 377 integration, e2e & SDK tests
+pytest tests/unit -q                                              # 1,086 hermetic unit tests (no DB/LLM)
+pytest tests/integration tests/e2e packages/py-cml/tests -q       # 398 integration, e2e & SDK tests
 python scripts/test_memory_quality.py                             # full-stack LLM-as-judge check
 ```
 
@@ -325,10 +345,10 @@ CML ships a zero-dependency single-page **Admin Dashboard** at **[http://localho
 | [docs/usage.md](./docs/usage.md) | Full REST API, installation, `.env` reference, `curl` & SDK examples, dashboard & operations |
 | [docs/evaluations.md](./docs/evaluations.md) | Historical `v3.0`/`v3.1` runs, 4-axis & ability-pillar breakdowns, latency benchmarks & CLI reproduction |
 | [docs/STATE.md](./docs/STATE.md) | Verified architectural state & subsystem inventory |
-| [packages/py-cml/README.md](./packages/py-cml/README.md) | `py-cml` `3.3.0` Python SDK (sync, async, and embedded SQLite) |
+| [packages/py-cml/README.md](./packages/py-cml/README.md) | `py-cml` `3.4.0` Python SDK (sync, async, and embedded SQLite) |
 | [tests/README.md](./tests/README.md) | Test suite layout, markers, and local verification guide |
-| [evaluation/EVALUATION_REPORT.md](./evaluation/EVALUATION_REPORT.md) | Detailed LoCoMo-Plus & LongMemEval-V2 methodology and error analysis |
-| [CHANGELOG.md](./CHANGELOG.md) | Release history (`3.3.0` latest) |
+| [evaluation/EVALUATION_REPORT.md](./evaluation/EVALUATION_REPORT.md) | Detailed LoCoMo-Plus, LongMemEval-V2 & Subconscious Recall methodology |
+| [CHANGELOG.md](./CHANGELOG.md) | Release history (`3.4.0` latest) |
 
 ---
 
@@ -336,7 +356,7 @@ CML ships a zero-dependency single-page **Admin Dashboard** at **[http://localho
 
 *"Memory is the diary that we all carry about with us."* — Oscar Wilde
 
-**CML v3.3 transforms that diary into a living whole-brain system that encodes, consolidates, simulates, adapts, and gracefully forgets.**
+**CML v3.4 transforms that diary into a living whole-brain system that encodes, consolidates, recalls subconsciously, simulates, adapts, and gracefully forgets.**
 
 <br/>
 

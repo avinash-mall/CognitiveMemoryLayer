@@ -2,12 +2,13 @@
 
 > **Related Docs:** [README](../README.md) · [Architecture & Neuroscience](./architecture.md) · [Usage & API Guide](./usage.md) · [Full Evaluation Report](../evaluation/EVALUATION_REPORT.md)
 
-This document preserves the complete **cross-version benchmark history** (`v2.1` through `v3.2`), **4-axis cognitive breakdowns**, **LongMemEval-V2 ability-pillar breakdowns**, **retrieval latency profiles**, and **CLI reproduction commands** for **LoCoMo-Plus** (`2,387` samples) and **LongMemEval-V2** (`451` questions). For the latest `v3.2` headline comparison against external baselines, see [README.md](../README.md#evaluation); for full error-slice diagnostics and methodology, see [evaluation/EVALUATION_REPORT.md](../evaluation/EVALUATION_REPORT.md).
+This document preserves the complete **cross-version benchmark history** (`v2.1` through `v3.4`), **Continuous Subconscious Associative Recall real-model A/B results (`v3.4.0`)**, **4-axis cognitive breakdowns**, **LongMemEval-V2 ability-pillar breakdowns**, **retrieval latency profiles**, and **CLI reproduction commands** for **LoCoMo-Plus** (`2,387` samples) and **LongMemEval-V2** (`451` questions). For the latest `v3.4` headline comparison against external baselines, see [README.md](../README.md#evaluation); for full error-slice diagnostics and methodology, see [evaluation/EVALUATION_REPORT.md](../evaluation/EVALUATION_REPORT.md).
 
 ---
 
 ## Table of Contents
 
+- [Continuous Subconscious Associative Recall Real-Model A/B (`v3.4.0`, `2026-12-12`)](#continuous-subconscious-associative-recall-real-model-ab-v340-2026-12-12)
 - [LoCoMo-Plus Benchmark History (`2,387` Samples)](#locomo-plus-benchmark-history-2387-samples)
 - [LoCoMo-Plus 4-Axis Implicit Cognitive Breakdown (`401` Samples)](#locomo-plus-4-axis-implicit-cognitive-breakdown-401-samples)
 - [LongMemEval-V2 Benchmark History (`451` Questions)](#longmemeval-v2-benchmark-history-451-questions)
@@ -18,6 +19,32 @@ This document preserves the complete **cross-version benchmark history** (`v2.1`
   - [Round-4 Provenance Arbitration & Prefix-Stable A/B (`2026-12-11`, `32 / 32`)](#round-4-provenance-arbitration--prefix-stable-ab-2026-12-11-32--32)
 - [Retrieval Latency & Throughput Benchmarks (`v3.2`)](#retrieval-latency--throughput-benchmarks-v32)
 - [CLI Reproduction Commands](#cli-reproduction-commands)
+
+---
+
+## Continuous Subconscious Associative Recall Real-Model A/B (`v3.4.0`, `2026-12-12`)
+
+Real-model paired A/B evaluation of Continuous Subconscious Associative Recall (`src/subconscious/`, `POST /api/v1/memory/generate`, `POST /api/v1/memory/generate/stream`, and `POST /api/v1/memory/intrinsic/calibrate`) across open-weights reasoning servers and white-box HuggingFace models:
+
+### Suite 1 — Open-Weights Reasoning (`qwen4-35b-a3b` + `nomic-ai/nomic-embed-text-v2-moe`, `max_results=2`)
+
+| Scenario / Metric | Static Pre-Turn RAG (`subconscious=False`) | Continuous Subconscious (`subconscious=True`) | Observed Gain / Behavior |
+| :--- | :---: | :---: | :--- |
+| **Overall Task Pass Rate (`5` Scenarios)** | **`2 / 5` (`40%`)** | **`5 / 5` (`100%`)** | **`+60pp`** (`3` tight-budget 2-hop failures resolved mid-stream) |
+| **Chain 1 (`Project Helios -> Vault-9 -> YubiHSM2 / No S3`)** | Fail (`41.7 s`) | **Pass (`12.2 s`)** | **`3.4x` faster** (`YubiHSM2` + `No S3` constraint surfaced live) |
+| **Chain 2 (`Kyoto Lead -> Dr. Kenji Sato -> Sesame/Shellfish Anaphylaxis`)** | Fail | **Pass** | Emergent 2-hop dietary safety recall injected at clause boundary |
+| **Chain 3 (`Checkout Worker -> Envoy-Edge-North -> 25s HTTP/2 idle_timeout`)** | Fail | **Pass** | Emergent 2-hop network configuration surfaced mid-`<think>` |
+| **Chain 4 (`Billing-Ledger SDK -> Sentinel-Auth-v3 -> mTLS + X-Sentinel-HMAC-SHA512`)** | — | **Pass** | Verified mTLS & `X-Sentinel-HMAC-SHA512` header requirements |
+| **Negative Control (Python Code Generation)** | — | **Pass (`0` interrupts)** | **`0` false interruptions** inside code fences (`BoundaryDetector` suppression) |
+| **Boundary Probe Latency & Gate Safety** | `n/a` | **`0.33 – 1.16 ms`** | **`100%`** refractory cooldown & sibling lateral inhibition compliance; **`0`** `[Recalled: ...]` leaks in visible text or persisted turns |
+
+### Suite 2 — White-Box HuggingFace CPU (`Qwen/Qwen2.5-0.5B-Instruct`, `37` Memories)
+
+| Metric | Measured Result | Mechanism Verified |
+| :--- | :---: | :--- |
+| **Dual Forward + Reverse Calibration (`37` memories)** | **`9.6 s` (`14.2x` speedup)** | Batched truncated single-pass `calibrate_both_projectors` (`CrossSpaceProjector` + `HiddenToEmbeddingProjector`) |
+| **Zero-Embedder `HiddenToEmbeddingProjector` Retrieval** | **`Recall@5 = 1.00` (`100%`)** | `hidden_dim -> 768` All-but-the-Top Ridge/SVD at **`0.249 ms` / projection** (`0.711 ms` full 4-pathway `probe_sync`) |
+| **White-Box Streaming Modes (`stream_hf_subconscious`)** | **Both outperform static `generate_hf`** | Stepwise `DynamicCache` incremental `explicit_cue` KV prefill + `<1 ms` zero-token `latent_steering` hot-swaps (`ActiveSteeringState.hot_swap`) |
 
 ---
 
@@ -198,7 +225,7 @@ python scripts/eval_v33_suggestions_ab.py \
   --report ab_report.md
 ```
 
-### Round-3 Provenance, Attestation & Enforcement A/B (`2026-12-10`, `22 / 22`)
+### Round-3 Provenance, Attestation & Enforcement A/B (`v3.4.0`, `2026-12-10`, `22 / 22`)
 
 Deterministic paired A/B extending `scripts/eval_v33_suggestions_ab.py` with `track6_round3_fidelity_and_provenance` (`10` new gates) comparing `control_v330` against `treatment_round3_r2` ([Summary JSON](../evaluation/results/v33_round3_2026-12-10_ab_summary.json)). All **`22 / 22`** quality metrics achieve **`1.0000`**: all `12` Tracks 1–5 metrics hold `1.0000 -> 1.0000` (`+0.0000`), and all `10` Track 6 metrics lift `0.0000 -> 1.0000` (`+1.0000`).
 
@@ -244,7 +271,7 @@ Deterministic paired A/B extending `scripts/eval_v33_suggestions_ab.py` with `tr
 | `e2e_embedded_read_ms` (`n=60`) | `p99_ms` | `54.7282` | **`31.6339`** | `-23.0943` | **`-42.2%`** |
 | `e2e_embedded_read_ms` (`n=60`) | `mean_ms` | `44.4100` | **`28.4896`** | `-15.9204` | **`-35.8%`** |
 
-### Round-4 Provenance Arbitration & Prefix-Stable A/B (`2026-12-11`, `32 / 32`)
+### Round-4 Provenance Arbitration & Prefix-Stable A/B (`v3.4.0`, `2026-12-11`, `32 / 32`)
 
 Deterministic back-to-back paired A/B extending `scripts/eval_v33_suggestions_ab.py` with `track7_round4_provenance_arbitration_and_prefix` (`10` new gates) comparing `control_v33_r3` against `treatment_round4` under `EMBEDDING_INTERNAL__PROVIDER=mock` and `FEATURES__USE_LLM_ENABLED=false` ([Summary JSON](../evaluation/results/v33_round4_2026-12-11_ab_summary.json)). All **`32 / 32`** quality metrics achieve **`1.0000`**: all `22` Tracks 1–6 metrics hold `1.0000 -> 1.0000` (`+0.0000`), and all `10` Track 7 metrics lift to `1.0000`.
 

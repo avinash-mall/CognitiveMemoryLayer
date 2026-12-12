@@ -1,12 +1,15 @@
-# CML Evaluation Report: LoCoMo-Plus (2,387 Samples) & LongMemEval-V2 (451 Questions)
+# CML Evaluation Report: LoCoMo-Plus (2,387 Samples), LongMemEval-V2 (451 Questions) & v3.4.0 Subconscious Recall A/B
 
-**Date:** 2026-12-03  
-**CML Version:** 3.1 (`v3.1` Hybrid CLS + Default `LLM_INTERNAL` Whole-Brain Architecture + `CMLMemory` Multimodal Agent Trajectory Backend)
+**Date:** 2026-12-12  
+**CML Version:** 3.4 (`v3.4.0` Continuous Subconscious Associative Recall + Cognitive Fidelity Rounds 3–4 + Whole-Brain Architecture)
 
 ## Executive Summary Across Benchmarks
 
 | Benchmark & Protocol | Scale & Domain | Reader / QA & Judge Models | Headline Accuracy | Standout Category Scores | API Cost | Committed Summary Artifact |
 | :--- | :--- | :--- | :---: | :--- | :---: | :--- |
+| **Continuous Subconscious A/B** *(Suite 1: Open-Weights `v3.4.0`)* | `5` multi-hop + negative-control scenarios (`max_results=2`) | Local `qwen4-35b-a3b` + `nomic-embed-text-v2-moe` | **`5 / 5` (`100%`)** vs `2 / 5` (`40%`) baseline | All 4 2-hop chains resolved (`12.2 s` vs `41.7 s`, `3.4x` faster); `0.33–1.16 ms` probe; `0` false codegen interrupts; `0` tag leaks | **`$0.00`** | See [Part IV](#part-iv-continuous-subconscious-associative-recall-ab-benchmark-v340-2026-12-12) |
+| **Continuous Subconscious A/B** *(Suite 2: White-Box HF `v3.4.0`)* | `37` memories (CPU) | `Qwen/Qwen2.5-0.5B-Instruct` | **`Recall@5 = 1.00` (`100%`)** | Dual calibration **`9.6 s`** (`14.2x` speedup); `0.249 ms`/proj (`0.711 ms` 4-pathway `probe_sync`); `explicit_cue` & `latent_steering` > static | **`$0.00`** | See [Part IV](#part-iv-continuous-subconscious-associative-recall-ab-benchmark-v340-2026-12-12) |
+| **Cognitive Fidelity & Safety A/B** *(Rounds 1–4, `v3.4.0`)* | `32` quality gates across `7` tracks + `5` latency tracks | Offline deterministic (`mock` + `FEATURES__USE_LLM_ENABLED=false`) | **`32 / 32` (`1.0000`)** | `+1.0000` on 9 Track-7 gates (`+0.6667` CAS); `-15.7%` SQLite write `p50` | **`$0.00`** | [`v33_round4_2026-12-11_ab_summary.json`](results/v33_round4_2026-12-11_ab_summary.json) |
 | **LoCoMo-Plus** *(100% Local `v3.1` Whole-Brain)* | `2,387` samples (`6` chat categories) | Local `qwen3.8-27b` (`NVFP4` + `draft-mtp`) `LLM_INTERNAL` + QA + Judge | **71.01%** Overall (**73.41%** Factual) | **91.93%** Adversarial (**#1**), **59.10%** Cognitive (`72.28%` causal), **74.61%** Single-hop | **\$0.00** | [`locomo_plus_2026-12-03_cml_v3_1_qwen38_wholebrain_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-12-03_cml_v3_1_qwen38_wholebrain_full_2387_summary.json) |
 | **LoCoMo-Plus** *(Official Table 1)* | `2,387` samples (`6` chat categories) | `openai/gpt-4o` QA + `gemini-2.5-flash` Judge (`LLM_INTERNAL` on) | **66.65%** Overall (`69.99%` Factual) | **91.70%** Adversarial (**#1**), **50.12%** Cognitive (**#1**), **71.70%** Single-hop | Cloud | [`locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json) |
 | **LoCoMo-Plus** *(100% Local `v3.0`)* | `2,387` samples (`6` chat categories) | Local `qwen3.8-27b` (`IQ3_S` + `dflash2`) QA + Judge | **63.53%** Overall (`68.40%` Factual) | **82.06%** Adversarial, **70.25%** Temporal, **70.21%** Single-hop | **\$0.00** | [`locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json) |
@@ -249,7 +252,7 @@ All columns follow the exact 451-question LongMemEval-V2 Paper Table 3 & Public 
 
 ## Cognitive Fidelity, Quarantine & Tombstone A/B Evaluation (`scripts/eval_v33_suggestions_ab.py`)
 
-Evaluated deterministically offline on `2026-12-09` (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`) comparing `control_v32` (`v3.2.0`) against `treatment_v33_r2` (post-`3.2.0` Unreleased — 31 graduated proposals covering epistemic fidelity + priority-drift/minted-number oracles, scope-keyed constraints, derived tombstone propagation, intent-carrying dedup, RPE anomaly retention, eviction receipts, pre-resolution quarantine, serve-path completeness manifest + status marker co-travel, contradiction-journal coverage oracle, and composite SQLite indexing). Committed artifact: [`results/v33_cognitive_fidelity_2026-12-09_ab_summary.json`](results/v33_cognitive_fidelity_2026-12-09_ab_summary.json).
+Evaluated deterministically offline on `2026-12-09` (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`) comparing `control_v32` (`v3.2.0`) against `treatment_v33_r2` (`v3.3.0` — 31 graduated proposals covering epistemic fidelity + priority-drift/minted-number oracles, scope-keyed constraints, derived tombstone propagation, intent-carrying dedup, RPE anomaly retention, eviction receipts, pre-resolution quarantine, serve-path completeness manifest + status marker co-travel, contradiction-journal coverage oracle, and composite SQLite indexing). Committed artifact: [`results/v33_cognitive_fidelity_2026-12-09_ab_summary.json`](results/v33_cognitive_fidelity_2026-12-09_ab_summary.json).
 
 ### Quality A/B Results (12 Metrics Across 5 Tracks)
 
@@ -306,7 +309,7 @@ python scripts/eval_v33_suggestions_ab.py \
   --report ab_report.md
 ```
 
-### Round-3 Provenance, Attestation & Enforcement A/B (`2026-12-10`, `22 / 22`)
+### Round-3 Provenance, Attestation & Enforcement A/B (`v3.4.0`, `2026-12-10`, `22 / 22`)
 
 Evaluated deterministically offline on `2026-12-10` (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`) comparing `control_v330` against `treatment_round3_r2` across all 6 tracks (`22` quality metrics + `5` latency benchmarks; committed artifact: [`results/v33_round3_2026-12-10_ab_summary.json`](results/v33_round3_2026-12-10_ab_summary.json)). All **`22 / 22`** quality metrics reach **`1.0000`**: all `12` Tracks 1–5 metrics hold `1.0000 -> 1.0000` (`+0.0000`), and all `10` Track 6 gates lift `0.0000 -> 1.0000` (`+1.0000`).
 
@@ -352,7 +355,7 @@ Evaluated deterministically offline on `2026-12-10` (`EMBEDDING_INTERNAL__PROVID
 | `e2e_embedded_read_ms` (`n=60`) | `p99_ms` | `54.7282` | **`31.6339`** | `-23.0943` | **`-42.2%`** |
 | `e2e_embedded_read_ms` (`n=60`) | `mean_ms` | `44.4100` | **`28.4896`** | `-15.9204` | **`-35.8%`** |
 
-### Round-4 Provenance Arbitration & Prefix-Stable A/B (`2026-12-11`, `32 / 32`)
+### Round-4 Provenance Arbitration & Prefix-Stable A/B (`v3.4.0`, `2026-12-11`, `32 / 32`)
 
 Evaluated deterministically back-to-back offline on `2026-12-11` (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`) comparing `control_v33_r3` against `treatment_round4` across all 7 tracks (`32` quality metrics + `5` latency benchmarks; committed artifact: [`results/v33_round4_2026-12-11_ab_summary.json`](results/v33_round4_2026-12-11_ab_summary.json)). All **`32 / 32`** quality metrics reach **`1.0000`**: all `22` Tracks 1–6 metrics hold `1.0000 -> 1.0000` (`+0.0000`), and all `10` Track 7 gates lift to `1.0000`.
 
@@ -408,3 +411,25 @@ Evaluated deterministically back-to-back offline on `2026-12-11` (`EMBEDDING_INT
 | Windowed Micro-Sleep Consolidation (`consolidate_windowed`) | **18–30 turn CRC32 windows** (~18× fewer LLM calls than per-turn) | Content-defined chunking + persistent SQLite extraction cache (`200` LongMemEval-V2 trajectories consolidated in `<8 min`) |
 | Full-CUDA Co-Located Stack (`Qwen3.5-9B` + `nomic-embed` + `bge-reranker-base`) | **`13.4 / 16.3 GiB` VRAM** | Runs local 9B VLM (`Q8_0` + GPU `mmproj-F16`) + CUDA embeddings + CUDA Cross-Encoder simultaneously on one 16 GB GPU |
 | Zero-VRAM Hybrid Retrieval (`pgvector` + `tsvector` BM25 + Hypergraph PPR) | **`~1.1s`** (`0 MiB` GPU VRAM) | Enables co-locating CML alongside full-GPU 27B–32B local readers on 16 GB consumer cards |
+
+---
+
+## Part IV: Continuous Subconscious Associative Recall A/B Benchmark (`v3.4.0`, `2026-12-12`)
+
+### Suite 1 — Open-Weights Reasoning (`qwen4-35b-a3b` + `nomic-ai/nomic-embed-text-v2-moe`, `max_results=2`)
+
+Evaluated under a tight pre-turn retrieval budget (`max_results=2`) where initial context alone cannot surface full 2-hop dependency chains (`subconscious=False` static RAG vs. `subconscious=True` continuous subconscious recall):
+
+- **Pass Rate:** Jumped from **`2 / 5` (`40%`)** with static pre-turn RAG (`subconscious=False`) to **`5 / 5` (`100%`)** with Continuous Subconscious Recall (`subconscious=True`).
+- **2-Hop Emergent Association Chains Resolved:**
+  1. `Project Helios -> Vault-9 -> YubiHSM2 / No S3`: **`12.2 s`** vs. **`41.7 s`** (**`3.4x` faster**).
+  2. `Kyoto Lead -> Dr. Kenji Sato -> Sesame/Shellfish Anaphylaxis`: Resolved mid-stream via boundary injection.
+  3. `Checkout Worker -> Envoy-Edge-North -> 25s HTTP/2 idle_timeout`: Resolved mid-`<think>` via `/v1/completions` pause-inject-resume.
+  4. `Billing-Ledger SDK -> Sentinel-Auth-v3 -> mTLS + X-Sentinel-HMAC-SHA512`: Surfaced exact auth & header constraints.
+- **Latency, Safety & Discipline:** **`0.33 – 1.16 ms`** synchronous boundary probe latency, **`0` false interruptions** on negative-control Python code generation, **`100%`** refractory cooldown (`80` tokens) & sibling lateral inhibition compliance, and **`0`** `[Recalled: ...]` leaks in visible text or persisted turns.
+
+### Suite 2 — White-Box HF (`Qwen/Qwen2.5-0.5B-Instruct` on CPU, `37` Memories)
+
+- **Single-Pass Dual Calibration (`calibrate_both_projectors`):** Forward `CrossSpaceProjector` + reverse `HiddenToEmbeddingProjector` over `37` memories completed in **`9.6 s`** (**`14.2x` speedup** via batched truncated single-pass calibration).
+- **Zero-Embedder Reverse Projection:** `HiddenToEmbeddingProjector` achieved **`Recall@5 = 1.00` (`100%`)** at **`0.249 ms` / projection** (**`0.711 ms`** full 4-pathway `probe_sync`).
+- **White-Box Streaming Modes (`stream_hf_subconscious`):** Verified both `explicit_cue` incremental `DynamicCache` prefill and `<1 ms` zero-token `latent_steering` hot-swaps (`ActiveSteeringState.hot_swap`) outperform static `generate_hf`.

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .activation_hooks import CrossSpaceProjector
+from .activation_hooks import CrossSpaceProjector, HiddenToEmbeddingProjector
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_\-]+")
 
@@ -86,6 +86,7 @@ class TieredIntrinsicStore:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
 
         self._projectors: dict[str, CrossSpaceProjector] = {}
+        self._reverse_projectors: dict[str, HiddenToEmbeddingProjector] = {}
         self._steering_vectors: OrderedDict[tuple[str, str], dict[int, list[float]]] = OrderedDict()
         self._max_steering_entries = 1024
 
@@ -132,6 +133,45 @@ class TieredIntrinsicStore:
                 with contextlib.suppress(Exception):
                     loaded = CrossSpaceProjector.load(path)
                     self._projectors[model_id] = loaded
+                    return loaded
+            return None
+
+    def _reverse_projector_path(self, model_id: str) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        base_real = os.path.realpath(os.path.join(os.fspath(self.cache_dir), "reverse_projectors"))
+        base_prefix = base_real if base_real.endswith(os.sep) else base_real + os.sep
+        candidate_real = os.path.realpath(os.path.join(base_real, _safe_filename(model_id)))
+        if candidate_real.startswith(base_prefix):
+            return Path(candidate_real)
+        return None
+
+    def register_reverse_projector(
+        self,
+        model_id: str,
+        projector: HiddenToEmbeddingProjector,
+        *,
+        persist: bool = True,
+    ) -> None:
+        """Register a calibrated HiddenToEmbeddingProjector in memory and optionally cold disk."""
+        with self._lock:
+            self._reverse_projectors[model_id] = projector
+            if persist:
+                path = self._reverse_projector_path(model_id)
+                if path is not None:
+                    projector.save(path)
+
+    def get_reverse_projector(self, model_id: str) -> HiddenToEmbeddingProjector | None:
+        """Return a registered reverse projector, lazy-loading from cold disk if available."""
+        with self._lock:
+            proj = self._reverse_projectors.get(model_id)
+            if proj is not None:
+                return proj
+            path = self._reverse_projector_path(model_id)
+            if path is not None and path.is_file():
+                with contextlib.suppress(Exception):
+                    loaded = HiddenToEmbeddingProjector.load(path)
+                    self._reverse_projectors[model_id] = loaded
                     return loaded
             return None
 
@@ -245,6 +285,7 @@ class TieredIntrinsicStore:
                 "evictions": self._evictions,
                 "steering_vector_count": len(self._steering_vectors),
                 "registered_projector_models": sorted(self._projectors.keys()),
+                "registered_reverse_projector_models": sorted(self._reverse_projectors.keys()),
             }
 
 

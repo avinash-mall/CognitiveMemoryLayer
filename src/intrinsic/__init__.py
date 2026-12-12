@@ -17,6 +17,8 @@ from .activation_hooks import (
     ActiveSteeringState,
     ContrastiveSteeringExtractor,
     CrossSpaceProjector,
+    HiddenStatePooler,
+    HiddenToEmbeddingProjector,
 )
 from .controller import IntrinsicController, get_intrinsic_controller
 from .logit_interface import (
@@ -64,6 +66,8 @@ __all__ = [
     "ContrastiveSteeringExtractor",
     "CrossSpaceProjector",
     "DynamicLoRARouter",
+    "HiddenStatePooler",
+    "HiddenToEmbeddingProjector",
     "IntrinsicController",
     "IntrinsicDepth",
     "IntrinsicInjectionSpec",

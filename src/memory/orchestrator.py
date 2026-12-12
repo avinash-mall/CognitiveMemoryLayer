@@ -46,6 +46,18 @@ logger = get_logger(__name__)
 _SESSION_CONTEXT_LIMIT = 50  # Max memories to return in session context
 
 
+def _invalidate_subconscious_cache(tenant_id: str | None) -> None:
+    """Best-effort invalidation of the tenant's subconscious resonance cache."""
+    if not tenant_id:
+        return
+    try:
+        from ..subconscious import invalidate_tenant_resonance
+
+        invalidate_tenant_resonance(tenant_id)
+    except Exception:
+        pass
+
+
 class MemoryOrchestrator(WritePipelineMixin):
     """
     Main orchestrator for all memory operations.
@@ -562,6 +574,7 @@ class MemoryOrchestrator(WritePipelineMixin):
                 "total_ms": round((_t_graph - _t0) * 1000, 1),
             },
         )
+        _invalidate_subconscious_cache(tenant_id)
         return self._build_write_response(stored, gate_results, eval_mode)
 
     async def write_batch(
@@ -656,6 +669,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         if eval_mode:
             out_resp["eval_outcomes"] = eval_outcomes
             out_resp["eval_details"] = eval_details
+        _invalidate_subconscious_cache(tenant_id)
         return out_resp
 
     async def read(
@@ -757,6 +771,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         result = await self.hippocampal.store.update(memory_id, patch)
         if feedback == "incorrect":
             await self._propagate_tombstones_safe(tenant_id, [memory_id], action="incorrect")
+        _invalidate_subconscious_cache(tenant_id)
         return {
             "version": result.version if result else 1,
         }
@@ -828,6 +843,7 @@ class MemoryOrchestrator(WritePipelineMixin):
             except Exception:
                 pass
 
+        _invalidate_subconscious_cache(tenant_id)
         return counts
 
     async def forget(
@@ -1072,6 +1088,7 @@ class MemoryOrchestrator(WritePipelineMixin):
             for r in records:
                 await self.hippocampal.store.delete(r.id, hard=True)
                 affected += 1
+        _invalidate_subconscious_cache(tenant_id)
         return affected
 
     async def get_stats(
@@ -1180,6 +1197,7 @@ class MemoryOrchestrator(WritePipelineMixin):
             assoc = getattr(self.retriever, "associative_adapter", None)
             if assoc is not None and hasattr(assoc, "invalidate_tenant_cache"):
                 assoc.invalidate_tenant_cache(tenant_id)
+            _invalidate_subconscious_cache(tenant_id)
             return res_cw
         finally:
             if use_llm is False:

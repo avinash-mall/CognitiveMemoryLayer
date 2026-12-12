@@ -5,18 +5,18 @@
 - Python 3.11+
 - A running CML server (for client mode), or use embedded mode to run without a server
 
-The CML server (v3.3.0) supports read filters (`memory_types`, `since`, `until`), low-latency `fast_mode=True` reads, `include_pending=True` pre-resolution quarantine opt-in, response formats (`packet`, `list`, `llm_context`), write `metadata` (`write_intent`, `epistemic_state`, `source_trust`, `anomaly_flag`) and optional `memory_type`, `namespace` isolation, Whole-Brain operations (`write_batch`, `consolidate_windowed`, `simulate`, `feedback`), session-scoped routes (`/session/{session_id}/write`, `/session/{session_id}/read`), session-scoped context via `get_session_context(session_id)`, and `delete_all` (admin API key).
+The CML server (v3.4.0) supports read filters (`memory_types`, `since`, `until`), low-latency `fast_mode=True` reads, `include_pending=True` pre-resolution quarantine opt-in, response formats (`packet`, `list`, `llm_context`), write `metadata` (`write_intent`, `epistemic_state`, `source_trust`, `anomaly_flag`) and optional `memory_type`, `namespace` isolation, Whole-Brain operations (`write_batch`, `consolidate_windowed`, `simulate`, `feedback`), Continuous Subconscious Associative Recall (`generate`, `generate_stream`, `calibrate_intrinsic` with `subconscious=True` by default), full dashboard/workbench endpoints, session-scoped routes (`/session/{session_id}/write`, `/session/{session_id}/read`), session-scoped context via `get_session_context(session_id)`, and `delete_all` (admin API key).
 
 ## Installation
 
 ```bash
-pip install cognitive-memory-layer
+pip install "cognitive-memory-layer>=3.4.0"
 ```
 
 For embedded mode (in-process, no server):
 
 ```bash
-pip install cognitive-memory-layer[embedded]
+pip install "cognitive-memory-layer[embedded]>=3.4.0"
 ```
 
 ## First memory in 5 steps
@@ -201,6 +201,53 @@ print(res.retrieval_meta.get("typed_constraints"))      # mandatory vs advisory 
 print(res.retrieval_meta.get("prefix_stability"))       # stable_prefix_hash, stable_chars, volatile_chars
 for item in res.memories:
     print(item.metadata.get("serve_status_marker"), item.text)
+```
+
+### Continuous Subconscious Associative Recall (v3.4.0)
+
+`generate()` and `generate_stream()` enable `subconscious=True` by default across sync, async, and embedded clients — probing trailing clauses and/or hidden states during generation and injecting associative memories mid-stream (pass `subconscious=False` to disable):
+
+```python
+import asyncio
+from cml import AsyncCognitiveMemoryLayer, CognitiveMemoryLayer, EmbeddedCognitiveMemoryLayer, EmbeddedConfig
+
+# Sync client
+with CognitiveMemoryLayer(api_key="...", base_url="http://localhost:8000") as memory:
+    res = memory.generate("Which database shard handles EU billing?", target_model="qwen4-35b-a3b")
+    print(res.text)
+    print(res.stream_interrupts, [r.formatted_cue for r in res.subconscious_recalls])
+
+    # Opt out of mid-stream subconscious recall when desired
+    plain = memory.generate("Summarize this turn.", target_model="qwen4-35b-a3b", subconscious=False)
+
+# Async client: dual forward+reverse calibration + SSE streaming
+async def run_subconscious() -> None:
+    async with AsyncCognitiveMemoryLayer(api_key="...", base_url="http://localhost:8000") as memory:
+        cal = await memory.calibrate_intrinsic(
+            "Qwen/Qwen2.5-0.5B-Instruct",
+            calibrate_reverse_projector=True,
+        )
+        print(cal.layers_calibrated, cal.reverse_projector_calibrated)
+
+        async for event in memory.generate_stream(
+            "Plan the EU shard migration.",
+            target_model="qwen4-35b-a3b",
+        ):
+            kind = event.get("event")
+            if kind in ("thinking", "token"):
+                print(event.get("text", ""), end="", flush=True)
+            elif kind == "subconscious_recall":
+                print(f"\n[subconscious] {event.get('formatted_cue')}")
+            elif kind == "summary":
+                print(f"\n[done: {event.get('stream_interrupts', 0)} interrupts]")
+
+    # Embedded in-process mode with EmbeddedConfig convenience kwargs
+    cfg = EmbeddedConfig(db_path="./my_memories.db", embedding_provider="local")
+    async with EmbeddedCognitiveMemoryLayer(config=cfg) as embedded:
+        emb_res = await embedded.generate("What dietary rules apply?", target_model="qwen4-35b-a3b")
+        print(emb_res.text, emb_res.subconscious_recalls)
+
+asyncio.run(run_subconscious())
 ```
 
 ## Optional Modules

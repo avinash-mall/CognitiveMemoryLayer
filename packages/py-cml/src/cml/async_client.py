@@ -16,18 +16,29 @@ from cml.exceptions import ConnectionError, TimeoutError
 from cml.models import (
     DashboardComponentsResponse,
     DashboardConfigResponse,
+    DashboardEvaluationSummary,
+    DashboardFactDetail,
+    DashboardFactEvidenceResponse,
     DashboardFactListResponse,
+    DashboardForgettingPreviewResponse,
     DashboardIntrinsicOverviewResponse,
+    DashboardJobItem,
     DashboardJobsResponse,
     DashboardLabileResponse,
     DashboardMemoryDetail,
+    DashboardMemoryLineageResponse,
     DashboardMemoryListResponse,
+    DashboardOpsResponse,
     DashboardOverview,
+    DashboardQualityResponse,
     DashboardRateLimitsResponse,
+    DashboardReconsolidationSessionsResponse,
+    DashboardRetrievalExplainResponse,
     DashboardRetrievalResponse,
     DashboardSessionsResponse,
     DashboardTenantsResponse,
     DashboardTimelineResponse,
+    DashboardWriteSimulationResponse,
     FeedbackResponse,
     ForgetResponse,
     GraphExploreResponse,
@@ -614,6 +625,15 @@ class AsyncCognitiveMemoryLayer:
         temperature: float = 0.2,
         fast_mode: bool = False,
         store_turn: bool = False,
+        subconscious: bool = True,
+        subconscious_mode: Literal[
+            "auto", "explicit_cue", "latent_steering", "side_channel_only"
+        ] = "auto",
+        listener_mode: Literal["auto", "token_window", "hidden_state", "hybrid"] = "auto",
+        refractory_tokens: int | None = None,
+        firing_threshold: float | None = None,
+        max_injections: int | None = None,
+        strip_recall_tags: bool = True,
     ) -> IntrinsicGenerateResponse:
         """Retrieve memories, synthesize ActiveCML intrinsic spec, and generate a grounded response."""
         self._ensure_same_loop()
@@ -630,10 +650,70 @@ class AsyncCognitiveMemoryLayer:
             temperature=temperature,
             fast_mode=fast_mode,
             store_turn=store_turn,
+            subconscious=subconscious,
+            subconscious_mode=subconscious_mode,
+            listener_mode=listener_mode,
+            refractory_tokens=refractory_tokens,
+            firing_threshold=firing_threshold,
+            max_injections=max_injections,
+            strip_recall_tags=strip_recall_tags,
         )
         return IntrinsicGenerateResponse(
             **(await self._transport.request("POST", "/memory/generate", json=body))
         )
+
+    async def generate_stream(
+        self,
+        prompt: str,
+        *,
+        query: str | None = None,
+        target_model: str | None = None,
+        provider: Literal[
+            "auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"
+        ] = "auto",
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        session_id: str | None = None,
+        namespace: str | None = None,
+        max_results: int = 10,
+        max_new_tokens: int = 256,
+        temperature: float = 0.2,
+        fast_mode: bool = False,
+        store_turn: bool = False,
+        subconscious: bool = True,
+        subconscious_mode: Literal[
+            "auto", "explicit_cue", "latent_steering", "side_channel_only"
+        ] = "auto",
+        listener_mode: Literal["auto", "token_window", "hidden_state", "hybrid"] = "auto",
+        refractory_tokens: int | None = None,
+        firing_threshold: float | None = None,
+        max_injections: int | None = None,
+        strip_recall_tags: bool = True,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream memory-grounded tokens and subconscious recall events via SSE."""
+        self._ensure_same_loop()
+        body = ep.build_intrinsic_generate_body(
+            prompt,
+            query=query,
+            target_model=target_model,
+            provider=provider,
+            system_prompt=system_prompt,
+            session_id=session_id,
+            namespace=namespace,
+            max_results=max_results,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            fast_mode=fast_mode,
+            store_turn=store_turn,
+            subconscious=subconscious,
+            subconscious_mode=subconscious_mode,
+            listener_mode=listener_mode,
+            refractory_tokens=refractory_tokens,
+            firing_threshold=firing_threshold,
+            max_injections=max_injections,
+            strip_recall_tags=strip_recall_tags,
+        )
+        async for event in self._transport.stream_sse("/memory/generate/stream", json_body=body):
+            yield event
 
     async def calibrate_intrinsic(
         self,
@@ -643,6 +723,9 @@ class AsyncCognitiveMemoryLayer:
         hidden_by_layer: dict[str, list[list[float]]] | dict[int, list[list[float]]] | None = None,
         rank: int = 32,
         reg: float = 1.0,
+        calibrate_reverse_projector: bool = True,
+        sample_tenant_memories: bool = True,
+        max_calibration_samples: int = 1024,
     ) -> IntrinsicCalibrateResponse:
         """Calibrate a CrossSpaceProjector for a target model."""
         self._ensure_same_loop()
@@ -652,6 +735,9 @@ class AsyncCognitiveMemoryLayer:
             hidden_by_layer=hidden_by_layer,
             rank=rank,
             reg=reg,
+            calibrate_reverse_projector=calibrate_reverse_projector,
+            sample_tenant_memories=sample_tenant_memories,
+            max_calibration_samples=max_calibration_samples,
         )
         return IntrinsicCalibrateResponse(
             **(await self._transport.request("POST", "/memory/intrinsic/calibrate", json=body))
@@ -1162,6 +1248,299 @@ class AsyncCognitiveMemoryLayer:
             "POST", "/dashboard/database/reset", json=body, use_admin_key=True
         )
 
+    async def dashboard_memory_lineage(
+        self, memory_id: UUID | str
+    ) -> DashboardMemoryLineageResponse:
+        """Get full lifecycle and lineage view for a memory (admin only)."""
+        self._ensure_same_loop()
+        return DashboardMemoryLineageResponse(
+            **(
+                await self._transport.request(
+                    "GET", f"/dashboard/memories/{memory_id}/lineage", use_admin_key=True
+                )
+            )
+        )
+
+    async def dashboard_fact_detail(self, fact_id: str) -> DashboardFactDetail:
+        """Get semantic fact detail with lineage and supersession context (admin only)."""
+        self._ensure_same_loop()
+        return DashboardFactDetail(
+            **(
+                await self._transport.request(
+                    "GET", f"/dashboard/facts/{fact_id}", use_admin_key=True
+                )
+            )
+        )
+
+    async def dashboard_fact_evidence(self, fact_id: str) -> DashboardFactEvidenceResponse:
+        """Get evidence memories backing a semantic fact (admin only)."""
+        self._ensure_same_loop()
+        return DashboardFactEvidenceResponse(
+            **(
+                await self._transport.request(
+                    "GET", f"/dashboard/facts/{fact_id}/evidence", use_admin_key=True
+                )
+            )
+        )
+
+    async def dashboard_export_facts(self, *, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        """Export semantic facts as JSON (admin only)."""
+        self._ensure_same_loop()
+        data = await self._transport.request(
+            "GET",
+            "/dashboard/facts/export",
+            params=ep.optional_tenant_params(tenant_id),
+            use_admin_key=True,
+        )
+        return cast("list[dict[str, Any]]", data)
+
+    async def explain_retrieval(
+        self,
+        query: str,
+        *,
+        tenant_id: str | None = None,
+        max_results: int = 10,
+        context_filter: list[str] | None = None,
+        memory_types: list[str] | None = None,
+        format: Literal["packet", "list", "llm_context"] = "packet",
+    ) -> DashboardRetrievalExplainResponse:
+        """Run retrieval in explain mode via the dashboard API (admin only)."""
+        self._ensure_same_loop()
+        payload = ep.build_explain_retrieval_payload(
+            self._config.tenant_id,
+            query,
+            tenant_id=tenant_id,
+            max_results=max_results,
+            context_filter=context_filter,
+            memory_types=memory_types,
+            format=format,
+        )
+        return DashboardRetrievalExplainResponse(
+            **(
+                await self._transport.request(
+                    "POST", "/dashboard/retrieval/explain", json=payload, use_admin_key=True
+                )
+            )
+        )
+
+    async def simulate_write(
+        self,
+        content: str,
+        *,
+        tenant_id: str | None = None,
+        context_tags: list[str] | None = None,
+        session_id: str | None = None,
+        memory_type: str | None = None,
+        namespace: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        timestamp: datetime | None = None,
+        compare_extractors: bool = False,
+    ) -> DashboardWriteSimulationResponse:
+        """Dry-run the write pipeline without mutating long-term memory (admin only)."""
+        self._ensure_same_loop()
+        payload = ep.build_write_simulation_payload(
+            self._config.tenant_id,
+            content,
+            tenant_id=tenant_id,
+            context_tags=context_tags,
+            session_id=session_id,
+            memory_type=memory_type,
+            namespace=namespace,
+            metadata=metadata,
+            timestamp=timestamp,
+            compare_extractors=compare_extractors,
+        )
+        return DashboardWriteSimulationResponse(
+            **(
+                await self._transport.request(
+                    "POST", "/dashboard/write/simulate", json=payload, use_admin_key=True
+                )
+            )
+        )
+
+    async def preview_forgetting(
+        self,
+        *,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+        max_memories: int = 200,
+    ) -> DashboardForgettingPreviewResponse:
+        """Preview forgetting scores, actions, and duplicate candidates (admin only)."""
+        self._ensure_same_loop()
+        payload = ep.build_forgetting_preview_payload(
+            self._config.tenant_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            max_memories=max_memories,
+        )
+        return DashboardForgettingPreviewResponse(
+            **(
+                await self._transport.request(
+                    "POST", "/dashboard/forgetting/preview", json=payload, use_admin_key=True
+                )
+            )
+        )
+
+    async def get_reconsolidation_sessions(
+        self, *, tenant_id: str | None = None
+    ) -> DashboardReconsolidationSessionsResponse:
+        """List active labile sessions for the reconsolidation workbench (admin only)."""
+        self._ensure_same_loop()
+        return DashboardReconsolidationSessionsResponse(
+            **(
+                await self._transport.request(
+                    "GET",
+                    "/dashboard/reconsolidation/sessions",
+                    params=ep.optional_tenant_params(tenant_id),
+                    use_admin_key=True,
+                )
+            )
+        )
+
+    async def dashboard_quality_overview(
+        self, *, tenant_id: str | None = None
+    ) -> DashboardQualityResponse:
+        """Get aggregated data-quality and graph-hygiene summary (admin only)."""
+        self._ensure_same_loop()
+        return DashboardQualityResponse(
+            **(
+                await self._transport.request(
+                    "GET",
+                    "/dashboard/quality/overview",
+                    params=ep.optional_tenant_params(tenant_id),
+                    use_admin_key=True,
+                )
+            )
+        )
+
+    async def dashboard_ops_metrics(self) -> DashboardOpsResponse:
+        """Get operational metrics view for the dashboard (admin only)."""
+        self._ensure_same_loop()
+        return DashboardOpsResponse(
+            **(await self._transport.request("GET", "/dashboard/ops/metrics", use_admin_key=True))
+        )
+
+    async def dashboard_evaluation_summary(self) -> DashboardEvaluationSummary:
+        """Get evaluation readiness and discovered results summary (admin only)."""
+        self._ensure_same_loop()
+        return DashboardEvaluationSummary(
+            **(
+                await self._transport.request(
+                    "GET", "/dashboard/evaluation/summary", use_admin_key=True
+                )
+            )
+        )
+
+    async def get_job(self, job_id: UUID | str) -> DashboardJobItem:
+        """Get one tracked dashboard job by id (admin only)."""
+        self._ensure_same_loop()
+        return DashboardJobItem(
+            **(
+                await self._transport.request(
+                    "GET", f"/dashboard/jobs/{job_id}", use_admin_key=True
+                )
+            )
+        )
+
+    async def get_consolidation_runs(
+        self, *, tenant_id: str | None = None, limit: int = 50
+    ) -> DashboardJobsResponse:
+        """List consolidation job runs (admin only)."""
+        self._ensure_same_loop()
+        params = ep.build_jobs_params(tenant_id=tenant_id, limit=limit)
+        return DashboardJobsResponse(
+            **(
+                await self._transport.request(
+                    "GET", "/dashboard/consolidation/runs", params=params, use_admin_key=True
+                )
+            )
+        )
+
+    async def get_reconsolidation_runs(
+        self, *, tenant_id: str | None = None, limit: int = 50
+    ) -> DashboardJobsResponse:
+        """List reconsolidation job runs (admin only)."""
+        self._ensure_same_loop()
+        params = ep.build_jobs_params(tenant_id=tenant_id, limit=limit)
+        return DashboardJobsResponse(
+            **(
+                await self._transport.request(
+                    "GET", "/dashboard/reconsolidation/runs", params=params, use_admin_key=True
+                )
+            )
+        )
+
+    async def admin_consolidate_windowed(
+        self,
+        *,
+        tenant_id: str | None = None,
+        session_id: str | None = None,
+        max_episodes: int = 500,
+        use_llm: bool = True,
+    ) -> dict[str, Any]:
+        """Trigger windowed micro-sleep consolidation via admin dashboard (admin only)."""
+        self._ensure_same_loop()
+        payload = ep.build_admin_consolidate_windowed_payload(
+            self._config.tenant_id,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            max_episodes=max_episodes,
+            use_llm=use_llm,
+        )
+        return await self._transport.request(
+            "POST", "/dashboard/consolidate_windowed", json=payload, use_admin_key=True
+        )
+
+    async def admin_simulate(
+        self,
+        scenario: str,
+        *,
+        tenant_id: str | None = None,
+        max_results: int = 12,
+        context_filter: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Run hippocampal forward preplay simulation via admin dashboard (admin only)."""
+        self._ensure_same_loop()
+        payload = ep.build_admin_simulate_payload(
+            self._config.tenant_id,
+            scenario,
+            tenant_id=tenant_id,
+            max_results=max_results,
+            context_filter=context_filter,
+        )
+        return await self._transport.request(
+            "POST", "/dashboard/simulate", json=payload, use_admin_key=True
+        )
+
+    async def admin_feedback(
+        self,
+        outcome_reward: float,
+        *,
+        tenant_id: str | None = None,
+        expected_reward: float = 0.5,
+        query: str = "",
+        memory_ids: list[str] | None = None,
+        correction_text: str | None = None,
+        preferred_steps: list[str] | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply dopaminergic RPE feedback via admin dashboard (admin only)."""
+        self._ensure_same_loop()
+        payload = ep.build_admin_feedback_payload(
+            self._config.tenant_id,
+            outcome_reward,
+            tenant_id=tenant_id,
+            expected_reward=expected_reward,
+            query=query,
+            memory_ids=memory_ids,
+            correction_text=correction_text,
+            preferred_steps=preferred_steps,
+            session_id=session_id,
+        )
+        return await self._transport.request(
+            "POST", "/dashboard/feedback", json=payload, use_admin_key=True
+        )
+
     def with_namespace(self, namespace: str) -> AsyncNamespacedClient:
         """Create a namespace-scoped view of this client."""
         return AsyncNamespacedClient(self, namespace)
@@ -1463,6 +1842,11 @@ class AsyncNamespacedClient:
             kwargs["namespace"] = self._namespace
         return await self._parent.generate(prompt, **kwargs)
 
+    def generate_stream(self, prompt: str, **kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+        if kwargs.get("namespace") is None:
+            kwargs["namespace"] = self._namespace
+        return self._parent.generate_stream(prompt, **kwargs)
+
     async def calibrate_intrinsic(self, model_id: str, **kwargs: Any) -> IntrinsicCalibrateResponse:
         return await self._parent.calibrate_intrinsic(model_id, **kwargs)
 
@@ -1572,3 +1956,64 @@ class AsyncNamespacedClient:
 
     async def admin_forget(self, user_id: str, *, dry_run: bool = True) -> dict[str, Any]:
         return await self._parent.admin_forget(user_id, dry_run=dry_run)
+
+    async def dashboard_memory_lineage(
+        self, memory_id: UUID | str
+    ) -> DashboardMemoryLineageResponse:
+        return await self._parent.dashboard_memory_lineage(memory_id)
+
+    async def dashboard_fact_detail(self, fact_id: str) -> DashboardFactDetail:
+        return await self._parent.dashboard_fact_detail(fact_id)
+
+    async def dashboard_fact_evidence(self, fact_id: str) -> DashboardFactEvidenceResponse:
+        return await self._parent.dashboard_fact_evidence(fact_id)
+
+    async def dashboard_export_facts(self, *, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        return await self._parent.dashboard_export_facts(tenant_id=tenant_id)
+
+    async def explain_retrieval(
+        self, query: str, **kwargs: Any
+    ) -> DashboardRetrievalExplainResponse:
+        return await self._parent.explain_retrieval(query, **kwargs)
+
+    async def simulate_write(self, content: str, **kwargs: Any) -> DashboardWriteSimulationResponse:
+        if kwargs.get("namespace") is None:
+            kwargs["namespace"] = self._namespace
+        return await self._parent.simulate_write(content, **kwargs)
+
+    async def preview_forgetting(self, **kwargs: Any) -> DashboardForgettingPreviewResponse:
+        return await self._parent.preview_forgetting(**kwargs)
+
+    async def get_reconsolidation_sessions(
+        self, *, tenant_id: str | None = None
+    ) -> DashboardReconsolidationSessionsResponse:
+        return await self._parent.get_reconsolidation_sessions(tenant_id=tenant_id)
+
+    async def dashboard_quality_overview(
+        self, *, tenant_id: str | None = None
+    ) -> DashboardQualityResponse:
+        return await self._parent.dashboard_quality_overview(tenant_id=tenant_id)
+
+    async def dashboard_ops_metrics(self) -> DashboardOpsResponse:
+        return await self._parent.dashboard_ops_metrics()
+
+    async def dashboard_evaluation_summary(self) -> DashboardEvaluationSummary:
+        return await self._parent.dashboard_evaluation_summary()
+
+    async def get_job(self, job_id: UUID | str) -> DashboardJobItem:
+        return await self._parent.get_job(job_id)
+
+    async def get_consolidation_runs(self, **kwargs: Any) -> DashboardJobsResponse:
+        return await self._parent.get_consolidation_runs(**kwargs)
+
+    async def get_reconsolidation_runs(self, **kwargs: Any) -> DashboardJobsResponse:
+        return await self._parent.get_reconsolidation_runs(**kwargs)
+
+    async def admin_consolidate_windowed(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._parent.admin_consolidate_windowed(**kwargs)
+
+    async def admin_simulate(self, scenario: str, **kwargs: Any) -> dict[str, Any]:
+        return await self._parent.admin_simulate(scenario, **kwargs)
+
+    async def admin_feedback(self, outcome_reward: float, **kwargs: Any) -> dict[str, Any]:
+        return await self._parent.admin_feedback(outcome_reward, **kwargs)

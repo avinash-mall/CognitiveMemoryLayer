@@ -1,6 +1,6 @@
 ---
 name: cml-memory
-description: Lightweight prompt-only Cognitive Memory Layer (CML v3.2+) skill for OpenClaw cloud/remote models when not using the native subconscious cml-intrinsic memory-slot plugin and ActiveCML bridge.
+description: Lightweight prompt-only Cognitive Memory Layer (CML v3.4+) skill for OpenClaw cloud/remote models when not using the native subconscious cml-intrinsic memory-slot plugin and ActiveCML bridge.
 ---
 # CML Memory — Prompt-Only Skill for OpenClaw (Mode B Fallback)
 
@@ -182,7 +182,22 @@ curl -s -X POST "${CML_BASE_URL:-http://127.0.0.1:8001}/api/v1/memory/consolidat
   }'
 ```
 
-### 8. Update, Forget & Stats (`/update`, `/forget`, `/stats`)
+### 8. Continuous Subconscious Generation (`/api/v1/memory/generate` & `/generate/stream`)
+Use `/api/v1/memory/generate` (or SSE `/api/v1/memory/generate/stream`) when delegating memory-augmented generation directly to CML (`"subconscious": true` is enabled by default, probing 4 associative pathways asynchronously and streaming `thinking`, `token`, `subconscious_recall`, and `done` events without leaking `[Recalled: ...]` tags):
+
+```bash
+curl -N -s -X POST "${CML_BASE_URL:-http://127.0.0.1:8001}/api/v1/memory/generate/stream" \
+  -H "X-API-Key: ${CML_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "Summarize our deployment constraints for the current service.",
+    "target_model": "'"${CML_TARGET_MODEL:-qwen4-35b-a3b}"'",
+    "subconscious": true,
+    "max_results": 4
+  }'
+```
+
+### 9. Update, Forget & Stats (`/update`, `/forget`, `/stats`)
 
 ```bash
 # Mark memory correct / incorrect / outdated

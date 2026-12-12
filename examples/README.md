@@ -1,6 +1,6 @@
 # Cognitive Memory Layer Examples
 
-Runnable examples for CML v3.3+ live in:
+Runnable examples for CML v3.4+ live in:
 
 - `examples/`
 - `packages/py-cml/examples/`
@@ -55,7 +55,7 @@ python scripts/run_examples.py --list
 | `standalone_demo.py` | Python | Broader direct HTTP walkthrough including v3.2 Whole-Brain routes |
 | `streamlit_app.py` | Streamlit | Streamlit UI for chat, write/read, sessions, Whole-Brain (`simulate`/`feedback`/`consolidate_windowed`), and Admin tabs |
 | `api_curl_examples.sh` | Shell | Direct `curl` examples covering `write_batch`, `consolidate_windowed`, `read` (`fast_mode`), `simulate`, and `feedback` |
-| `active_cml_multimodel.py` | Python | Multi-model ActiveCML intrinsic memory across white-box HF (`Qwen2`/`GPT-2`) and OpenAI/Anthropic/Gemini profiles |
+| `active_cml_multimodel.py` | Python | Multi-model ActiveCML intrinsic memory & `/api/v1/memory/generate` + `/api/v1/memory/generate/stream` (default continuous subconscious recall) across white-box HF (`Qwen2`/`GPT-2`) and OpenAI/Anthropic/Gemini profiles |
 | `packages/py-cml/examples/temporal_fidelity.py` | Python | Historical timestamps (`write_batch` + `WriteBatchTurn`), `since`/`until` filtering, and temporal replay |
 
 Plus:
@@ -95,7 +95,7 @@ streamlit run examples/streamlit_app.py
 
 ## Agent & OpenClaw Provenance / Safety Best Practices
 
-When building autonomous or OpenClaw agents on CML v3.3+ (server or `EmbeddedCognitiveMemoryLayer`):
+When building autonomous or OpenClaw agents on CML v3.4+ (server or `EmbeddedCognitiveMemoryLayer`, including `/api/v1/memory/generate` and `/api/v1/memory/generate/stream` with default continuous subconscious recall):
 
 - **Intentional rollbacks (`write_intent="revert"`)**: Always set `metadata={"write_intent": "revert"}` (or `"deliberate_revert"` / `"restore"`) when intentionally re-writing retired/deleted facts; unattributed replays of retired content hashes automatically quarantine (`epistemic_state="quarantined"`, `resurrection_detected=True`).
 - **Addressable cited claims (`cited=True` + `source_ref`)**: Pass a verifiable `source_ref` (URI, file path, hash, or typed ID) whenever `cited=True`; unaddressable prose citations are demoted to `provenance_kind="reconstructed"` (`advisory_only=True`).

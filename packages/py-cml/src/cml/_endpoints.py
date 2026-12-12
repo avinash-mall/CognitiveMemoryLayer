@@ -18,6 +18,12 @@ from pydantic import ValidationError as PydanticValidationError
 from cml.exceptions import ValidationError
 from cml.models import (
     CreateSessionRequest,
+    DashboardFeedbackRequest,
+    DashboardForgettingPreviewRequest,
+    DashboardRetrievalRequest,
+    DashboardSimulateRequest,
+    DashboardWindowConsolidateRequest,
+    DashboardWriteSimulationRequest,
     FeedbackRequest,
     ForgetRequest,
     IntrinsicCalibrateRequest,
@@ -183,6 +189,15 @@ def build_intrinsic_generate_body(
     temperature: float = 0.2,
     fast_mode: bool = False,
     store_turn: bool = False,
+    subconscious: bool = True,
+    subconscious_mode: Literal[
+        "auto", "explicit_cue", "latent_steering", "side_channel_only"
+    ] = "auto",
+    listener_mode: Literal["auto", "token_window", "hidden_state", "hybrid"] = "auto",
+    refractory_tokens: int | None = None,
+    firing_threshold: float | None = None,
+    max_injections: int | None = None,
+    strip_recall_tags: bool = True,
 ) -> dict[str, Any]:
     return _dump_request(
         IntrinsicGenerateRequest,
@@ -198,6 +213,13 @@ def build_intrinsic_generate_body(
         temperature=temperature,
         fast_mode=fast_mode,
         store_turn=store_turn,
+        subconscious=subconscious,
+        subconscious_mode=subconscious_mode,
+        listener_mode=listener_mode,
+        refractory_tokens=refractory_tokens,
+        firing_threshold=firing_threshold,
+        max_injections=max_injections,
+        strip_recall_tags=strip_recall_tags,
     )
 
 
@@ -208,6 +230,9 @@ def build_intrinsic_calibrate_body(
     hidden_by_layer: dict[str, list[list[float]]] | dict[int, list[list[float]]] | None = None,
     rank: int = 32,
     reg: float = 1.0,
+    calibrate_reverse_projector: bool = True,
+    sample_tenant_memories: bool = True,
+    max_calibration_samples: int = 1024,
 ) -> dict[str, Any]:
     normalized_hidden = (
         {str(k): v for k, v in hidden_by_layer.items()} if hidden_by_layer is not None else None
@@ -219,6 +244,9 @@ def build_intrinsic_calibrate_body(
         hidden_by_layer=normalized_hidden,
         rank=rank,
         reg=reg,
+        calibrate_reverse_projector=calibrate_reverse_projector,
+        sample_tenant_memories=sample_tenant_memories,
+        max_calibration_samples=max_calibration_samples,
     )
 
 
@@ -623,6 +651,128 @@ def build_jobs_params(
     if job_type is not None:
         params["job_type"] = job_type
     return params
+
+
+def build_explain_retrieval_payload(
+    default_tenant_id: str,
+    query: str,
+    *,
+    tenant_id: str | None = None,
+    max_results: int = 10,
+    context_filter: list[str] | None = None,
+    memory_types: list[str] | None = None,
+    format: Literal["packet", "list", "llm_context"] = "packet",
+) -> dict[str, Any]:
+    return _dump_request(
+        DashboardRetrievalRequest,
+        tenant_id=tenant_id or default_tenant_id,
+        query=query,
+        max_results=max_results,
+        context_filter=context_filter,
+        memory_types=memory_types,
+        format=format,
+    )
+
+
+def build_write_simulation_payload(
+    default_tenant_id: str,
+    content: str,
+    *,
+    tenant_id: str | None = None,
+    context_tags: list[str] | None = None,
+    session_id: str | None = None,
+    memory_type: str | None = None,
+    namespace: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    timestamp: datetime | None = None,
+    compare_extractors: bool = False,
+) -> dict[str, Any]:
+    return _dump_request(
+        DashboardWriteSimulationRequest,
+        tenant_id=tenant_id or default_tenant_id,
+        content=content,
+        context_tags=context_tags,
+        session_id=session_id,
+        memory_type=memory_type,
+        namespace=namespace,
+        metadata=metadata or {},
+        timestamp=timestamp,
+        compare_extractors=compare_extractors,
+    )
+
+
+def build_forgetting_preview_payload(
+    default_tenant_id: str,
+    *,
+    tenant_id: str | None = None,
+    user_id: str | None = None,
+    max_memories: int = 200,
+) -> dict[str, Any]:
+    return _dump_request(
+        DashboardForgettingPreviewRequest,
+        tenant_id=tenant_id or default_tenant_id,
+        user_id=user_id,
+        max_memories=max_memories,
+    )
+
+
+def build_admin_consolidate_windowed_payload(
+    default_tenant_id: str,
+    *,
+    tenant_id: str | None = None,
+    session_id: str | None = None,
+    max_episodes: int = 500,
+    use_llm: bool = True,
+) -> dict[str, Any]:
+    return _dump_request(
+        DashboardWindowConsolidateRequest,
+        tenant_id=tenant_id or default_tenant_id,
+        session_id=session_id,
+        max_episodes=max_episodes,
+        use_llm=use_llm,
+    )
+
+
+def build_admin_simulate_payload(
+    default_tenant_id: str,
+    scenario: str,
+    *,
+    tenant_id: str | None = None,
+    max_results: int = 12,
+    context_filter: list[str] | None = None,
+) -> dict[str, Any]:
+    return _dump_request(
+        DashboardSimulateRequest,
+        tenant_id=tenant_id or default_tenant_id,
+        scenario=scenario,
+        max_results=max_results,
+        context_filter=context_filter,
+    )
+
+
+def build_admin_feedback_payload(
+    default_tenant_id: str,
+    outcome_reward: float,
+    *,
+    tenant_id: str | None = None,
+    expected_reward: float = 0.5,
+    query: str = "",
+    memory_ids: list[str] | None = None,
+    correction_text: str | None = None,
+    preferred_steps: list[str] | None = None,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    return _dump_request(
+        DashboardFeedbackRequest,
+        tenant_id=tenant_id or default_tenant_id,
+        outcome_reward=outcome_reward,
+        expected_reward=expected_reward,
+        query=query,
+        memory_ids=memory_ids or [],
+        correction_text=correction_text,
+        preferred_steps=preferred_steps,
+        session_id=session_id,
+    )
 
 
 def validate_iter_memory_types(memory_types: list[Any] | None) -> None:

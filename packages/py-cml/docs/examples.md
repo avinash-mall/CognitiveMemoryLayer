@@ -48,6 +48,56 @@ Interactive examples support unattended runs through `CML_EXAMPLE_NON_INTERACTIV
 | [examples/anthropic_tool_calling.py](../../../examples/anthropic_tool_calling.py) | Anthropic tool-use with memory tools |
 | [examples/langchain_integration.py](../../../examples/langchain_integration.py) | LangChain conversation chain backed by CML |
 
+## Continuous Subconscious Associative Recall Examples (v3.4.0)
+
+`generate()` and `generate_stream()` enable `subconscious=True` by default across sync, async, and embedded clients (pass `subconscious=False` to opt out):
+
+```python
+import asyncio
+from cml import (
+    AsyncCognitiveMemoryLayer,
+    CognitiveMemoryLayer,
+    EmbeddedCognitiveMemoryLayer,
+    EmbeddedConfig,
+)
+
+# Sync generation (subconscious=True active by default)
+with CognitiveMemoryLayer(api_key="...", base_url="http://localhost:8000") as memory:
+    res = memory.generate("Which EU shard hosts billing?", target_model="qwen4-35b-a3b")
+    print(res.text, res.subconscious_recalls, res.stream_interrupts)
+
+    # Opt out when you only want pre-turn retrieval/intrinsic injection
+    res_plain = memory.generate("Summarize this turn.", target_model="qwen4-35b-a3b", subconscious=False)
+
+# Async SSE streaming + dual forward/reverse calibration + EmbeddedConfig convenience kwargs
+async def main() -> None:
+    async with AsyncCognitiveMemoryLayer(api_key="...", base_url="http://localhost:8000") as memory:
+        cal = await memory.calibrate_intrinsic(
+            "Qwen/Qwen2.5-0.5B-Instruct",
+            calibrate_reverse_projector=True,
+        )
+        print(cal.layers_calibrated, cal.reverse_projector_calibrated)
+
+        async for event in memory.generate_stream(
+            "Plan the billing shard migration.",
+            target_model="qwen4-35b-a3b",
+        ):
+            kind = event.get("event")
+            if kind in ("thinking", "token"):
+                print(event.get("text", ""), end="", flush=True)
+            elif kind == "subconscious_recall":
+                print(f"\n[subconscious] {event.get('formatted_cue')}")
+            elif kind == "summary":
+                print(f"\nDone ({event.get('stream_interrupts', 0)} interrupts)")
+
+    cfg = EmbeddedConfig(db_path="./my_memories.db", embedding_provider="local")
+    async with EmbeddedCognitiveMemoryLayer(config=cfg) as embedded:
+        emb_res = await embedded.generate("What dietary rules apply?", target_model="qwen4-35b-a3b")
+        print(emb_res.text, emb_res.subconscious_recalls)
+
+asyncio.run(main())
+```
+
 ## Runner Usage
 
 ```bash
@@ -66,5 +116,5 @@ python scripts/run_examples.py --kind streamlit --all
 - `write(..., metadata=...)` supports `write_intent` (`"repair" | "retry" | "reverify" | "revert" | "deliberate_revert" | "restore"`), `(logical_id, attempt_id, worker_id, outcome)`, `evidence_kind`, `evidence_depth` (`"user_entry_point" | "api_status" | "never_checked"`), `evidence_class="ACK_ONLY"`, `checked_at`/`claim_volatility`, `verification_pin`, `actor_lineage`/`verifier_lineage`/`validator_runs`/`validator_disagreements`, `cited=True` + addressable `source_ref`, `commit_status` (`"simulated" | "confirmed" | "expired_intention"`), `supersession_key` + `caveat_state`, `expected_version` optimistic CAS, `claim_polarity="negative"` + `search_radius`, `attention_delta`, `is_correction` + `cost_anchor`, and `source_trust="untrusted_external"` identically across server and `EmbeddedCognitiveMemoryLayer`.
 - `read(..., user_timezone="America/New_York")` and `turn(..., user_timezone="America/New_York")` are demonstrated in the session-scoped example.
 - `timestamp=` on `write()`, `turn()`, and `WriteBatchTurn` plus `since=`/`until=` read filters are demonstrated in `temporal_fidelity.py`.
-- Whole-Brain methods (`consolidate_windowed()`, `simulate()`, `feedback()`) work identically in server mode and `EmbeddedCognitiveMemoryLayer`.
-- Admin helpers require `CML_ADMIN_API_KEY`.
+- Whole-Brain methods (`consolidate_windowed()`, `simulate()`, `feedback()`) and subconscious generation (`generate()`, `generate_stream()`, `calibrate_intrinsic()`) work identically in server mode and `EmbeddedCognitiveMemoryLayer` (with `EmbeddedConfig(db_path=..., embedding_provider=...)`).
+- Admin helpers (including the 17 dashboard/workbench methods such as `explain_retrieval()`, `simulate_write()`, `preview_forgetting()`, `dashboard_memory_lineage()`, `dashboard_quality_overview()`, `dashboard_ops_metrics()`) require `CML_ADMIN_API_KEY`.

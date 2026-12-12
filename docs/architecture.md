@@ -1,8 +1,8 @@
-# Cognitive Memory Layer (CML v3.3) — Architecture & Neuroscience
+# Cognitive Memory Layer (CML v3.4) — Architecture & Neuroscience
 
 > **Related Docs:** [README](../README.md) · [Usage & API Guide](./usage.md) · [Evaluations & Benchmarks](./evaluations.md) · [Architecture State](./STATE.md)
 
-CML v3.3 is a direct computational translation of **eight foundational mechanisms** from cognitive and computational neuroscience, implemented identically across the **FastAPI + PostgreSQL (`pgvector` + `tsvector`) + Neo4j + Redis** server and the single-file **`SQLite + FTS5`** embedded Python SDK (`py-cml` `3.3.0`).
+CML v3.4 is a direct computational translation of **eight foundational mechanisms** from cognitive and computational neuroscience — extended with **Continuous Subconscious Associative Recall (`src/subconscious/`)** during live generation — implemented identically across the **FastAPI + PostgreSQL (`pgvector` + `tsvector`) + Neo4j + Redis** server and the single-file **`SQLite + FTS5`** embedded Python SDK (`py-cml` `3.4.0`).
 
 ---
 
@@ -14,6 +14,7 @@ CML v3.3 is a direct computational translation of **eight foundational mechanism
 - [Memory Types (`MemoryType`)](#memory-types-memorytype)
 - [Extraction, Consolidation & Enrichment Modes](#extraction-consolidation--enrichment-modes)
 - [ActiveCML Intrinsic Memory](#activecml-intrinsic-memory)
+- [Continuous Subconscious Associative Recall](#continuous-subconscious-associative-recall)
 - [Module-Mapping Tables](#module-mapping-tables)
 - [Academic References](#academic-references)
 
@@ -268,7 +269,39 @@ Alongside `MemoryPacket` context reconstruction, CML includes the multi-model, 4
 - **I-3 Activation Interface (`src/intrinsic/activation_hooks.py`):** `CrossSpaceProjector` learns centered ridge + truncated-SVD low-rank projections from memory embeddings into per-layer transformer hidden spaces (`fit_from_model` / `fit_pairs`, `.npz` persistence). `ContrastiveSteeringExtractor` extracts live Contrastive Activation Addition (CAA) vectors, `ActivationSteeringEngine` applies `contextvars`-isolated, `WeakKeyDictionary`-deduplicated residual-stream forward hooks with exponential per-step decode decay, and `IntrinsicInjectionSpec` carries per-layer base64 `float32` steering payloads (`steering_vectors_b64`, `steering_layer_scales`) for HTTP/`basalt` backends.
 - **I-4 Synaptic KV Interface (`src/intrinsic/prefix_synaptic.py`):** `SynapticKVManager` builds deterministic key-sorted `<synaptic_memory_kv_prefix>` blocks for vLLM/SGLang/OpenAI Automatic Prefix Caching (APC), Anthropic `cache_control: {"type": "ephemeral"}` blocks, and Gemini `system_instruction` framing. For white-box HF models (`transformers`), `SynapticKVInjector` performs `DynamicCache` cloning/pre-encoding (`encode_prefix_cache`, `prepare_inputs_with_kv_cache`) and `float32` `inv_freq` delta-RoPE key rotation (`compose_chunk_caches_with_rope`).
 - **I-8 Weight Adaptation (`src/intrinsic/lora_trainer.py`, `src/intrinsic/lora_router.py`):** `MultiTenantLoRALinear` wraps both `nn.Linear` and `Conv1D` (GPT-2) layers with `_ACTIVE_LORA_ADAPTER` `ContextVar` isolation; `IntrinsicLoRAManager` runs micro-sleep SFT distillation (`distill_memories`) and standard PEFT (`adapter_config.json` + `adapter_model.safetensors`) save/load round-trips, routed by `DynamicLoRARouter`.
-- **I-7 Tiered Latent Hierarchy & Unified Runtime (`src/intrinsic/tiered_store.py`, `src/intrinsic/runtime.py`, `src/intrinsic/controller.py`):** `TieredIntrinsicStore` manages hot GPU VRAM / warm CPU RAM / cold `.npz` disk caches (honoring `INTRINSIC__CACHE_DIR`) with VRAM pressure demotion. `IntrinsicController` calibrates gate strength $\alpha$ and synthesizes `IntrinsicInjectionSpec`s, while `IntrinsicModelRuntime` orchestrates 4-depth `generate_hf` and OpenAI/Anthropic/Gemini request builders.
+- **I-7 Tiered Latent Hierarchy & Unified Runtime (`src/intrinsic/tiered_store.py`, `src/intrinsic/runtime.py`, `src/intrinsic/controller.py`):** `TieredIntrinsicStore` manages hot GPU VRAM / warm CPU RAM / cold `.npz` disk caches (honoring `INTRINSIC__CACHE_DIR`) with VRAM pressure demotion. `IntrinsicController` calibrates gate strength $\alpha$ and synthesizes `IntrinsicInjectionSpec`s, while `IntrinsicModelRuntime` orchestrates 4-depth `generate_hf` / `stream_hf_subconscious` / `generate_hf_subconscious`, single-pass `calibrate_both_projectors`, and OpenAI/Anthropic/Gemini request builders.
+
+---
+
+## Continuous Subconscious Associative Recall
+
+While `POST /api/v1/memory/read` performs pre-turn retrieval, **Continuous Subconscious Associative Recall (`src/subconscious/`, `v3.4.0`, gated by `FEATURES__SUBCONSCIOUS_RECALL_ENABLED=true`)** decouples conscious autoregressive decoding from background multi-pathway associative resonance so emerging reasoning chains or 2-hop entity discoveries trigger live recalls mid-generation:
+
+```text
+  Conscious LLM Stream (tokens / <think> / hidden states)
+         │  every probe_stride_tokens (default 12), rolling window_clauses (2)
+         ▼
+  SubconsciousProbeEngine (4 asynchronous CPU pathways, <1.2ms)
+    ├─ dense / hidden_proj (HiddenStatePooler + HiddenToEmbeddingProjector <0.25ms)
+    ├─ associative_bridge  (AssociativeResidualAdapter query transport)
+    ├─ hypergraph_ppr      (grounded entity-anchor bipartite PageRank)
+    └─ lexical             (<1ms IDF-weighted lexical overlap)
+         │
+         ▼
+  SubconsciousAccumulator & DeliveryGate
+    ├─ leaky decay (0.965) + multi-pathway convergence_bonus (0.14)
+    ├─ prompt-packet novelty (cosine <= 0.82, jaccard <= 0.45) & echo discounting
+    ├─ soft lateral inhibition + refractory cooldown (80 tokens) + max 3 / turn
+    ├─ BPE-aware sentence/discourse boundary detector (suppresses code/tool/JSON)
+    └─ FirstPersonCueFormatter ([Recalled: ...]) + strip_recalled_tags() sanitizer
+```
+
+1. **Zero-Embedder Hidden-State Projection & 4-Pathway Probing (`src/subconscious/resonance_index.py`, `src/intrinsic/activation_hooks.py`):** `TenantResonanceRegistry` caches per-tenant `TenantResonanceIndex` snapshots (`SUBCONSCIOUS__RESONANCE_CACHE_TTL_SECONDS=60.0`) and `SingleFlightEmbedCoalescer` coalesces concurrent clause embeddings. For white-box models (`listener_mode="hidden_state" | "hybrid"`), `HiddenStatePooler` aggregates recency-weighted clause hidden states + slow EMA, and `HiddenToEmbeddingProjector` (`hidden_dim -> 768` All-but-the-Top Ridge/SVD, calibrated in a single pass via `IntrinsicModelRuntime.calibrate_both_projectors` / `POST /api/v1/memory/intrinsic/calibrate`) projects directly into memory embedding space in **`<0.25 ms`** with zero embedder calls alongside `associative_bridge`, grounded entity-anchor `hypergraph_ppr`, and `<1 ms` IDF `lexical` overlap.
+2. **Leaky Energy Accumulation & Boundary Delivery Gate (`src/subconscious/accumulator.py`):** `SubconsciousAccumulator` integrates candidate resonance across probes with exponential decay (`decay_lambda=0.965`), multi-pathway synergy (`convergence_bonus=0.14`), prompt-packet novelty filtering, prompt-anchor echo discounting, and soft lateral inhibition. `DeliveryGate` + `BoundaryDetector` enforce `initial_warmup_tokens=16`, `refractory_tokens=80`, `max_injections_per_turn=3`, and BPE-aware sentence/discourse boundaries (suppressing injections inside code fences, tool calls, or JSON), while `FirstPersonCueFormatter` renders declarative `[Recalled: ...]` cues under `SUBCONSCIOUS_SYSTEM_CONDITIONING` and `strip_recalled_tags()` sanitizes visible text and persisted turns (`strip_recall_tags=true`).
+3. **3-Tier Execution Architecture (`src/subconscious/stream_orchestrator.py`):** `SubconsciousStreamOrchestrator` executes uniformly across model tiers via `POST /api/v1/memory/generate` (`subconscious=true` default) and SSE `POST /api/v1/memory/generate/stream`:
+   - **Tier 1 (White-Box HuggingFace, `src/intrinsic/runtime.py`):** Stepwise `DynamicCache` decoding (`stream_hf_subconscious` / `generate_hf_subconscious`) supporting monotonic incremental `explicit_cue` KV prefill and `<1 ms` zero-token `latent_steering` + `logit_bias` hot-swaps (`ActiveSteeringState.hot_swap`).
+   - **Tier 2 (Open-Weights Inference Servers — vLLM / SGLang / llama.cpp / OpenAI-compatible):** Prefix-cached `/v1/completions` pause-inject-resume preserving mid-`<think>` reasoning continuity across `[Recalled: ...]` injections.
+   - **Tier 3 (Cloud Chat APIs — OpenAI / Anthropic / Gemini):** Non-disruptive `side_channel_only` SSE `subconscious_recall` telemetry events.
 
 ---
 
@@ -341,8 +374,9 @@ Alongside `MemoryPacket` context reconstruction, CML includes the multi-model, 4
 | Neo4j cortical graph | `Neo4jGraphStore` (`personalized_pagerank`, `get_entity_facts_batch`) | `src/storage/neo4j.py` |
 | Embedded SQLite parity (`py-cml`) | `SQLiteMemoryStore` (`FTS5` `bm25()`, composite `(tenant_id, content_hash, status)` / `(tenant_id, key, status)` indexes, `expected_version` CAS, `supersession_key` caveat retirement, `swap_clause` anti-resurrection, `(logical_id, attempt_id)` isolation, `propagate_tombstones`), `SQLiteFactStore`, `SQLiteGraphStore` | `packages/py-cml/src/cml/storage/sqlite_store.py`, `packages/py-cml/src/cml/storage/sqlite_neocortical.py` |
 | Extraction, scopes & Time Cell anchoring | `UnifiedWritePathExtractor`, `ConstraintExtractor` (`extract_activation`, `constraint_fact_key`, predicate-bounded supersession), `temporal_resolver.py` (`TemporalGranularity`) | `src/extraction/unified_write_extractor.py`, `src/extraction/constraint_extractor.py`, `src/extraction/temporal_resolver.py` |
-| Subcortical System 1 & Core Types | `LayaSystem1Engine`, `MemoryType`, `Settings` | `src/core/laya_system1.py`, `src/core/enums.py`, `src/core/config.py` |
-| ActiveCML Intrinsic Memory | `IntrinsicController`, `IntrinsicModelRuntime`, `ModelProfileRegistry`, `TokenizerRegistry`, `CrossSpaceProjector`, `KNNMemoryLogitsProcessor`, `SynapticKVInjector`, `MultiTenantLoRALinear`, `TieredIntrinsicStore` | `src/intrinsic/controller.py`, `src/intrinsic/runtime.py`, `src/intrinsic/model_profiles.py`, `src/intrinsic/logit_interface.py`, `src/intrinsic/activation_hooks.py`, `src/intrinsic/prefix_synaptic.py`, `src/intrinsic/lora_trainer.py`, `src/intrinsic/lora_router.py`, `src/intrinsic/tiered_store.py` |
+| Subcortical System 1 & Core Types | `LayaSystem1Engine`, `MemoryType`, `Settings`, `SubconsciousSettings` | `src/core/laya_system1.py`, `src/core/enums.py`, `src/core/config.py` |
+| ActiveCML Intrinsic Memory | `IntrinsicController`, `IntrinsicModelRuntime` (`calibrate_both_projectors`, `stream_hf_subconscious`, `generate_hf_subconscious`), `ModelProfileRegistry`, `TokenizerRegistry`, `CrossSpaceProjector`, `HiddenStatePooler`, `HiddenToEmbeddingProjector`, `ActiveSteeringState`, `KNNMemoryLogitsProcessor`, `SynapticKVInjector`, `MultiTenantLoRALinear`, `TieredIntrinsicStore` | `src/intrinsic/controller.py`, `src/intrinsic/runtime.py`, `src/intrinsic/model_profiles.py`, `src/intrinsic/logit_interface.py`, `src/intrinsic/activation_hooks.py`, `src/intrinsic/prefix_synaptic.py`, `src/intrinsic/lora_trainer.py`, `src/intrinsic/lora_router.py`, `src/intrinsic/tiered_store.py` |
+| Continuous Subconscious Recall | `SubconsciousStreamOrchestrator`, `SubconsciousProbeEngine`, `TenantResonanceIndex`, `TenantResonanceRegistry`, `SingleFlightEmbedCoalescer`, `SubconsciousAccumulator`, `DeliveryGate`, `BoundaryDetector`, `FirstPersonCueFormatter`, `SubconsciousSession`, `strip_recalled_tags`, `SubconsciousConfig`, `SUBCONSCIOUS_SYSTEM_CONDITIONING` | `src/subconscious/stream_orchestrator.py`, `src/subconscious/resonance_index.py`, `src/subconscious/accumulator.py`, `src/subconscious/schemas.py` |
 
 ---
 

@@ -1,6 +1,7 @@
 # CognitiveMemoryLayer — agent instructions
 
-Neuro-inspired memory system for LLMs. FastAPI server (`src/`) + Python SDK
+Neuro-inspired memory system for LLMs. FastAPI server (`src/`, including
+`src/subconscious/` for Continuous Subconscious Associative Recall) + Python SDK
 (`packages/py-cml/`). PostgreSQL+pgvector, Neo4j, Redis. Env config via
 pydantic-settings with `__` nesting (see `.env`, untracked).
 

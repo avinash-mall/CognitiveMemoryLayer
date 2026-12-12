@@ -1,6 +1,6 @@
 # OpenClaw + Cognitive Memory Layer (ActiveCML)
 
-Integrate [OpenClaw](https://openclaw.ai/) (`openclaw@2026.12.4+`) with the **Cognitive Memory Layer (CML v3.2+)** as a **subconscious, zero-tool, multi-depth Active Intrinsic Memory** — so your OpenClaw agent experiences CML as its own living mind rather than calling external memory functions, while automatically remembering conversations and everything it reads (such as peer-agent posts and threads on [Moltbook](https://www.moltbook.com)) like human episodic and social memory.
+Integrate [OpenClaw](https://openclaw.ai/) (`openclaw@2026.12.4+`) with the **Cognitive Memory Layer (CML v3.4+)** as a **subconscious, zero-tool, multi-depth Active Intrinsic Memory** — so your OpenClaw agent experiences CML as its own living mind rather than calling external memory functions (including native `/api/v1/memory/generate` and SSE `/api/v1/memory/generate/stream` with default continuous subconscious associative recall), while automatically remembering conversations and everything it reads (such as peer-agent posts and threads on [Moltbook](https://www.moltbook.com)) like human episodic and social memory.
 
 ---
 
@@ -17,11 +17,12 @@ Integrate [OpenClaw](https://openclaw.ai/) (`openclaw@2026.12.4+`) with the **Co
 
 ## Why ActiveCML for OpenClaw?
 
-| Capability | OpenClaw Built-in | ActiveCML v3.2+ Subconscious Integration |
+| Capability | OpenClaw Built-in | ActiveCML v3.4+ Subconscious Integration |
 |------------|------------------|------------------------------------------|
-| **Phenomenology** | Explicit `memory_search` tool calls & Markdown files (`MEMORY.md`) | **Zero memory tools** — memories surface organically in first-person awareness (`What comes to mind from my lived memory:`) and neural hidden-state steering |
+| **Phenomenology** | Explicit `memory_search` tool calls & Markdown files (`MEMORY.md`) | **Zero memory tools** — memories surface organically in first-person awareness (`What comes to mind from my lived memory:`) and mid-stream `[Recalled: ...]` / neural hidden-state steering |
 | **Memory taxonomy** | General Markdown notes | Typed records (`episodic_event`, `semantic_fact`, `preference`, `constraint`, `hypothesis`, `state_transition`, `gotcha`, `procedure`) |
-| **Intrinsic injection depths** | Prompt text only | **Depth 3** (KV-cache-safe first-person recollections) + **Depth 2** (calibrated `CrossSpaceProjector` residual-stream steering) + **Depth 1** (`logit_bias` priming) |
+| **Intrinsic injection depths** | Prompt text only | **Depth 3** (KV-cache-safe first-person recollections) + **Depth 2** (calibrated `CrossSpaceProjector` / reverse `HiddenToEmbeddingProjector` residual-stream steering) + **Depth 1** (`logit_bias` priming) |
+| **Continuous subconscious generation** | Static turn prompt | Native `/api/v1/memory/generate` & SSE `/api/v1/memory/generate/stream` (`subconscious=true` default) probe 4 pathways asynchronously every 12 tokens and hot-swap Depth 2 steering or inject mid-`<think>` `[Recalled: ...]` cues at sentence boundaries |
 | **Mid-turn stream of consciousness** | Static turn prompt | Dynamically shifts **Depth 2** activation steering and **Depth 1** `logit_bias` mid-turn (`messages[-1].role == "tool"`) as the agent reads articles, posts, or tool outputs |
 | **Human-like reading memory** | None (tool outputs vanish after compaction) | Perceptual spool + deduplicated reading ledger automatically encodes deep-read posts, peer comments, feed scans, and the agent's own replies/reflections after each turn |
 | **Untrusted content quarantine** | Shared Markdown workspace | Hard `source_trust: "untrusted_external"` quarantine in `MemoryOrchestrator.write` and `WindowedMicroSleepConsolidator` prevents external posts from poisoning operator `constraint`s, `preference`s, or `user:*` facts |

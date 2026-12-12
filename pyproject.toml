@@ -12,15 +12,16 @@ requires-python = ">=3.11"
 authors = [
     { name = "CognitiveMemoryLayer Team" },
 ]
-keywords = ["memory", "llm", "ai", "cognitive", "sdk", "rag", "event-sourcing", "cqrs"]
+keywords = ["memory", "llm", "ai", "cognitive", "sdk", "rag", "event-sourcing", "cqrs", "subconscious", "associative-memory", "active-cml"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
@@ -190,6 +191,7 @@ module = [
     "src.reconsolidation.*",
     "src.retrieval.*",
     "src.storage.*",
+    "src.subconscious.*",
     "src.utils.*",
     "src.celery_app",
     "src.main",

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -22,6 +23,7 @@ from cml.models import (
     SessionContextResponse,
     SessionResponse,
     StatsResponse,
+    SubconsciousRecallItem,
     TurnResponse,
     UpdateResponse,
     WriteBatchResponse,
@@ -139,6 +141,68 @@ def _packet_to_read_response(
         warnings=warnings,
         total_count=len(getattr(packet, "all_memories", all_items)),
         elapsed_ms=elapsed_ms,
+    )
+
+
+def _build_subconscious_config(
+    *,
+    subconscious_mode: Literal["auto", "explicit_cue", "latent_steering", "side_channel_only"],
+    listener_mode: Literal["auto", "token_window", "hidden_state", "hybrid"],
+    refractory_tokens: int | None,
+    firing_threshold: float | None,
+    max_injections: int | None,
+    strip_recall_tags: bool,
+) -> Any:
+    """Construct a SubconsciousConfig from SDK keyword overrides."""
+    from src.subconscious.schemas import SubconsciousConfig
+
+    kwargs: dict[str, Any] = {"strip_recall_tags": strip_recall_tags}
+    if subconscious_mode != "auto":
+        kwargs["injection_style"] = subconscious_mode
+    if listener_mode != "auto":
+        kwargs["listener_mode"] = listener_mode
+    if refractory_tokens is not None:
+        kwargs["refractory_tokens"] = refractory_tokens
+    if firing_threshold is not None:
+        kwargs["firing_threshold"] = firing_threshold
+    if max_injections is not None:
+        kwargs["max_injections_per_turn"] = max_injections
+    return SubconsciousConfig(**kwargs)
+
+
+def _resolve_optional_intrinsic_runtime() -> Any | None:
+    """Resolve the global HF intrinsic runtime if available."""
+    try:
+        from src.intrinsic.runtime import get_intrinsic_runtime
+
+        return get_intrinsic_runtime()
+    except Exception:
+        return None
+
+
+def _subconscious_result_to_response(
+    result: dict[str, Any],
+    *,
+    fallback_model: str,
+    fallback_provider: str,
+) -> IntrinsicGenerateResponse:
+    """Convert SubconsciousStreamOrchestrator.generate output into IntrinsicGenerateResponse."""
+    recalls = [
+        SubconsciousRecallItem(**r) if isinstance(r, dict) else r
+        for r in (result.get("subconscious_recalls") or [])
+    ]
+    return IntrinsicGenerateResponse(
+        text=str(result.get("text", "") or ""),
+        target_model=str(result.get("target_model") or fallback_model),
+        provider_used=str(result.get("provider_used") or fallback_provider),
+        memories_retrieved=int(result.get("memories_retrieved", 0) or 0),
+        selected_depths=list(result.get("selected_depths") or []),
+        applied_mechanisms=list(result.get("applied_mechanisms") or []),
+        intrinsic_injection=result.get("intrinsic_injection"),
+        elapsed_ms=float(result.get("elapsed_ms", 0.0) or 0.0),
+        subconscious_recalls=recalls,
+        internal_context_text=result.get("internal_context_text"),
+        stream_interrupts=int(result.get("stream_interrupts", 0) or 0),
     )
 
 
@@ -886,11 +950,70 @@ class EmbeddedCognitiveMemoryLayer:
         temperature: float = 0.2,
         fast_mode: bool = False,
         store_turn: bool = False,
+        subconscious: bool = True,
+        subconscious_mode: Literal[
+            "auto", "explicit_cue", "latent_steering", "side_channel_only"
+        ] = "auto",
+        listener_mode: Literal["auto", "token_window", "hidden_state", "hybrid"] = "auto",
+        refractory_tokens: int | None = None,
+        firing_threshold: float | None = None,
+        max_injections: int | None = None,
+        strip_recall_tags: bool = True,
     ) -> IntrinsicGenerateResponse:
         """Retrieve memories, synthesize ActiveCML intrinsic spec, and generate a grounded response."""
         self._ensure_initialized()
         t0 = time.perf_counter()
         effective_model = target_model or self._config.llm.model or "default"
+        subconscious_flag_enabled = True
+        try:
+            from src.core.config import get_settings
+
+            subconscious_flag_enabled = bool(
+                getattr(get_settings().features, "subconscious_recall_enabled", True)
+            )
+        except Exception:
+            subconscious_flag_enabled = True
+
+        if subconscious and subconscious_flag_enabled:
+            from src.subconscious.stream_orchestrator import SubconsciousStreamOrchestrator
+
+            sub_cfg = _build_subconscious_config(
+                subconscious_mode=subconscious_mode,
+                listener_mode=listener_mode,
+                refractory_tokens=refractory_tokens,
+                firing_threshold=firing_threshold,
+                max_injections=max_injections,
+                strip_recall_tags=strip_recall_tags,
+            )
+            stream_orch = SubconsciousStreamOrchestrator(
+                self._orchestrator,
+                runtime=_resolve_optional_intrinsic_runtime(),
+            )
+            result = await stream_orch.generate(
+                tenant_id=self._config.tenant_id,
+                prompt=prompt,
+                query=query,
+                target_model=effective_model,
+                provider=provider,
+                system_prompt=system_prompt,
+                session_id=session_id,
+                namespace=namespace,
+                max_results=max_results,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                fast_mode=fast_mode,
+                store_turn=store_turn,
+                subconscious_config=sub_cfg,
+                llm_base_url=self._config.llm.base_url,
+                llm_api_key=self._config.llm.api_key,
+                extra_body=self._config.llm.extra_body,
+            )
+            return _subconscious_result_to_response(
+                result,
+                fallback_model=effective_model,
+                fallback_provider=provider,
+            )
+
         effective_query = query or prompt
 
         read_kwargs: dict[str, Any] = {
@@ -1009,6 +1132,8 @@ class EmbeddedCognitiveMemoryLayer:
             if (
                 isinstance(raw_logit_bias, dict)
                 and raw_logit_bias
+                and spec_dict.get("logit_bias_compatible", True) is not False
+                and spec_dict.get("logit_bias_applicable", True) is not False
                 and hasattr(llm_client, "client")
                 and hasattr(llm_client.client, "chat")
             ):
@@ -1016,15 +1141,32 @@ class EmbeddedCognitiveMemoryLayer:
                 if full_system_prompt:
                     messages.append({"role": "system", "content": full_system_prompt})
                 messages.append({"role": "user", "content": prompt})
-                resp = await llm_client.client.chat.completions.create(
-                    model=effective_model,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_new_tokens,
-                    logit_bias=raw_logit_bias,
-                )
-                generated_text = str(resp.choices[0].message.content or "")
-                applied_mechanisms.append("logit")
+                try:
+                    resp = await llm_client.client.chat.completions.create(
+                        model=effective_model,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=max_new_tokens,
+                        logit_bias=raw_logit_bias,
+                    )
+                    msg_obj = resp.choices[0].message
+                    generated_text = str(
+                        msg_obj.content or getattr(msg_obj, "reasoning_content", None) or ""
+                    )
+                    applied_mechanisms.append("logit")
+                except Exception as exc:
+                    err_lower = str(exc).lower()
+                    if any(
+                        tok in err_lower for tok in ("logit_bias", "400", "422", "invalid_request")
+                    ):
+                        generated_text = await llm_client.complete(
+                            prompt,
+                            temperature=temperature,
+                            max_tokens=max_new_tokens,
+                            system_prompt=full_system_prompt,
+                        )
+                    else:
+                        raise
             else:
                 generated_text = await llm_client.complete(
                     prompt,
@@ -1058,6 +1200,76 @@ class EmbeddedCognitiveMemoryLayer:
             elapsed_ms=elapsed_ms,
         )
 
+    async def generate_stream(
+        self,
+        prompt: str,
+        *,
+        query: str | None = None,
+        target_model: str | None = None,
+        provider: Literal[
+            "auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"
+        ] = "auto",
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        session_id: str | None = None,
+        namespace: str | None = None,
+        max_results: int = 10,
+        max_new_tokens: int = 256,
+        temperature: float = 0.2,
+        fast_mode: bool = False,
+        store_turn: bool = False,
+        subconscious: bool = True,
+        subconscious_mode: Literal[
+            "auto", "explicit_cue", "latent_steering", "side_channel_only"
+        ] = "auto",
+        listener_mode: Literal["auto", "token_window", "hidden_state", "hybrid"] = "auto",
+        refractory_tokens: int | None = None,
+        firing_threshold: float | None = None,
+        max_injections: int | None = None,
+        strip_recall_tags: bool = True,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream memory-grounded tokens and subconscious recall events in embedded mode."""
+        self._ensure_initialized()
+        from src.subconscious.schemas import SubconsciousConfig
+        from src.subconscious.stream_orchestrator import SubconsciousStreamOrchestrator
+
+        effective_model = target_model or self._config.llm.model or "default"
+        sub_cfg = (
+            _build_subconscious_config(
+                subconscious_mode=subconscious_mode,
+                listener_mode=listener_mode,
+                refractory_tokens=refractory_tokens,
+                firing_threshold=firing_threshold,
+                max_injections=max_injections,
+                strip_recall_tags=strip_recall_tags,
+            )
+            if subconscious
+            else SubconsciousConfig(max_injections_per_turn=0, strip_recall_tags=strip_recall_tags)
+        )
+        stream_orch = SubconsciousStreamOrchestrator(
+            self._orchestrator,
+            runtime=_resolve_optional_intrinsic_runtime(),
+        )
+        async for event in stream_orch.stream_generate(
+            tenant_id=self._config.tenant_id,
+            prompt=prompt,
+            query=query,
+            target_model=effective_model,
+            provider=provider,
+            system_prompt=system_prompt,
+            session_id=session_id,
+            namespace=namespace,
+            max_results=max_results,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            fast_mode=fast_mode,
+            store_turn=store_turn,
+            subconscious_config=sub_cfg,
+            llm_base_url=self._config.llm.base_url,
+            llm_api_key=self._config.llm.api_key,
+            extra_body=self._config.llm.extra_body,
+        ):
+            yield event
+
     async def calibrate_intrinsic(
         self,
         model_id: str,
@@ -1066,10 +1278,17 @@ class EmbeddedCognitiveMemoryLayer:
         hidden_by_layer: dict[str, list[list[float]]] | dict[int, list[list[float]]] | None = None,
         rank: int = 32,
         reg: float = 1.0,
+        calibrate_reverse_projector: bool = True,
+        sample_tenant_memories: bool = True,
+        max_calibration_samples: int = 1024,
     ) -> IntrinsicCalibrateResponse:
-        """Calibrate a CrossSpaceProjector from explicit pairs or a registered HF model."""
+        """Calibrate a CrossSpaceProjector (and optional reverse projector) in embedded mode."""
         self._ensure_initialized()
-        from src.intrinsic.activation_hooks import CrossSpaceProjector
+        from src.intrinsic.activation_hooks import (
+            _DEFAULT_ANCHOR_TEXTS,
+            CrossSpaceProjector,
+            HiddenToEmbeddingProjector,
+        )
         from src.intrinsic.runtime import get_intrinsic_runtime
         from src.intrinsic.tiered_store import get_tiered_intrinsic_store
 
@@ -1084,6 +1303,17 @@ class EmbeddedCognitiveMemoryLayer:
                 reg=reg,
             )
             store.register_projector(model_id, projector)
+            reverse_calibrated = False
+            if calibrate_reverse_projector:
+                rev_proj = HiddenToEmbeddingProjector.fit_pairs(
+                    model_id,
+                    hidden_int,
+                    embeddings,
+                    rank=max(rank, 64),
+                    reg=reg,
+                )
+                store.register_reverse_projector(model_id, rev_proj)
+                reverse_calibrated = True
             return IntrinsicCalibrateResponse(
                 success=True,
                 model_id=model_id,
@@ -1092,6 +1322,8 @@ class EmbeddedCognitiveMemoryLayer:
                 layers_calibrated=sorted(int(layer) for layer in projector.layers),
                 rank=rank,
                 message=f"Calibrated CrossSpaceProjector for '{model_id}' from {len(embeddings)} pairs.",
+                reverse_projector_calibrated=reverse_calibrated,
+                calibration_samples_used=len(embeddings),
             )
 
         runtime = get_intrinsic_runtime()
@@ -1112,29 +1344,130 @@ class EmbeddedCognitiveMemoryLayer:
 
         loop = asyncio.get_running_loop()
 
-        def _sync_embed_fn(texts: list[str]) -> list[list[float]]:
+        async def _embed_texts_async(texts: list[str]) -> list[list[float]]:
+            if not texts:
+                return []
             if hasattr(embeddings_client, "embed_batch"):
-                res = asyncio.run_coroutine_threadsafe(
-                    embeddings_client.embed_batch(texts), loop
-                ).result()
+                res = await embeddings_client.embed_batch(texts)
                 return [list(getattr(r, "embedding", r)) for r in res]
+            out: list[list[float]] = []
+            for text in texts:
+                item = await embeddings_client.embed(text)
+                out.append(list(getattr(item, "embedding", item)))
+            return out
 
-            async def _embed_all() -> list[list[float]]:
-                out = []
-                for text in texts:
-                    item = await embeddings_client.embed(text)
-                    out.append(list(getattr(item, "embedding", item)))
-                return out
+        def _sync_embed_fn(texts: list[str]) -> list[list[float]]:
+            return asyncio.run_coroutine_threadsafe(_embed_texts_async(texts), loop).result()
 
-            return asyncio.run_coroutine_threadsafe(_embed_all(), loop).result()
+        reverse_calibrated = False
+        samples_used = 0
+        if calibrate_reverse_projector:
+            embedded_pairs: list[tuple[str, list[float] | None]] = []
+            unembedded_pairs: list[tuple[str, list[float] | None]] = []
+            if sample_tenant_memories:
+                try:
+                    from src.subconscious.resonance_index import TenantResonanceIndex
 
-        projector = await asyncio.to_thread(
-            runtime.calibrate_model_projector,
-            model_id,
-            _sync_embed_fn,
-            rank=rank,
-        )
-        store.register_projector(model_id, projector)
+                    idx = await TenantResonanceIndex.hydrate_from_orchestrator(
+                        self._orchestrator, self._config.tenant_id
+                    )
+                    for entry in idx.entries:
+                        txt = (getattr(entry, "text", "") or "").strip()
+                        if not txt:
+                            continue
+                        emb = idx.get_embedding(entry.memory_id)
+                        if emb is not None:
+                            embedded_pairs.append((txt, emb))
+                            if len(embedded_pairs) >= max_calibration_samples:
+                                break
+                        elif len(unembedded_pairs) < max_calibration_samples:
+                            unembedded_pairs.append((txt, None))
+                except Exception as exc:
+                    logger.debug("Failed to sample tenant memories for reverse projector: %s", exc)
+
+            if len(embedded_pairs) >= 16:
+                raw_pairs = embedded_pairs[:max_calibration_samples]
+            else:
+                raw_pairs = (embedded_pairs + unembedded_pairs)[:max_calibration_samples]
+
+            if len(raw_pairs) < 16:
+                existing_texts = {t for t, _ in raw_pairs}
+                for anchor in _DEFAULT_ANCHOR_TEXTS:
+                    if len(raw_pairs) >= max_calibration_samples:
+                        break
+                    if anchor not in existing_texts:
+                        raw_pairs.append((anchor, None))
+                        existing_texts.add(anchor)
+
+            missing_indices = [i for i, (_, emb) in enumerate(raw_pairs) if emb is None]
+            if missing_indices:
+                missing_texts = [raw_pairs[i][0] for i in missing_indices]
+                computed_embeddings = await _embed_texts_async(missing_texts)
+                for pos, emb in zip(missing_indices, computed_embeddings, strict=True):
+                    raw_pairs[pos] = (raw_pairs[pos][0], emb)
+
+            all_texts = [t for t, _ in raw_pairs]
+            all_embeddings = [emb for _, emb in raw_pairs if emb is not None]
+
+            calibrate_both = getattr(runtime, "calibrate_both_projectors", None)
+            if callable(calibrate_both):
+                projector, rev_proj = await asyncio.to_thread(
+                    calibrate_both,
+                    model_id,
+                    _sync_embed_fn,
+                    sample_texts=all_texts,
+                    precomputed_embeddings=all_embeddings,
+                    forward_rank=rank,
+                    reverse_rank=max(rank, 64),
+                    reg=reg,
+                )
+            else:
+                precomputed_map = dict(zip(all_texts, all_embeddings, strict=True))
+
+                def _precomputed_embed_fn(texts: list[str]) -> list[list[float]]:
+                    missing = [t for t in texts if t not in precomputed_map]
+                    if missing:
+                        for t, e in zip(missing, _sync_embed_fn(missing), strict=True):
+                            precomputed_map[t] = e
+                    return [precomputed_map[t] for t in texts]
+
+                fwd_kwargs: dict[str, Any] = {"rank": rank}
+                try:
+                    sig = inspect.signature(runtime.calibrate_model_projector)
+                    if "anchor_texts" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        fwd_kwargs["anchor_texts"] = all_texts
+                except (TypeError, ValueError):
+                    pass
+
+                projector = await asyncio.to_thread(
+                    runtime.calibrate_model_projector,
+                    model_id,
+                    _precomputed_embed_fn,
+                    **fwd_kwargs,
+                )
+                rev_proj = await asyncio.to_thread(
+                    runtime.calibrate_reverse_projector,
+                    model_id,
+                    _precomputed_embed_fn,
+                    sample_texts=all_texts or None,
+                    rank=max(rank, 64),
+                )
+
+            store.register_projector(model_id, projector)
+            store.register_reverse_projector(model_id, rev_proj)
+            reverse_calibrated = True
+            samples_used = len(all_texts)
+        else:
+            projector = await asyncio.to_thread(
+                runtime.calibrate_model_projector,
+                model_id,
+                _sync_embed_fn,
+                rank=rank,
+            )
+            store.register_projector(model_id, projector)
+
         return IntrinsicCalibrateResponse(
             success=True,
             model_id=model_id,
@@ -1143,4 +1476,6 @@ class EmbeddedCognitiveMemoryLayer:
             layers_calibrated=sorted(int(layer) for layer in projector.layers),
             rank=rank,
             message=f"Calibrated CrossSpaceProjector from live HF model '{model_id}'.",
+            reverse_projector_calibrated=reverse_calibrated,
+            calibration_samples_used=samples_used,
         )

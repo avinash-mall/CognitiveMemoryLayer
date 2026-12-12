@@ -14,6 +14,7 @@ from ...core.config import (
     PerformanceSettings,
     RerankerSettings,
     RetrievalSettings,
+    SubconsciousSettings,
     get_settings,
 )
 from ...core.env_file import get_env_path, update_env
@@ -94,6 +95,29 @@ def _intrinsic_item(
     return ConfigItem(
         key=f"intrinsic.{field_name}",
         value=getattr(intrinsic_cfg, field_name),
+        default_value=default_val,
+        is_editable=True,
+        source=_config_source(env_var),
+        description=field_info.description or "",
+        requires_restart=True,
+        is_required=False,
+        env_var=env_var,
+        options=["true", "false"] if is_bool else None,
+    )
+
+
+def _subconscious_item(
+    sub_cfg: SubconsciousSettings,
+    field_name: str,
+) -> ConfigItem:
+    """Build a ConfigItem for a SubconsciousSettings field directly from Pydantic metadata."""
+    field_info = SubconsciousSettings.model_fields[field_name]
+    default_val = field_info.default
+    env_var = f"SUBCONSCIOUS__{field_name.upper()}"
+    is_bool = isinstance(default_val, bool)
+    return ConfigItem(
+        key=f"subconscious.{field_name}",
+        value=getattr(sub_cfg, field_name),
         default_value=default_val,
         is_editable=True,
         source=_config_source(env_var),
@@ -921,6 +945,7 @@ async def dashboard_config(
                 _feature_item(feat, "dmn_theory_of_mind_enabled"),
                 _feature_item(feat, "multi_hop_recollection_enabled"),
                 _feature_item(feat, "intrinsic_memory_enabled"),
+                _feature_item(feat, "subconscious_recall_enabled"),
                 _feature_item(feat, "laya_system1_enabled"),
                 _feature_item(feat, "laya_model_id"),
             ],
@@ -953,6 +978,15 @@ async def dashboard_config(
         ConfigSection(
             name="Intrinsic Memory (ActiveCML)",
             items=[_intrinsic_item(intrinsic_cfg, fk) for fk in IntrinsicSettings.model_fields],
+        )
+    )
+
+    # ── Subconscious Resonance ─────────────────────────────────────────────────
+    sub_cfg = getattr(settings, "subconscious", None) or SubconsciousSettings()
+    sections.append(
+        ConfigSection(
+            name="Subconscious Resonance",
+            items=[_subconscious_item(sub_cfg, sk) for sk in SubconsciousSettings.model_fields],
         )
     )
 

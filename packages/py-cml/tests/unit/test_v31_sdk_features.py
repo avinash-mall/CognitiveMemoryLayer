@@ -34,7 +34,7 @@ from cml.models import MemoryItem, WriteBatchRequest
 
 def test_version_and_top_level_exports() -> None:
     """Verify current package version and all top-level cml exports."""
-    assert cml.__version__ == "3.3.0"
+    assert cml.__version__ == "3.4.0"
     assert MemoryType.STATE_TRANSITION == "state_transition"
     assert MemoryType.GOTCHA == "gotcha"
     assert MemoryStatus.ACTIVE == "active"
