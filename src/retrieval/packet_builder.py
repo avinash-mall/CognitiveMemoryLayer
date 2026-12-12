@@ -647,6 +647,67 @@ def _is_duplicate_surface(sig: set[str], seen: list[set[str]]) -> bool:
     return False
 
 
+def _resolve_in_batch_supersession(memories: list[RetrievedMemory]) -> list[RetrievedMemory]:
+    """Omit in-batch superseded records in favor of their terminal active successor."""
+    if len(memories) <= 1:
+        return memories
+    has_sup = any(
+        getattr(getattr(m, "record", None), "supersedes_id", None) is not None
+        or bool(
+            (getattr(getattr(m, "record", None), "metadata", None) or {}).get("superseded_by_id")
+        )
+        for m in memories
+    )
+    if not has_sup:
+        return memories
+
+    by_id: dict[str, RetrievedMemory] = {
+        str(m.record.id): m for m in memories if getattr(m, "record", None) is not None
+    }
+    edges: dict[str, str] = {}
+    for rid, mem in by_id.items():
+        rec = mem.record
+        meta = getattr(rec, "metadata", None) or {}
+        fwd = meta.get("superseded_by_id")
+        if fwd:
+            fwd_id = str(fwd).strip()
+            if fwd_id != rid and fwd_id in by_id:
+                edges[rid] = fwd_id
+        sup_old = getattr(rec, "supersedes_id", None)
+        if sup_old is not None:
+            old_id = str(sup_old).strip()
+            if old_id != rid and old_id in by_id:
+                edges.setdefault(old_id, rid)
+
+    if not edges:
+        return memories
+
+    superseded_ids: set[str] = set()
+    for old_id in edges:
+        curr = old_id
+        visited: set[str] = {curr}
+        for _ in range(8):
+            nxt = edges.get(curr)
+            if not nxt or nxt in visited:
+                break
+            visited.add(nxt)
+            curr = nxt
+        if curr != old_id and curr in by_id:
+            by_id[curr].relevance_score = max(
+                by_id[curr].relevance_score,
+                round(by_id[old_id].relevance_score * 0.98, 4),
+            )
+            superseded_ids.add(old_id)
+
+    if not superseded_ids:
+        return memories
+    return [
+        m
+        for m in memories
+        if getattr(m, "record", None) is None or str(m.record.id) not in superseded_ids
+    ]
+
+
 class MemoryPacketBuilder:
     """Builds structured memory packets from retrieved memories."""
 
@@ -669,6 +730,7 @@ class MemoryPacketBuilder:
                 else:
                     active_memories.append(mem)
             memories = active_memories
+        memories = _resolve_in_batch_supersession(memories)
         for mem in memories:
             rec = getattr(mem, "record", None)
             if rec is not None:

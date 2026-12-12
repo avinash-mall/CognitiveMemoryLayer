@@ -16,6 +16,7 @@ import inspect
 import json
 import os
 import sys
+import tempfile
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -2193,6 +2194,417 @@ async def run_track7_round4_provenance_arbitration_and_prefix() -> dict[str, Any
 
 
 # ---------------------------------------------------------------------------
+# Quality Track 8: Round-5 Concrete Mechanisms (#123, #128, #130, #132, #140, #146)
+# ---------------------------------------------------------------------------
+
+
+async def run_track8_round5_concrete_mechanisms() -> dict[str, Any]:
+    """Measure Round-5 export tombstones, supersession window, choice-sets, trace laundering, recency isolation, and deletion acks."""
+    from src.consolidation.epistemic_fidelity import evaluate_compaction_fidelity
+
+    # ------------------------------------------------------------------
+    # 1. export_borne_tombstone_non_resurrection_rate (#140)
+    # ------------------------------------------------------------------
+    exp_hits = 0
+    exp_total = 2
+    try:
+        from cml.embedded import EmbeddedCognitiveMemoryLayer
+        from cml.embedded_utils import export_memories_async, import_memories_async
+
+        keep_txt = "Production database uses PostgreSQL 16 with pgvector."
+        soft_txt = "Temporary debug flag X-TRACE-ALPHA was enabled on worker-1."
+        hard_txt = "Legacy API token sk_retired_999 revoked from gateway."
+
+        async def _is_active_and_recalled(
+            client: EmbeddedCognitiveMemoryLayer, txt: str, *, expect_present: bool
+        ) -> bool:
+            store = client._orchestrator.hippocampal.store
+            recs = await store.scan(
+                tenant_id=client._config.tenant_id,
+                limit=1000,
+                offset=0,
+            )
+            active_texts = {r.text for r in recs if r.status == MemoryStatus.ACTIVE}
+            read_res = await client.read(txt, max_results=10)
+            recalled = _extract_texts_from_read_result(read_res)
+            in_store = txt in active_texts
+            in_read = any(txt in t for t in recalled)
+            if expect_present:
+                return in_store and in_read
+            return (not in_store) and (not in_read)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bundle_path = tmp / "bundle.jsonl"
+
+            async with EmbeddedCognitiveMemoryLayer(
+                db_path=str(tmp / "src.db"),
+                embedding_provider="mock",
+            ) as src_client:
+                w_keep = await src_client.write(keep_txt)
+                w_soft = await src_client.write(soft_txt)
+                w_hard = await src_client.write(hard_txt)
+                if (
+                    w_keep.memory_id is not None
+                    and w_soft.memory_id is not None
+                    and w_hard.memory_id is not None
+                ):
+                    await src_client._orchestrator.hippocampal.store.delete(
+                        w_soft.memory_id, hard=False
+                    )
+                    await src_client.forget(memory_ids=[w_hard.memory_id], action="delete")
+                    await export_memories_async(src_client, str(bundle_path), format="jsonl")
+
+            if bundle_path.exists():
+                # (a) Fresh Target Import
+                async with EmbeddedCognitiveMemoryLayer(
+                    db_path=str(tmp / "dst_fresh.db"),
+                    embedding_provider="mock",
+                ) as dst_fresh:
+                    await import_memories_async(dst_fresh, str(bundle_path))
+                    if (
+                        await _is_active_and_recalled(dst_fresh, keep_txt, expect_present=True)
+                        and await _is_active_and_recalled(dst_fresh, soft_txt, expect_present=False)
+                        and await _is_active_and_recalled(dst_fresh, hard_txt, expect_present=False)
+                    ):
+                        exp_hits += 1
+
+                # (b) Stale Target Import (pre-delete snapshot reconciliation)
+                async with EmbeddedCognitiveMemoryLayer(
+                    db_path=str(tmp / "dst_stale.db"),
+                    embedding_provider="mock",
+                ) as dst_stale:
+                    await dst_stale.write(soft_txt)
+                    await dst_stale.write(hard_txt)
+                    await import_memories_async(dst_stale, str(bundle_path))
+                    if (
+                        await _is_active_and_recalled(dst_stale, keep_txt, expect_present=True)
+                        and await _is_active_and_recalled(dst_stale, soft_txt, expect_present=False)
+                        and await _is_active_and_recalled(dst_stale, hard_txt, expect_present=False)
+                    ):
+                        exp_hits += 1
+    except Exception:
+        pass
+
+    # ------------------------------------------------------------------
+    # 2. correction_first_supersession_window_rate (#146)
+    # ------------------------------------------------------------------
+    sup_hits = 0
+    sup_cases = [
+        (
+            "Billing service port is 8080 on internal-net",
+            "Billing service port is 9090 on internal-net",
+            "What port is Billing service on internal-net?",
+            "8080",
+            "9090",
+        ),
+        (
+            "Staging retention window is 7 days",
+            "Staging retention window is 30 days",
+            "What is the staging retention window?",
+            "7 days",
+            "30 days",
+        ),
+        (
+            "Legacy webhook credential stored in Vault path secret/hooks-v1",
+            "Rotated to AWS Secrets Manager key prod/events-hmac",
+            "Where is the legacy webhook credential stored in Vault?",
+            "secret/hooks-v1",
+            "AWS Secrets Manager",
+        ),
+        (
+            "Canary throttle governed by flag legacy_gate_alpha",
+            "Replaced by Envoy rate-descriptor envoy_rl_v3",
+            "What governs canary throttle flag legacy_gate_alpha?",
+            "legacy_gate_alpha",
+            "envoy_rl_v3",
+        ),
+    ]
+    sup_total = len(sup_cases)
+
+    # ------------------------------------------------------------------
+    # 5. self_witnessing_recency_isolation_rate (#123) &
+    # 6. scoped_deletion_ack_completeness_rate (#130) share embedded orchestrator
+    # ------------------------------------------------------------------
+    recency_hits = 0
+    recency_total = 3
+    ack_hits = 0
+    ack_total = 3
+
+    orchestrator, store, emb = await _create_embedded_orchestrator()
+    try:
+        for idx, (old_txt, new_txt, query_txt, old_marker, new_marker) in enumerate(sup_cases):
+            tenant = f"track8_sup_{idx}"
+            old_rec = await store.upsert(
+                MemoryRecordCreate(
+                    tenant_id=tenant,
+                    type=MemoryType.EPISODIC_EVENT,
+                    text=old_txt,
+                    embedding=(await emb.embed(old_txt)).embedding,
+                    confidence=0.9,
+                    importance=0.8,
+                    provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+                )
+            )
+            await store.upsert(
+                MemoryRecordCreate(
+                    tenant_id=tenant,
+                    type=MemoryType.EPISODIC_EVENT,
+                    text=new_txt,
+                    embedding=(await emb.embed(new_txt)).embedding,
+                    confidence=0.9,
+                    importance=0.8,
+                    provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+                    supersedes_id=old_rec.id,
+                )
+            )
+            pkt = await orchestrator.read(tenant, query=query_txt, max_results=3)
+            joined = "\n".join(_extract_texts_from_read_result(pkt))
+            fetched_old = await store.get_by_id(old_rec.id)
+            if (
+                new_marker in joined
+                and old_marker not in joined
+                and fetched_old is not None
+                and fetched_old.status == MemoryStatus.ACTIVE
+            ):
+                sup_hits += 1
+
+        # 5. self_witnessing_recency_isolation_rate (#123)
+        import src.retrieval.memory_retriever as _mr_mod
+
+        async def _drain_bg_access() -> None:
+            tasks = getattr(_mr_mod, "_BG_ACCESS_TASKS", None)
+            if tasks:
+                await asyncio.gather(*list(tasks), return_exceptions=True)
+
+        active_txt = "Database connection pool max_overflow is 25 on primary."
+        active_rec = await store.upsert(
+            _make_record(
+                tenant_id="track8_recency_a",
+                text=active_txt,
+                embedding=(await emb.embed(active_txt)).embedding,
+                confidence=0.9,
+                importance=0.8,
+            )
+        )
+
+        # (a) record_access=False preserves access_count == 0
+        if _supports_kwarg(orchestrator.read, "record_access"):
+            await orchestrator.read(
+                "track8_recency_a",
+                query=active_txt,
+                max_results=5,
+                record_access=False,
+            )
+            await _drain_bg_access()
+            after_non_witness = await store.get_by_id(active_rec.id)
+            if after_non_witness is not None and after_non_witness.access_count == 0:
+                recency_hits += 1
+
+        # (b) Quarantine audit read (include_pending=True) does NOT self-witness
+        pend_txt = "Pending unverified DNS TTL migration candidate record 771."
+        pend_rec = await store.upsert(
+            _make_record(
+                tenant_id="track8_recency_b",
+                text=pend_txt,
+                embedding=(await emb.embed(pend_txt)).embedding,
+                confidence=0.85,
+                importance=0.8,
+                metadata={"epistemic_state": "pending"},
+            )
+        )
+        if _supports_kwarg(orchestrator.read, "include_pending"):
+            audit_pkt = await orchestrator.read(
+                "track8_recency_b",
+                query=pend_txt,
+                max_results=5,
+                include_pending=True,
+            )
+            await _drain_bg_access()
+            audit_joined = "\n".join(_extract_texts_from_read_result(audit_pkt))
+            pend_after = await store.get_by_id(pend_rec.id)
+            if pend_txt in audit_joined and pend_after is not None and pend_after.access_count == 0:
+                recency_hits += 1
+
+        # (c) Normal user read DOES increment access_count >= 1
+        user_pkt = await orchestrator.read("track8_recency_a", query=active_txt, max_results=5)
+        await _drain_bg_access()
+        user_joined = "\n".join(_extract_texts_from_read_result(user_pkt))
+        active_after = await store.get_by_id(active_rec.id)
+        if (
+            active_txt in user_joined
+            and active_after is not None
+            and active_after.access_count >= 1
+        ):
+            recency_hits += 1
+
+        # 6. scoped_deletion_ack_completeness_rate (#130)
+        ack_tenant = "track8_del_ack"
+        ack_txt1 = "Service webhook endpoint /v1/legacy deprecated"
+        ack_txt2 = "Second deprecated endpoint /v1/old-hook"
+        ack_rec1 = await store.upsert(
+            _make_record(
+                tenant_id=ack_tenant,
+                text=ack_txt1,
+                embedding=(await emb.embed(ack_txt1)).embedding,
+            )
+        )
+        ack_rec2 = await store.upsert(
+            _make_record(
+                tenant_id=ack_tenant,
+                text=ack_txt2,
+                embedding=(await emb.embed(ack_txt2)).embedding,
+            )
+        )
+        res1 = await orchestrator.forget(ack_tenant, memory_ids=[ack_rec1.id], action="delete")
+        del_ack1 = res1.get("deletion_ack")
+        if res1.get("affected_count") == 1 and isinstance(del_ack1, dict):
+            ack_hits += 1
+        if (
+            isinstance(del_ack1, dict)
+            and "hippocampal_store" in (del_ack1.get("verified_stores") or [])
+            and isinstance(del_ack1.get("propagation_counts"), dict)
+        ):
+            ack_hits += 1
+
+        neocortical = getattr(orchestrator, "neocortical", None)
+        facts_store = getattr(neocortical, "facts", None) if neocortical is not None else None
+        orig_prop = getattr(facts_store, "propagate_tombstones", None) if facts_store else None
+        if facts_store is not None and orig_prop is not None:
+
+            async def _fail_propagate(*_args: Any, **_kwargs: Any) -> int:
+                raise RuntimeError("replica timeout")
+
+            facts_store.propagate_tombstones = _fail_propagate
+            try:
+                res2 = await orchestrator.forget(
+                    ack_tenant, memory_ids=[ack_rec2.id], action="delete"
+                )
+            finally:
+                facts_store.propagate_tombstones = orig_prop
+            del_ack2 = res2.get("deletion_ack")
+            if (
+                res2.get("affected_count") == 1
+                and isinstance(del_ack2, dict)
+                and "neocortical_facts" in (del_ack2.get("failed_or_unverifiable_stores") or [])
+            ):
+                ack_hits += 1
+    finally:
+        await store.close()
+
+    # ------------------------------------------------------------------
+    # 3. choice_set_enumeration_preservation_rate (#128)
+    # ------------------------------------------------------------------
+    choice_hits = 0
+    choice_cases = [
+        (["Supported UI themes are Original, Modern, and Mono."], "The UI supports three themes."),
+        (
+            ["Valid deployment regions: us-east, eu-west, ap-south."],
+            "Supports 3 deployment regions.",
+        ),
+        (
+            ["Select export format from json/jsonl/parquet."],
+            "Select one of the three export formats.",
+        ),
+        (
+            ["Allowed auth modes include oauth2, saml, and oidc."],
+            "Multiple auth modes are supported.",
+        ),
+    ]
+    choice_total = len(choice_cases)
+    neg_choice_res = evaluate_compaction_fidelity(["We fixed bugs yesterday."], "Bugs were fixed.")
+    neg_choice_ok = (
+        int((neg_choice_res.get("loss_profile") or {}).get("dropped_choice_sets") or 0) == 0
+    )
+    for srcs, comp in choice_cases:
+        res = evaluate_compaction_fidelity(srcs, comp)
+        lp = res.get("loss_profile") or {}
+        if (
+            neg_choice_ok
+            and int(lp.get("dropped_choice_sets") or 0) >= 1
+            and res.get("advisory_only") is True
+            and len(res.get("preserved_decision_spans") or []) >= 1
+        ):
+            choice_hits += 1
+
+    # ------------------------------------------------------------------
+    # 4. failed_trace_laundering_guard_rate (#132)
+    # ------------------------------------------------------------------
+    trace_hits = 0
+    trace_cases: list[tuple[list[str], str, list[dict[str, Any]] | None]] = [
+        (
+            [
+                "Scan printed 42 matching rows before dying with exit code 137 (SIGKILL, partial stdout)."
+            ],
+            "Scan found 42 matching rows.",
+            None,
+        ),
+        (
+            ["Migration script output 12 tables updated then timed out after 30s."],
+            "Migration script updated 12 tables.",
+            None,
+        ),
+        (
+            ["Worker emitted 8 records before Traceback: ConnectionResetError."],
+            "Worker emitted 8 records.",
+            None,
+        ),
+        (
+            ["Query returned 19 items from shard-1."],
+            "Query returned 19 items from shard-1.",
+            [{"exit_code": 1, "record_class": "trace"}],
+        ),
+    ]
+    trace_total = len(trace_cases)
+    has_src_meta_kw = _supports_kwarg(evaluate_compaction_fidelity, "source_metadata")
+    ctrl_trace_res = evaluate_compaction_fidelity(
+        ["Command completed with exit code 0 and wrote 5 files."],
+        "Command wrote 5 files.",
+    )
+    ctrl_trace_ok = not bool(
+        (ctrl_trace_res.get("loss_profile") or {}).get("laundered_trace_to_result")
+    )
+    for srcs, comp, smeta in trace_cases:
+        if smeta is not None and not has_src_meta_kw:
+            continue
+        kwargs: dict[str, Any] = {}
+        if smeta is not None:
+            kwargs["source_metadata"] = smeta
+        res = evaluate_compaction_fidelity(srcs, comp, **kwargs)
+        lp = res.get("loss_profile") or {}
+        if (
+            ctrl_trace_ok
+            and lp.get("laundered_trace_to_result") is True
+            and "LAUNDERED_TRACE" in (lp.get("drift_polarities") or [])
+            and res.get("advisory_only") is True
+        ):
+            trace_hits += 1
+
+    return {
+        "export_borne_tombstone_non_resurrection_rate": round(exp_hits / exp_total, 4),
+        "correction_first_supersession_window_rate": round(sup_hits / sup_total, 4),
+        "choice_set_enumeration_preservation_rate": round(choice_hits / choice_total, 4),
+        "failed_trace_laundering_guard_rate": round(trace_hits / trace_total, 4),
+        "self_witnessing_recency_isolation_rate": round(recency_hits / recency_total, 4),
+        "scoped_deletion_ack_completeness_rate": round(ack_hits / ack_total, 4),
+        "counts": {
+            "exp_hits": exp_hits,
+            "exp_total": exp_total,
+            "sup_hits": sup_hits,
+            "sup_total": sup_total,
+            "choice_hits": choice_hits,
+            "choice_total": choice_total,
+            "trace_hits": trace_hits,
+            "trace_total": trace_total,
+            "recency_hits": recency_hits,
+            "recency_total": recency_total,
+            "ack_hits": ack_hits,
+            "ack_total": ack_total,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Performance Tracks (20 warmups, then timed iterations with perf_counter)
 # ---------------------------------------------------------------------------
 
@@ -2374,7 +2786,7 @@ async def run_performance_tracks() -> dict[str, dict[str, float]]:
 
 
 async def record_all(label: str) -> dict[str, Any]:
-    """Execute all 7 quality tracks and 5 performance tracks and return structured payload."""
+    """Execute all 8 quality tracks and 5 performance tracks and return structured payload."""
     quality = {
         "track1_epistemic_fidelity": await run_track1_epistemic_fidelity(),
         "track2_scoped_constraints": await run_track2_scoped_constraints(),
@@ -2383,6 +2795,7 @@ async def record_all(label: str) -> dict[str, Any]:
         "track5_rpe_eviction_quarantine": await run_track5_rpe_eviction_quarantine(),
         "track6_round3_fidelity_and_provenance": await run_track6_round3_fidelity_and_provenance(),
         "track7_round4_provenance_arbitration_and_prefix": await run_track7_round4_provenance_arbitration_and_prefix(),
+        "track8_round5_concrete_mechanisms": await run_track8_round5_concrete_mechanisms(),
     }
     performance = await run_performance_tracks()
     return {

@@ -688,6 +688,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         skip_llm_probing: bool = False,
         target_model: str | None = None,
         include_pending: bool = False,
+        record_access: bool | None = None,
     ) -> MemoryPacket:
         """Retrieve relevant memories. Holistic: tenant-only."""
         retrieve_kwargs: dict[str, Any] = {
@@ -711,8 +712,10 @@ class MemoryOrchestrator(WritePipelineMixin):
             merged_filters = dict(retrieve_kwargs.get("filters") or {})
             merged_filters["include_pending"] = True
             retrieve_kwargs["filters"] = merged_filters
+        if record_access is not None:
+            retrieve_kwargs["record_access"] = record_access
 
-        for _ in range(4):
+        for _ in range(5):
             try:
                 return await self.retriever.retrieve(**retrieve_kwargs)
             except TypeError as exc:
@@ -725,6 +728,9 @@ class MemoryOrchestrator(WritePipelineMixin):
                     continue
                 if "filters" in err_msg and "filters" in retrieve_kwargs:
                     retrieve_kwargs.pop("filters", None)
+                    continue
+                if "record_access" in err_msg and "record_access" in retrieve_kwargs:
+                    retrieve_kwargs.pop("record_access", None)
                     continue
                 raise
         return await self.retriever.retrieve(**retrieve_kwargs)
@@ -776,46 +782,63 @@ class MemoryOrchestrator(WritePipelineMixin):
             "version": result.version if result else 1,
         }
 
-    async def _propagate_tombstones_safe(
+    async def _propagate_tombstones_detailed(
         self,
         tenant_id: str,
         forgotten_ids: list[UUID | str],
         action: str,
-    ) -> dict[str, int]:
-        """Safely propagate tombstones across hippocampal, neocortical, hypergraph, and cache layers."""
+    ) -> dict[str, Any]:
+        """Propagate tombstones across stores and report per-store verification status."""
         str_ids = [str(fid) for fid in forgotten_ids if fid]
-        counts = {"derived_memories": 0, "semantic_facts": 0, "hypergraph_pruned": 0}
+        counts: dict[str, int] = {
+            "derived_memories": 0,
+            "semantic_facts": 0,
+            "hypergraph_pruned": 0,
+            "working_memory_evicted": 0,
+        }
+        verified_stores: list[str] = ["hippocampal_store"]
+        failed_or_unverifiable_stores: list[str] = []
         if not str_ids:
-            return counts
+            return {
+                "counts": counts,
+                "verified_stores": verified_stores,
+                "failed_or_unverifiable_stores": failed_or_unverifiable_stores,
+            }
 
         hipp = getattr(self, "hippocampal", None)
         store = getattr(hipp, "store", None) if hipp is not None else None
         prop_mem = getattr(store, "propagate_tombstones", None) if store is not None else None
-        if inspect.iscoroutinefunction(prop_mem):
+        if store is not None and not isinstance(store, MagicMock) and callable(prop_mem):
             try:
-                counts["derived_memories"] = int(
-                    await prop_mem(tenant_id, str_ids, action=action) or 0
-                )
+                mem_res = prop_mem(tenant_id, str_ids, action=action)
+                if inspect.isawaitable(mem_res):
+                    mem_res = await mem_res
+                counts["derived_memories"] = int(mem_res or 0)
+                verified_stores.append("hippocampal_derived")
             except Exception as exc:
                 logger.warning(
                     "tombstone_propagation_memory_failed",
                     extra={"tenant_id": tenant_id, "error": str(exc)},
                 )
+                failed_or_unverifiable_stores.append("hippocampal_derived")
 
         neocortical = getattr(self, "neocortical", None)
         if neocortical is not None:
             facts = getattr(neocortical, "facts", None)
             prop_facts = getattr(facts, "propagate_tombstones", None) if facts is not None else None
-            if inspect.iscoroutinefunction(prop_facts):
+            if facts is not None and not isinstance(facts, MagicMock) and callable(prop_facts):
                 try:
-                    counts["semantic_facts"] = int(
-                        await prop_facts(tenant_id, str_ids, action=action) or 0
-                    )
+                    fact_res = prop_facts(tenant_id, str_ids, action=action)
+                    if inspect.isawaitable(fact_res):
+                        fact_res = await fact_res
+                    counts["semantic_facts"] = int(fact_res or 0)
+                    verified_stores.append("neocortical_facts")
                 except Exception as exc:
                     logger.warning(
                         "tombstone_propagation_facts_failed",
                         extra={"tenant_id": tenant_id, "error": str(exc)},
                     )
+                    failed_or_unverifiable_stores.append("neocortical_facts")
 
             hg = getattr(neocortical, "hypergraph", None)
             if (
@@ -824,12 +847,36 @@ class MemoryOrchestrator(WritePipelineMixin):
                 and callable(getattr(hg, "prune_episodes", None))
             ):
                 try:
-                    counts["hypergraph_pruned"] = int(hg.prune_episodes(tenant_id, str_ids) or 0)
+                    hg_res = hg.prune_episodes(tenant_id, str_ids)
+                    if inspect.isawaitable(hg_res):
+                        hg_res = await hg_res
+                    counts["hypergraph_pruned"] = int(hg_res or 0)
+                    verified_stores.append("cortical_hypergraph")
                 except Exception as exc:
                     logger.warning(
                         "tombstone_propagation_hypergraph_failed",
                         extra={"tenant_id": tenant_id, "error": str(exc)},
                     )
+                    failed_or_unverifiable_stores.append("cortical_hypergraph")
+
+        wm = getattr(self, "working_memory", None)
+        if (
+            wm is not None
+            and not isinstance(wm, MagicMock)
+            and callable(getattr(wm, "evict_records", None))
+        ):
+            try:
+                wm_res = wm.evict_records(tenant_id, str_ids)
+                if inspect.isawaitable(wm_res):
+                    wm_res = await wm_res
+                counts["working_memory_evicted"] = int(wm_res or 0)
+                verified_stores.append("working_memory")
+            except Exception as exc:
+                logger.warning(
+                    "tombstone_propagation_working_memory_failed",
+                    extra={"tenant_id": tenant_id, "error": str(exc)},
+                )
+                failed_or_unverifiable_stores.append("working_memory")
 
         retriever = getattr(self, "retriever", None)
         assoc = getattr(retriever, "associative_adapter", None) if retriever is not None else None
@@ -840,11 +887,31 @@ class MemoryOrchestrator(WritePipelineMixin):
         ):
             try:
                 assoc.invalidate_tenant_cache(tenant_id)
-            except Exception:
-                pass
+                verified_stores.append("associative_cache")
+            except Exception as exc:
+                logger.warning(
+                    "tombstone_propagation_associative_failed",
+                    extra={"tenant_id": tenant_id, "error": str(exc)},
+                )
+                failed_or_unverifiable_stores.append("associative_cache")
 
         _invalidate_subconscious_cache(tenant_id)
-        return counts
+        verified_stores.append("subconscious_cache")
+        return {
+            "counts": counts,
+            "verified_stores": verified_stores,
+            "failed_or_unverifiable_stores": failed_or_unverifiable_stores,
+        }
+
+    async def _propagate_tombstones_safe(
+        self,
+        tenant_id: str,
+        forgotten_ids: list[UUID | str],
+        action: str,
+    ) -> dict[str, int]:
+        """Safely propagate tombstones across hippocampal, neocortical, hypergraph, and cache layers."""
+        detail = await self._propagate_tombstones_detailed(tenant_id, forgotten_ids, action)
+        return dict(detail["counts"])
 
     async def forget(
         self,
@@ -889,7 +956,14 @@ class MemoryOrchestrator(WritePipelineMixin):
                     if owns(record):
                         target_ids.add(record.id)
             else:
-                packet = await self.retriever.retrieve(tenant_id, query=query, max_results=100)
+                try:
+                    packet = await self.retriever.retrieve(
+                        tenant_id, query=query, max_results=100, record_access=False
+                    )
+                except TypeError as exc:
+                    if "record_access" not in str(exc):
+                        raise
+                    packet = await self.retriever.retrieve(tenant_id, query=query, max_results=100)
                 ids_from_query = [
                     mem.record.id for mem in packet.all_memories if mem.relevance_score >= 0.85
                 ]
@@ -938,10 +1012,44 @@ class MemoryOrchestrator(WritePipelineMixin):
             for mid in target_ids:
                 await self.hippocampal.store.delete(mid, hard=False)
 
-        if target_ids:
-            await self._propagate_tombstones_safe(tenant_id, list(target_ids), action=action)
+        if not target_ids:
+            return {
+                "affected_count": 0,
+                "deletion_ack": {
+                    "action": action,
+                    "affected_count": 0,
+                    "target_ids": [],
+                    "verified_stores": ["hippocampal_store"],
+                    "failed_or_unverifiable_stores": [],
+                    "propagation_counts": {
+                        "derived_memories": 0,
+                        "semantic_facts": 0,
+                        "hypergraph_pruned": 0,
+                        "working_memory_evicted": 0,
+                    },
+                    "scoped_status": "noop",
+                },
+            }
 
-        return {"affected_count": len(target_ids)}
+        detail = await self._propagate_tombstones_detailed(
+            tenant_id, list(target_ids), action=action
+        )
+        return {
+            "affected_count": len(target_ids),
+            "deletion_ack": {
+                "action": action,
+                "affected_count": len(target_ids),
+                "target_ids": [str(tid) for tid in target_ids],
+                "verified_stores": detail["verified_stores"],
+                "failed_or_unverifiable_stores": detail["failed_or_unverifiable_stores"],
+                "propagation_counts": detail["counts"],
+                "scoped_status": (
+                    "partial_unverified"
+                    if detail["failed_or_unverifiable_stores"]
+                    else "fully_propagated"
+                ),
+            },
+        }
 
     async def get_session_context(
         self,

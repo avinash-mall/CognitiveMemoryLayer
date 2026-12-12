@@ -261,9 +261,10 @@ class SQLiteMemoryStore(MemoryStoreBase):
         await self._db.commit()
 
     async def close(self) -> None:
-        if self._db:
-            await self._db.close()
-            self._db = None
+        async with self._lock:
+            if self._db:
+                await self._db.close()
+                self._db = None
 
     def _hash_content(
         self,
@@ -643,6 +644,33 @@ class SQLiteMemoryStore(MemoryStoreBase):
 
             sup_key = str(meta_dict.get("supersession_key") or "").strip()
             caveat_state = str(meta_dict.get("caveat_state") or "").strip().lower()
+            ep_state_low = str(meta_dict.get("epistemic_state") or "").strip().lower()
+            link_committed = False
+            if (
+                not version_conflict
+                and sup_id_str
+                and str(sup_id_str) != str(target_id)
+                and ep_state_low not in {"pending", "unverified", "quarantined"}
+            ):
+                async with self._db.execute(
+                    "SELECT metadata FROM memories WHERE tenant_id = ? AND id = ?",
+                    (record.tenant_id, str(sup_id_str)),
+                ) as cur_parent:
+                    parent_row = await cur_parent.fetchone()
+                if parent_row is not None:
+                    try:
+                        p_meta = json.loads(parent_row[0]) if parent_row[0] else {}
+                    except Exception:
+                        p_meta = {}
+                    if not isinstance(p_meta, dict):
+                        p_meta = {}
+                    p_meta["superseded_by_id"] = str(target_id)
+                    p_meta["superseded_at"] = now.isoformat()
+                    await self._db.execute(
+                        "UPDATE memories SET metadata = ? WHERE id = ?",
+                        (json.dumps(p_meta), str(sup_id_str)),
+                    )
+                    link_committed = True
             if (
                 not version_conflict
                 and sup_key
@@ -661,7 +689,6 @@ class SQLiteMemoryStore(MemoryStoreBase):
                     ),
                 ) as cur_sup:
                     sup_rows = await cur_sup.fetchall()
-                sup_updated = False
                 for old_id, raw_old_meta in sup_rows:
                     try:
                         old_meta = json.loads(raw_old_meta) if raw_old_meta else {}
@@ -680,9 +707,9 @@ class SQLiteMemoryStore(MemoryStoreBase):
                             "UPDATE memories SET status = ?, metadata = ? WHERE id = ?",
                             (MemoryStatus.ARCHIVED.value, json.dumps(old_meta), str(old_id)),
                         )
-                        sup_updated = True
-                if sup_updated:
-                    await self._db.commit()
+                        link_committed = True
+            if link_committed:
+                await self._db.commit()
         out = await self.get_by_id(target_id)
         if out is None:
             raise RuntimeError("upsert failed to return record")
@@ -1121,6 +1148,29 @@ class SQLiteMemoryStore(MemoryStoreBase):
         ) as cur:
             row = await cur.fetchone()
         return int(row[0]) if row else 0
+
+    async def increment_access_counts(
+        self, record_ids: list[UUID], last_accessed_at: datetime | None = None
+    ) -> None:
+        """Atomic batch increment of access_count and last_accessed_at for retrieved records."""
+        if not record_ids:
+            return
+        now_iso = (last_accessed_at or datetime.now(UTC)).isoformat()
+        str_ids = [str(rid) for rid in record_ids if rid is not None]
+        if not str_ids:
+            return
+        async with self._lock:
+            if self._db is None:
+                return
+            for i in range(0, len(str_ids), 500):
+                chunk = str_ids[i : i + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                await self._db.execute(
+                    f"UPDATE memories SET access_count = COALESCE(access_count, 0) + 1, "
+                    f"last_accessed_at = ? WHERE id IN ({placeholders})",
+                    [now_iso, *chunk],
+                )
+            await self._db.commit()
 
     def _row_to_record(self, row: dict[str, Any]) -> MemoryRecord:
         try:

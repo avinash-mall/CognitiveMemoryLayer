@@ -271,6 +271,82 @@ _CONSEQUENCE_COST_RE = re.compile(
     r"corrupt(?:ed|ion)|downtime|incident|rolled\s+back|data\s+loss|\d+-hour)\b",
     re.IGNORECASE,
 )
+_CHOICE_SLASH_RE = re.compile(
+    r"(?<![:/.\w])([A-Za-z0-9_-]{2,24}(?:/[A-Za-z0-9_-]{2,24}){2,})(?![/\w])"
+)
+_CHOICE_COLON_LIST_RE = re.compile(r"\b[A-Za-z0-9 _-]{3,40}:\s*([^.;!?\n]{5,120})")
+_CHOICE_CUE_LIST_RE = re.compile(
+    r"(?=\b(?:are|include|includes|including|either|between|among|from|supports?|"
+    r"allowed|valid|available)\s+([^.;!?\n]{5,120}))",
+    re.IGNORECASE,
+)
+_CHOICE_SPLIT_RE = re.compile(
+    r"\s*,\s*(?:and/or\s+|and\s+|or\s+)?|\s+(?:and/or|and|or)\s+",
+    re.IGNORECASE,
+)
+_CLAUSE_VERB_TOKENS: frozenset[str] = frozenset(
+    {
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "has",
+        "have",
+        "had",
+        "do",
+        "does",
+        "did",
+        "fixed",
+        "updated",
+        "must",
+        "should",
+        "shall",
+        "will",
+        "would",
+        "can",
+        "could",
+        "may",
+        "might",
+    }
+)
+_FAILED_TRACE_RE = re.compile(
+    r"\b(?:(?:exit\s+code|exit\s+status|return\s+code|rc)\s*[=:]?\s*(?!0\b)-?[1-9]\d*|"
+    r"sigkill|sigterm|sigsegv|sigabrt|oom-?killed|"
+    r"timed?\s+out|timeout\s+after|partial\s+stdout|truncated\s+output|"
+    r"dying\s+with|killed\s+before|traceback\s*:|[a-z0-9_]+(?:error|exception))\b",
+    re.IGNORECASE,
+)
+_TARGET_FAILURE_CONTEXT_RE = re.compile(
+    r"\b(?:failed|aborted|partial|incomplete|unverified\s+trace|non-?zero\s+exit)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_choice_items(clause: str) -> list[str]:
+    """Extract >=3 concrete enumerated option items from *clause*, or return empty list."""
+    slash_m = _CHOICE_SLASH_RE.search(clause)
+    if slash_m:
+        items = [x.strip(".,;:)\"' ") for x in slash_m.group(1).split("/") if x.strip()]
+        if len(items) >= 3:
+            return items
+
+    for raw_list in (
+        *(m.group(1).strip() for m in _CHOICE_COLON_LIST_RE.finditer(clause)),
+        *(m.group(1).strip() for m in _CHOICE_CUE_LIST_RE.finditer(clause) if "," in m.group(1)),
+    ):
+        parts = [p.strip(".,;:)\"' ") for p in _CHOICE_SPLIT_RE.split(raw_list)]
+        items = [p for p in parts if p]
+        if (
+            len(items) >= 3
+            and all(1 <= len(it.split()) <= 3 for it in items)
+            and not any(_tokenize(it) & _CLAUSE_VERB_TOKENS for it in items)
+        ):
+            return items
+    return []
+
 
 # Ordered highest-precedence deontic modality first so e.g. "must not" -> prohibition
 _PROHIBITION_RE = re.compile(
@@ -734,6 +810,74 @@ def evaluate_compaction_fidelity(
         and not _CONSEQUENCE_COST_RE.search(tgt_str)
     )
 
+    # Choice-set enumeration preservation (#128)
+    dropped_choice_sets = 0
+    choice_set_spans: list[str] = []
+    choice_sets_preserved: list[dict[str, Any]] = []
+    explicit_resolved = bool(_EXPLICIT_RESOLUTION_RE.search(tgt_str))
+    for src in clean_sources:
+        clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(src) if c.strip()] or [src.strip()]
+        for clause in clauses:
+            opt_items = _extract_choice_items(clause)
+            if len(opt_items) < 3:
+                continue
+            missing_opts = [
+                opt
+                for opt in opt_items
+                if not re.search(
+                    rf"(?<![a-z0-9_-]){re.escape(opt.lower())}(?![a-z0-9_-])", tgt_lower
+                )
+            ]
+            if missing_opts and not explicit_resolved:
+                dropped_choice_sets += 1
+                choice_set_spans.append(clause)
+                choice_sets_preserved.append(
+                    {
+                        "clause": clause,
+                        "options": opt_items,
+                        "missing_options": missing_opts,
+                    }
+                )
+
+    # Typed evidence envelopes / failed-trace laundering guard (#132)
+    src_failed_clauses: list[str] = []
+    for src in clean_sources:
+        matched_in_clause = False
+        for raw_c in _CLAUSE_SPLIT_RE.split(src):
+            cl = raw_c.strip()
+            if cl and _FAILED_TRACE_RE.search(cl):
+                src_failed_clauses.append(cl)
+                matched_in_clause = True
+        if not matched_in_clause and _FAILED_TRACE_RE.search(src):
+            src_failed_clauses.append(src.strip())
+
+    meta_failed_trace = False
+    failed_exit_code: Any = None
+    for sm in source_metadata or []:
+        if not isinstance(sm, dict):
+            continue
+        ec = sm.get("exit_code")
+        if ec is not None:
+            try:
+                if int(ec) != 0:
+                    meta_failed_trace = True
+                    failed_exit_code = ec
+            except (TypeError, ValueError):
+                pass
+        rc = str(sm.get("record_class") or "").strip().lower()
+        outcome_str = str(sm.get("outcome") or sm.get("status") or "").strip().lower()
+        if rc in {"failed_trace", "partial_trace", "aborted_trace"} or (
+            rc == "trace" and outcome_str in {"failed", "error", "timeout", "killed", "partial"}
+        ):
+            meta_failed_trace = True
+
+    target_preserves_failure = bool(
+        _FAILED_TRACE_RE.search(tgt_str) or _TARGET_FAILURE_CONTEXT_RE.search(tgt_str)
+    )
+    laundered_trace_to_result = bool(
+        (src_failed_clauses or meta_failed_trace) and not target_preserves_failure
+    )
+
     advisory_only = (
         dropped_negations > 0
         or dropped_deontic_holds > 0
@@ -751,6 +895,8 @@ def evaluate_compaction_fidelity(
         or dropped_search_radius > 0
         or conflated_parameters > 0
         or cost_stripped
+        or dropped_choice_sets > 0
+        or laundered_trace_to_result
     )
 
     max_src = max(source_confidences) if source_confidences else base_target_confidence
@@ -775,7 +921,9 @@ def evaluate_compaction_fidelity(
         + 0.15 * bool(modality_hardening)
         + 0.12 * bool(dropped_search_radius)
         + 0.12 * bool(conflated_parameters)
-        + 0.10 * bool(cost_stripped),
+        + 0.10 * bool(cost_stripped)
+        + 0.12 * bool(dropped_choice_sets)
+        + 0.18 * bool(laundered_trace_to_result),
     )
     confidence_ceiling = round(
         max(
@@ -795,11 +943,28 @@ def evaluate_compaction_fidelity(
 
     candidates: list[tuple[int, str, str]] = []
     seen_clauses: set[str] = set()
+    if laundered_trace_to_result:
+        added_trace_span = False
+        for span_txt in src_failed_clauses:
+            s_low = span_txt.lower()
+            if s_low not in seen_clauses and s_low not in tgt_lower:
+                seen_clauses.add(s_low)
+                candidates.append((0, span_txt, "failed_trace"))
+                added_trace_span = True
+        if not added_trace_span and meta_failed_trace and clean_sources:
+            synth_span = f"[failed_trace exit_code={failed_exit_code}] {clean_sources[0].strip()}"
+            seen_clauses.add(synth_span.lower())
+            candidates.append((0, synth_span, "failed_trace"))
     for span_txt in scoped_negative_spans:
         s_low = span_txt.lower()
         if s_low not in seen_clauses and s_low not in tgt_lower:
             seen_clauses.add(s_low)
             candidates.append((0, span_txt, "scoped_negative"))
+    for span_txt in choice_set_spans:
+        s_low = span_txt.lower()
+        if s_low not in seen_clauses and s_low not in tgt_lower:
+            seen_clauses.add(s_low)
+            candidates.append((1, span_txt, "choice_set"))
     for span_txt in parameter_value_spans:
         s_low = span_txt.lower()
         if s_low not in seen_clauses and s_low not in tgt_lower:
@@ -883,7 +1048,11 @@ def evaluate_compaction_fidelity(
     total_src_chars = max(1, sum(len(s) for s in clean_sources))
 
     drift_polarities: list[str] = []
-    if (dropped_hedges + dropped_numbers + dropped_negations) > 0 or conflated_parameters > 0:
+    if (
+        (dropped_hedges + dropped_numbers + dropped_negations) > 0
+        or conflated_parameters > 0
+        or dropped_choice_sets > 0
+    ):
         drift_polarities.append("COMPRESSED")
     if conflated_parameters > 0 and "CONFLATED" not in drift_polarities:
         drift_polarities.append("CONFLATED")
@@ -906,6 +1075,8 @@ def evaluate_compaction_fidelity(
     if (dropped_open_questions + dropped_dissent) > 0 or silently_resolved:
         if "RESOLVED_AMBIGUITY" not in drift_polarities:
             drift_polarities.append("RESOLVED_AMBIGUITY")
+    if laundered_trace_to_result and "LAUNDERED_TRACE" not in drift_polarities:
+        drift_polarities.append("LAUNDERED_TRACE")
 
     loss_profile: dict[str, Any] = {
         "dropped_negations": dropped_negations,
@@ -925,6 +1096,8 @@ def evaluate_compaction_fidelity(
         "dropped_search_radius": dropped_search_radius,
         "conflated_parameters": conflated_parameters,
         "cost_stripped": cost_stripped,
+        "dropped_choice_sets": dropped_choice_sets,
+        "laundered_trace_to_result": laundered_trace_to_result,
         "priority_drift": priority_drift,
         "silently_resolved": silently_resolved,
         "drift_polarities": drift_polarities,
@@ -1004,6 +1177,7 @@ def evaluate_compaction_fidelity(
         "conflation_stubs": conflation_stubs,
         "cost_anchors": cost_anchors,
         "cost_stripped": cost_stripped,
+        "choice_sets_preserved": choice_sets_preserved,
     }
     if is_reconstructed_provenance:
         out["provenance_kind"] = "reconstructed"

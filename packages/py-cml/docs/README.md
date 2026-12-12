@@ -5,11 +5,11 @@ Documentation for the Python SDK for the Cognitive Memory Layer.
 ## Contents
 
 - [Getting Started](getting-started.md) - installation, first calls, session usage
-- [API Reference](api-reference.md) - sync/async/embedded client methods, Continuous Subconscious Associative Recall (`generate`, `generate_stream`, `calibrate_intrinsic`, `SubconsciousRecallItem`, `CMLIntrinsicClient` subconscious helpers), 17 dashboard/workbench admin methods, top-level `cml` exports, Round-3 & Round-4 provenance/quarantine/CAS `metadata` keys, and `ReadResponse` models (`completeness_manifest`, `typed_constraints`, `prefix_stability`, `serve_status_marker`)
+- [API Reference](api-reference.md) - sync/async/embedded client methods, Continuous Subconscious Associative Recall (`generate`, `generate_stream`, `calibrate_intrinsic`, `SubconsciousRecallItem`, `CMLIntrinsicClient` subconscious helpers), 17 dashboard/workbench admin methods, top-level `cml` exports, Round-3/Round-4/Round-5 provenance/quarantine/CAS/tombstone-export `metadata` keys, `record_access`, `deletion_ack`, and `ReadResponse` models (`completeness_manifest`, `typed_constraints`, `prefix_stability`, `serve_status_marker`)
 - [Configuration](configuration.md) - env vars, `FEATURES__SUBCONSCIOUS_RECALL_ENABLED`, `SUBCONSCIOUS__*` settings, and `EmbeddedConfig(db_path=..., embedding_provider=...)`
 - [Examples](examples.md) - integration, subconscious `generate` / `generate_stream` / `calibrate_intrinsic`, and embedded examples
 - [Temporal Fidelity](temporal-fidelity.md) - historical timestamp usage
-- [Evaluation Module](evaluation.md) - `cml.eval` APIs, `cml-eval` CLI, v3.4.0 Subconscious Associative Recall real-model A/B results (`40% -> 100%` on 2-hop chains with `qwen4-35b-a3b`, `100%` Recall@5 & `0.249 ms` zero-embedder hidden-state projection on `Qwen/Qwen2.5-0.5B-Instruct`), and `scripts/eval_v33_suggestions_ab.py` Round-3 (`22/22`) & Round-4 (`32/32`) embedded A/B verification
+- [Evaluation Module](evaluation.md) - `cml.eval` APIs, `cml-eval` CLI, v3.4.0 Subconscious Associative Recall real-model A/B results (`40% -> 100%` on 2-hop chains with `qwen4-35b-a3b`, `100%` Recall@5 & `0.249 ms` zero-embedder hidden-state projection on `Qwen/Qwen2.5-0.5B-Instruct`), and `scripts/eval_v33_suggestions_ab.py` Round-3 (`22/22`), Round-4 (`32/32`) & Round-5 (`38/38`) embedded A/B verification
 
 ## Quick links
 

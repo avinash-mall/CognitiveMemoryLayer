@@ -473,6 +473,50 @@ class WorkingMemoryManager:
         scored.sort(key=lambda item: item[1], reverse=True)
         return scored[:top_k]
 
+    async def evict_records(
+        self,
+        tenant_id: str,
+        record_ids: list[str],
+        *,
+        texts: set[str] | None = None,
+    ) -> int:
+        """Evict forgotten/tombstoned records from cached and Redis working-memory states."""
+        id_set = {str(rid) for rid in (record_ids or []) if rid}
+        norm_texts = {str(t).strip().lower() for t in (texts or set()) if str(t).strip()}
+        if not id_set and not norm_texts:
+            return 0
+
+        tenant_states = await self._get_tenant_states(tenant_id)
+        l1_states = self._states.values_by_prefix(f"{tenant_id}:")
+        seen_ids: set[int] = set()
+        all_states: list[WorkingMemoryState] = []
+        for st in [*tenant_states, *l1_states]:
+            oid = id(st)
+            if oid not in seen_ids:
+                seen_ids.add(oid)
+                all_states.append(st)
+
+        evicted = 0
+        for st in all_states:
+            kept: list[SemanticChunk] = []
+            removed = 0
+            for chunk in st.chunks:
+                ch_id = str(getattr(chunk, "id", "") or "")
+                ch_meta = getattr(chunk, "metadata", None) or {}
+                ch_rec_id = str(ch_meta.get("record_id") or "")
+                ch_txt = str(getattr(chunk, "text", "") or "").strip().lower()
+                if (id_set and (ch_id in id_set or ch_rec_id in id_set)) or (
+                    norm_texts and ch_txt in norm_texts
+                ):
+                    removed += 1
+                else:
+                    kept.append(chunk)
+            if removed > 0:
+                st.chunks = kept
+                evicted += removed
+                await self._persist_state(tenant_id, st.user_id, st)
+        return evicted
+
     async def clear_scope(self, tenant_id: str, scope_id: str) -> None:
         """Clear working memory for a single scope in both L1 cache and Redis."""
         self._states.delete(self._get_key(tenant_id, scope_id))

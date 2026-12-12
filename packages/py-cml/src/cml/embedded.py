@@ -489,6 +489,7 @@ class EmbeddedCognitiveMemoryLayer:
         fast_mode: bool = False,
         target_model: str | None = None,
         include_pending: bool = False,
+        record_access: bool | None = None,
     ) -> ReadResponse:
         """Retrieve memories by query."""
         self._ensure_initialized()
@@ -515,6 +516,8 @@ class EmbeddedCognitiveMemoryLayer:
             read_kwargs["target_model"] = target_model
         if include_pending:
             read_kwargs["include_pending"] = True
+        if record_access is not None:
+            read_kwargs["record_access"] = record_access
         try:
             packet = await self._orchestrator.read(**read_kwargs)
         except TypeError as exc:
@@ -525,6 +528,9 @@ class EmbeddedCognitiveMemoryLayer:
                 popped = True
             if "include_pending" in err_msg and "include_pending" in read_kwargs:
                 read_kwargs.pop("include_pending", None)
+                popped = True
+            if "record_access" in err_msg and "record_access" in read_kwargs:
+                read_kwargs.pop("record_access", None)
                 popped = True
             if popped:
                 packet = await self._orchestrator.read(**read_kwargs)

@@ -29,15 +29,20 @@ _CONTRADICTION_JOURNAL_LOCK = threading.Lock()
 CONTRADICTION_JOURNAL: deque[dict[str, Any]] = deque(maxlen=256)
 _CONTRADICTION_TOTAL_RECORDED: int = 0
 _CONTRADICTION_EVICTED_COUNT: int = 0
+_CONTRADICTION_LAST_EVICTION_TS: str | None = None
 
 
 def clear_contradiction_journal() -> None:
     """Clear the contradiction journal and reset retention counters."""
-    global _CONTRADICTION_TOTAL_RECORDED, _CONTRADICTION_EVICTED_COUNT
+    global \
+        _CONTRADICTION_TOTAL_RECORDED, \
+        _CONTRADICTION_EVICTED_COUNT, \
+        _CONTRADICTION_LAST_EVICTION_TS
     with _CONTRADICTION_JOURNAL_LOCK:
         CONTRADICTION_JOURNAL.clear()
         _CONTRADICTION_TOTAL_RECORDED = 0
         _CONTRADICTION_EVICTED_COUNT = 0
+        _CONTRADICTION_LAST_EVICTION_TS = None
 
 
 def _parse_utc_datetime(val: datetime | str | None) -> datetime | None:
@@ -63,9 +68,13 @@ def record_contradiction(
     memory_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Append a bounded, zero-IO contradiction entry to the in-memory journal."""
-    global _CONTRADICTION_TOTAL_RECORDED, _CONTRADICTION_EVICTED_COUNT
-    entry = {
-        "timestamp": datetime.now(UTC).isoformat(),
+    global \
+        _CONTRADICTION_TOTAL_RECORDED, \
+        _CONTRADICTION_EVICTED_COUNT, \
+        _CONTRADICTION_LAST_EVICTION_TS
+    now_iso = datetime.now(UTC).isoformat()
+    entry: dict[str, Any] = {
+        "timestamp": now_iso,
         "tenant_id": tenant_id or "",
         "query": (query or "")[:200],
         "conflict_type": conflict_type,
@@ -78,11 +87,13 @@ def record_contradiction(
         ):
             _CONTRADICTION_TOTAL_RECORDED = 0
             _CONTRADICTION_EVICTED_COUNT = 0
+            _CONTRADICTION_LAST_EVICTION_TS = None
         if (
             CONTRADICTION_JOURNAL.maxlen is not None
             and len(CONTRADICTION_JOURNAL) >= CONTRADICTION_JOURNAL.maxlen
         ):
             _CONTRADICTION_EVICTED_COUNT += 1
+            _CONTRADICTION_LAST_EVICTION_TS = now_iso
         _CONTRADICTION_TOTAL_RECORDED += 1
         CONTRADICTION_JOURNAL.append(entry)
     return entry
@@ -111,6 +122,9 @@ def get_contradiction_journal_coverage(
     with _CONTRADICTION_JOURNAL_LOCK:
         items = list(CONTRADICTION_JOURNAL)
         evicted = _CONTRADICTION_EVICTED_COUNT if items else 0
+        last_eviction_ts = (
+            _CONTRADICTION_LAST_EVICTION_TS if items and _CONTRADICTION_EVICTED_COUNT > 0 else None
+        )
         capacity = CONTRADICTION_JOURNAL.maxlen
 
     earliest_retained_ts: str | None = items[0]["timestamp"] if items else None
@@ -142,6 +156,7 @@ def get_contradiction_journal_coverage(
         "retained_total": len(items),
         "capacity": capacity,
         "evicted_count": evicted,
+        "last_eviction_ts": last_eviction_ts,
         "earliest_retained_ts": earliest_retained_ts,
         "window_start": window_start_iso,
         "coverage": coverage,

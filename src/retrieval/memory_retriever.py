@@ -6,7 +6,7 @@ import inspect
 import re
 from datetime import UTC, datetime
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from ..core.config import get_settings
 from ..core.schemas import MemoryPacket, RetrievedMemory
@@ -464,6 +464,139 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         query_embedding = emb_result.embedding if plan.steps else None
         return plan, query_embedding
 
+    async def _resolve_supersession_window(
+        self,
+        candidates: list[RetrievedMemory],
+        *,
+        include_pending: bool,
+    ) -> list[RetrievedMemory]:
+        """Resolve backward supersedes_id and forward superseded_by_id links in retrieval window."""
+        if not candidates:
+            return candidates
+        has_supersession = any(
+            getattr(getattr(c, "record", None), "supersedes_id", None) is not None
+            or bool(
+                (getattr(getattr(c, "record", None), "metadata", None) or {}).get(
+                    "superseded_by_id"
+                )
+            )
+            for c in candidates
+        )
+        if not has_supersession:
+            return candidates
+
+        working_list = list(candidates)
+        by_id: dict[str, RetrievedMemory] = {
+            str(c.record.id): c for c in working_list if getattr(c, "record", None) is not None
+        }
+
+        store = getattr(self.retriever.hippocampal, "store", None)
+        if store is not None and hasattr(store, "get_by_ids_batch"):
+            frontier = list(working_list)
+            for _ in range(4):
+                missing_ids: list[UUID] = []
+                seen_missing: set[str] = set()
+                for c in frontier:
+                    rec = getattr(c, "record", None)
+                    if rec is None:
+                        continue
+                    sid = (getattr(rec, "metadata", None) or {}).get("superseded_by_id")
+                    if not sid:
+                        continue
+                    sid_str = str(sid).strip()
+                    if sid_str and sid_str not in by_id and sid_str not in seen_missing:
+                        try:
+                            missing_ids.append(UUID(sid_str))
+                            seen_missing.add(sid_str)
+                        except ValueError:
+                            pass
+                if not missing_ids:
+                    break
+                try:
+                    fetched = await store.get_by_ids_batch(missing_ids)
+                except Exception:
+                    break
+                next_frontier: list[RetrievedMemory] = []
+                for rec in fetched or ():
+                    raw_st = getattr(rec, "status", None)
+                    st_val = str(getattr(raw_st, "value", raw_st) or "").strip().lower()
+                    if st_val != "active":
+                        continue
+                    wrapped = RetrievedMemory(
+                        record=rec,
+                        relevance_score=0.0,
+                        retrieval_source="supersession_replacement",
+                    )
+                    if _is_hidden_tombstone(wrapped):
+                        continue
+                    if not include_pending and _is_quarantined(wrapped):
+                        continue
+                    rid = str(rec.id)
+                    if rid not in by_id:
+                        by_id[rid] = wrapped
+                        working_list.append(wrapped)
+                        next_frontier.append(wrapped)
+                frontier = next_frontier
+                if not frontier:
+                    break
+
+        def _is_eligible_successor(m: RetrievedMemory) -> bool:
+            return (not _is_hidden_tombstone(m)) and (include_pending or not _is_quarantined(m))
+
+        edges: dict[str, str] = {}
+        for rid, cand in by_id.items():
+            rec = getattr(cand, "record", None)
+            if rec is None:
+                continue
+            meta = getattr(rec, "metadata", None) or {}
+            fwd = meta.get("superseded_by_id")
+            if fwd:
+                fwd_id = str(fwd).strip()
+                if fwd_id != rid and fwd_id in by_id and _is_eligible_successor(by_id[fwd_id]):
+                    edges[rid] = fwd_id
+            sup_old = getattr(rec, "supersedes_id", None)
+            if sup_old is not None:
+                old_id = str(sup_old).strip()
+                if old_id != rid and old_id in by_id and _is_eligible_successor(cand):
+                    edges.setdefault(old_id, rid)
+
+        if not edges:
+            return working_list
+
+        for old_id in list(edges.keys()):
+            curr = old_id
+            visited: set[str] = {curr}
+            for _ in range(8):
+                nxt = edges.get(curr)
+                if not nxt or nxt in visited:
+                    break
+                visited.add(nxt)
+                curr = nxt
+            term_id = curr
+            if term_id == old_id or term_id not in by_id or old_id not in by_id:
+                continue
+
+            old_cand = by_id[old_id]
+            term_cand = by_id[term_id]
+            inherited = round(old_cand.relevance_score * 0.98, 4)
+            if old_cand.relevance_score >= 0.55:
+                inherited = max(inherited, 0.62)
+            term_cand.relevance_score = max(term_cand.relevance_score, inherited)
+
+            term_meta = dict(getattr(term_cand.record, "metadata", None) or {})
+            term_meta["_supersession_floor"] = max(
+                float(term_meta.get("_supersession_floor") or 0.0), inherited
+            )
+            term_meta["supersedes_resolved_from"] = old_id
+            term_cand.record.metadata = term_meta
+
+            old_meta = dict(getattr(old_cand.record, "metadata", None) or {})
+            old_meta["tombstone_hidden"] = True
+            old_meta["superseded_in_window_by"] = term_id
+            old_cand.record.metadata = old_meta
+
+        return working_list
+
     async def retrieve(
         self,
         tenant_id: str,
@@ -482,6 +615,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         skip_llm_probing: bool = False,
         target_model: str | None = None,
         include_pending: bool = False,
+        record_access: bool | None = None,
         filters: dict[str, Any] | None = None,
     ) -> MemoryPacket:
         """Retrieve relevant memories across all Whole-Brain pathways. Holistic: tenant-only."""
@@ -490,6 +624,17 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             bool(clean_filters.pop("include_pending", False)) if clean_filters else False
         )
         effective_include_pending = bool(include_pending or include_from_filters)
+        raw_rec_access = clean_filters.pop("record_access", None) if clean_filters else None
+        effective_record_access = (
+            record_access
+            if record_access is not None
+            else (bool(raw_rec_access) if raw_rec_access is not None else None)
+        )
+        should_record_access = (
+            bool(effective_record_access)
+            if effective_record_access is not None
+            else (not effective_include_pending)
+        )
         settings = get_settings()
         wm_exec_slice: dict[str, Any] = {}
         conditioned_query = query
@@ -1023,6 +1168,10 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     filtered_time.append(r)
                 raw_results = filtered_time
 
+            raw_results = await self._resolve_supersession_window(
+                raw_results, include_pending=effective_include_pending
+            )
+
             # Pre-resolution quarantine & tombstone filter: exclude tombstones and
             # pending / unverified / quarantined traces before reranking, sufficiency,
             # and packet building.
@@ -1082,6 +1231,38 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 wide_reranked = await self.reranker.rerank(
                     raw_results, query, max_results=wide_cap, ce_temperature=ce_temperature
                 )
+
+            if any(
+                (getattr(getattr(m, "record", None), "metadata", None) or {}).get(
+                    "_supersession_floor"
+                )
+                is not None
+                for m in raw_results
+            ):
+                wide_ids = {
+                    str(m.record.id)
+                    for m in wide_reranked
+                    if getattr(m, "record", None) is not None
+                }
+                for m in raw_results:
+                    rec = getattr(m, "record", None)
+                    if rec is None:
+                        continue
+                    floor_val = (getattr(rec, "metadata", None) or {}).get("_supersession_floor")
+                    if floor_val is not None:
+                        m.relevance_score = max(m.relevance_score, float(floor_val))
+                        if str(rec.id) not in wide_ids:
+                            wide_reranked.append(m)
+                            wide_ids.add(str(rec.id))
+                for m in wide_reranked:
+                    rec = getattr(m, "record", None)
+                    if rec is not None:
+                        floor_val = (getattr(rec, "metadata", None) or {}).get(
+                            "_supersession_floor"
+                        )
+                        if floor_val is not None:
+                            m.relevance_score = max(m.relevance_score, float(floor_val))
+                wide_reranked.sort(key=lambda m: getattr(m, "relevance_score", 0.0), reverse=True)
 
             def _is_chapter_gist_mem(m: RetrievedMemory) -> bool:
                 rmeta = m.record.metadata or {}
@@ -1546,7 +1727,8 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     pass
 
             sufficiency = assess_sufficiency(reranked)
-            _schedule_access_count_update(self.retriever.hippocampal, reranked)
+            if should_record_access:
+                _schedule_access_count_update(self.retriever.hippocampal, reranked)
             if return_packet:
                 build_kwargs: dict[str, Any] = {}
                 if llm_grounding_info:

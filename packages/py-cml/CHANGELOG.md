@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Round-5 Concrete Mechanisms: Portable Tombstones, Supersession Window, Recency Isolation & Scoped Deletion Acks (`2026-12-12`, 57 graduated OpenClaw suggestions across Rounds 1–5)**:
+  - **2-Pass Export/Import Tombstone Reconciliation (`cml.embedded_utils`, `cml.storage.sqlite_store`):** `export_memories_async()` emits soft-deleted items and zero-plaintext hard-delete tombstones (`_record_kind="tombstone"`, `content_hash`) across `jsonl`/`json` bundles, and `import_memories_async()` applies Pass-1 tombstones against stale targets (episodic store, semantic facts, and `WorkingMemoryManager`) before Pass-2 active imports so deleted memories never resurrect.
+  - **Correction-First Supersession Retrieval Window (`cml.storage.sqlite_store`, `src/retrieval/memory_retriever.py`, `src/retrieval/packet_builder.py`):** `SQLiteMemoryStore.upsert()` links `superseded_by_id` / `superseded_at` on active parents (non-quarantined children only), while `MemoryRetriever` follows multi-hop `superseded_by_id` chains with inherited score floors and `_resolve_in_batch_supersession()` serves terminal replacements without breaking `completeness_manifest` conservation.
+  - **Self-Witnessing Recency Isolation & Atomic Access Counts (`cml.embedded`, `cml.storage.sqlite_store`, `src/retrieval/memory_retriever.py`, `src/memory/orchestrator.py`):** Added `record_access: bool | None = None` to `EmbeddedCognitiveMemoryLayer.read()` / `MemoryOrchestrator.read()`, prevented self-witnessing on `include_pending=True` audit reads, and added atomic batch `SQLiteMemoryStore.increment_access_counts()`.
+  - **Choice-Set, Failed-Trace & Scoped Deletion Ack Parity (`src/`):** Added `dropped_choice_sets` and `laundered_trace_to_result` (`LAUNDERED_TRACE`) compaction guards, `get_contradiction_journal_coverage()["last_eviction_ts"]`, `WorkingMemoryManager.evict_records()`, and structured `forget()["deletion_ack"]` (`verified_stores`, `failed_or_unverifiable_stores`, `scoped_status`), achieving **`38 / 38` (`1.0000`)** across `Tracks 1–8` (`evaluation/results/v33_round5_2026-12-12_ab_summary.json`).
+
 ## [3.4.0] - 2026-12-12
 
 ### Added

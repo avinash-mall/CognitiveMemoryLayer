@@ -135,6 +135,36 @@ class PostgresMemoryStore(MemoryStoreBase):
                 old_model.status = MemoryStatus.ARCHIVED.value
                 old_model.meta = old_meta
 
+    async def _link_superseded_parent(
+        self,
+        session: Any,
+        *,
+        tenant_id: str,
+        parent_id: Any,
+        target_id: UUID,
+        meta_dict: dict[str, Any],
+        now_iso: str,
+    ) -> None:
+        if not parent_id or str(parent_id) == str(target_id):
+            return
+        ep_state_low = str(meta_dict.get("epistemic_state") or "").strip().lower()
+        if ep_state_low in {"pending", "unverified", "quarantined"}:
+            return
+        res = await session.execute(
+            select(MemoryRecordModel).where(
+                and_(
+                    MemoryRecordModel.tenant_id == tenant_id,
+                    MemoryRecordModel.id == parent_id,
+                )
+            )
+        )
+        parent = res.scalar_one_or_none()
+        if parent is not None:
+            p_meta = dict(parent.meta or {})
+            p_meta["superseded_by_id"] = str(target_id)
+            p_meta["superseded_at"] = now_iso
+            parent.meta = p_meta
+
     async def upsert(self, record: MemoryRecordCreate) -> MemoryRecord:
         meta_dict = normalize_write_provenance_metadata(dict(record.metadata or {}))
         write_intent = (
@@ -403,6 +433,15 @@ class PostgresMemoryStore(MemoryStoreBase):
                 content_hash=insert_hash,
             )
             session.add(model)
+            if not version_conflict and eff_supersedes_id is not None:
+                await self._link_superseded_parent(
+                    session,
+                    tenant_id=record.tenant_id,
+                    parent_id=eff_supersedes_id,
+                    target_id=new_id,
+                    meta_dict=meta_dict,
+                    now_iso=datetime.now(UTC).isoformat(),
+                )
             if not version_conflict and "supersession_key" in meta_dict:
                 await self._supersede_caveats(
                     session,
