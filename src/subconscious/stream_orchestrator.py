@@ -1024,7 +1024,9 @@ class SubconsciousStreamOrchestrator:
             while remaining_tokens > 0:
                 payload: dict[str, Any] = {}
                 if isinstance(extra_body, dict):
-                    payload.update(extra_body)
+                    for k, v in extra_body.items():
+                        if k not in ("reasoning", "chat_template_kwargs"):
+                            payload[k] = v
                 payload.update(
                     {
                         "model": model_name,
@@ -1263,7 +1265,9 @@ class SubconsciousStreamOrchestrator:
                     headers["Authorization"] = f"Bearer {api_key}"
                 payload: dict[str, Any] = {}
                 if isinstance(extra_body, dict):
-                    payload.update(extra_body)
+                    for k, v in extra_body.items():
+                        if k not in ("reasoning", "chat_template_kwargs"):
+                            payload[k] = v
                 payload.update(
                     {
                         "model": model_name,

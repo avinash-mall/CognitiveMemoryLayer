@@ -23,6 +23,7 @@ from cml.models import (
     SessionContextResponse,
     SessionResponse,
     StatsResponse,
+    SteeringVerificationResponse,
     SubconsciousRecallItem,
     TurnResponse,
     UpdateResponse,
@@ -1479,3 +1480,58 @@ class EmbeddedCognitiveMemoryLayer:
             reverse_projector_calibrated=reverse_calibrated,
             calibration_samples_used=samples_used,
         )
+
+    async def verify_steering(
+        self,
+        prompt: str,
+        *,
+        query: str | None = None,
+        target_model: str | None = None,
+        provider: Literal[
+            "auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"
+        ] = "auto",
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        namespace: str | None = None,
+        session_id: str | None = None,
+        expected_anchors: list[str] | None = None,
+        max_results: int = 2,
+        max_new_tokens: int = 512,
+        include_sham_control: bool = True,
+        sham_cue_text: str = (
+            "Office plants in Building C are watered every alternate Wednesday morning."
+        ),
+        zero_prompt_ablation: bool = True,
+        top_k_logits: int = 10,
+        fast_mode: bool = True,
+    ) -> SteeringVerificationResponse:
+        """Verify causal ActiveCML steering across baseline, steered, and optional sham arms."""
+        self._ensure_initialized()
+        from src.subconscious.diagnostics import SteeringDiagnosticVerifier
+
+        effective_model = target_model or self._config.llm.model or "default"
+        verifier = SteeringDiagnosticVerifier(
+            self._orchestrator,
+            runtime=_resolve_optional_intrinsic_runtime(),
+        )
+        res = await verifier.verify(
+            tenant_id=self._config.tenant_id,
+            prompt=prompt,
+            query=query,
+            target_model=effective_model,
+            provider=provider,
+            system_prompt=system_prompt,
+            namespace=namespace,
+            session_id=session_id,
+            expected_anchors=list(expected_anchors or []),
+            max_results=max_results,
+            max_new_tokens=max_new_tokens,
+            include_sham_control=include_sham_control,
+            sham_cue_text=sham_cue_text,
+            zero_prompt_ablation=zero_prompt_ablation,
+            top_k_logits=top_k_logits,
+            fast_mode=fast_mode,
+            llm_base_url=self._config.llm.base_url,
+            llm_api_key=self._config.llm.api_key,
+            extra_body=self._config.llm.extra_body,
+        )
+        return SteeringVerificationResponse.model_validate(res)

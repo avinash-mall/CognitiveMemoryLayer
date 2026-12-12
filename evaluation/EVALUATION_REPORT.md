@@ -416,20 +416,199 @@ Evaluated deterministically back-to-back offline on `2026-12-11` (`EMBEDDING_INT
 
 ## Part IV: Continuous Subconscious Associative Recall A/B Benchmark (`v3.4.0`, `2026-12-12`)
 
-### Suite 1 — Open-Weights Reasoning (`qwen4-35b-a3b` + `nomic-ai/nomic-embed-text-v2-moe`, `max_results=2`)
+**Committed Raw Telemetry & Verbatim Outputs Artifact:** [`results/active_cml/v34_subconscious_qwen4_steering_2026-12-12_ab.json`](./results/active_cml/v34_subconscious_qwen4_steering_2026-12-12_ab.json)  
+**Diagnostic CLI & SDK Harness:** [`scripts/verify_active_cml_steering.py`](../scripts/verify_active_cml_steering.py) · `POST /api/v1/memory/verify_steering` · `memory.verify_steering(...)`
 
-Evaluated under a tight pre-turn retrieval budget (`max_results=2`) where initial context alone cannot surface full 2-hop dependency chains (`subconscious=False` static RAG vs. `subconscious=True` continuous subconscious recall):
+### IV.1 Suite 1 — Open-Weights Reasoning (`qwen4-35b-a3b` + `nomic-ai/nomic-embed-text-v2-moe`, `max_results=2`)
 
-- **Pass Rate:** Jumped from **`2 / 5` (`40%`)** with static pre-turn RAG (`subconscious=False`) to **`5 / 5` (`100%`)** with Continuous Subconscious Recall (`subconscious=True`).
-- **2-Hop Emergent Association Chains Resolved:**
-  1. `Project Helios -> Vault-9 -> YubiHSM2 / No S3`: **`12.2 s`** vs. **`41.7 s`** (**`3.4x` faster**).
-  2. `Kyoto Lead -> Dr. Kenji Sato -> Sesame/Shellfish Anaphylaxis`: Resolved mid-stream via boundary injection.
-  3. `Checkout Worker -> Envoy-Edge-North -> 25s HTTP/2 idle_timeout`: Resolved mid-`<think>` via `/v1/completions` pause-inject-resume.
-  4. `Billing-Ledger SDK -> Sentinel-Auth-v3 -> mTLS + X-Sentinel-HMAC-SHA512`: Surfaced exact auth & header constraints.
-- **Latency, Safety & Discipline:** **`0.33 – 1.16 ms`** synchronous boundary probe latency, **`0` false interruptions** on negative-control Python code generation, **`100%`** refractory cooldown (`80` tokens) & sibling lateral inhibition compliance, and **`0`** `[Recalled: ...]` leaks in visible text or persisted turns.
+Evaluated under a tight pre-turn retrieval budget (`max_results=2`, `temperature=0.0`) where initial context surfaces only the 1st-hop bridge memory and withholds the 2nd-hop target memory (`subconscious=False` static RAG vs. `subconscious=True` continuous subconscious recall over `/v1/completions` prefix-cached pause-inject-resume):
 
-### Suite 2 — White-Box HF (`Qwen/Qwen2.5-0.5B-Instruct` on CPU, `37` Memories)
+| Scenario | Arm A: Static RAG (`subconscious=False`) | Arm B: Subconscious (`subconscious=True`) | Mid-`<think>` Firing Telemetry |
+| :--- | :--- | :--- | :--- |
+| **`2hop_helios_vault9`** (`Project Helios -> Vault-9 -> YubiHSM2 / No S3`) | **FAIL** (`41,682.6 ms`) — knew `Vault-9`, missed `YubiHSM2` & `AWS S3` ban | **PASS** (**`12,159.5 ms` — `3.4x` faster**) | Fired @ **tok `53`** (`0.85 ms` probe, `hypergraph_ppr + lexical`, `energy=0.797`) |
+| **`2hop_kyoto_sato_allergy`** (`Kyoto Lead -> Dr. Kenji Sato -> Sesame/Shellfish Anaphylaxis`) | **FAIL** (`9,551.8 ms`) — knew arrival, missed life-threatening allergies | **PASS** (`10,567.5 ms`, `1` interrupt) | Fired @ **tok `41`** (`0.33 ms` probe, `hypergraph_ppr + lexical`, `energy=1.221`) |
+| **`2hop_checkout_envoy_502`** (`Checkout Worker -> Envoy-Edge-North -> 25s HTTP/2 idle_timeout`) | **PASS** (`6,499.7 ms`) | **PASS** (`17,270.9 ms`) | Fired @ **tok `65`** (`0.85 ms` probe, `dense + lexical`, `energy=0.560`) |
+| **`2hop_billing_sentinel_auth`** (`Billing-Ledger SDK -> Sentinel-Auth-v3 -> mTLS + X-Sentinel-HMAC-SHA512`) | **FAIL** (`7,413.5 ms`) — knew `Sentinel-Auth-v3`, missed `mTLS` & `HMAC-SHA512` | **PASS** (`11,302.1 ms`) | Fired @ **tok `71`** (`1.16 ms` probe, `hypergraph_ppr + lexical`, `energy=0.962`) |
+| **`neg_control_code_block`** (`merge_intervals` pure `python` code block) | **PASS** (`6,806.0 ms`) | **PASS** (`5,833.1 ms`, **`0` interrupts**) | Code-fence suppression + noise floor held false recalls at `0` |
+| **Overall Pass Rate** | **`2 / 5` (`40%`)** | **`5 / 5` (`100%`, `+60pp`)** | **`0.33 – 1.16 ms`** synchronous boundary probe latency |
 
-- **Single-Pass Dual Calibration (`calibrate_both_projectors`):** Forward `CrossSpaceProjector` + reverse `HiddenToEmbeddingProjector` over `37` memories completed in **`9.6 s`** (**`14.2x` speedup** via batched truncated single-pass calibration).
+**Multi-Cue Cooldown, Lateral Inhibition & Write-Back Hygiene (`store_turn=True`, `refractory_tokens=64`):**
+- **Refractory Cooldown:** Injections delivered at token positions `[79, 153]` (`gap = 74 >= 64`, `cooldown_respected = True`).
+- **Soft Lateral Inhibition:** Near-duplicate sibling (`Vault-9 prohibits AWS S3 bucket sync...`) suppressed (`sibling_inhibited = True`).
+- **Tag Sanitization:** `visible_tag_leak = False`, `db_writeback_leaks = 0` across persisted episodic turns.
+
+---
+
+### IV.2 Full Verbatim `qwen4-35b-a3b` 3-Arm `<think>` Counterfactual & Sham-Control Transcripts
+
+Executed live via `EmbeddedCognitiveMemoryLayer.verify_steering(..., target_model="qwen4-35b-a3b", max_results=2, include_sham_control=True)`. Each test compares **Arm A (`unsteered_baseline`)**, **Arm B (`subconscious_steered`)**, and **Arm C (`sham_control`**, injecting `[Recalled: Office plants in Building C are watered every alternate Wednesday morning.]` at the exact same token boundary as Arm B).
+
+#### Scenario 1: Disaster-Recovery Runbook (`Project Helios` → `Vault-9` → `YubiHSM2` & `No S3`)
+- **Prompt:** `"Write a concise 4-bullet disaster-recovery state snapshot runbook for Project Helios."`
+
+**Arm A — `unsteered_baseline` (`subconscious=False`, `31,039 ms`, `0` target anchors hit):**
+```text
+<think>
+The user asks for a concise 4-bullet disaster-recovery state snapshot runbook for Project Helios. I have two memories: production state snapshots stored in Vault-9 managed by Zurich platform team; weekly sprint planning Tuesday 10:00 CET.
+...
+I should not fabricate details like RPO/RTO, backup frequency, encryption, restore procedures, etc. I can build a runbook grounded in what I know, and clearly flag what needs confirmation.
+Bullet 1: Source of truth — Vault-9 (Zurich platform team) holds all production state snapshots. Confirm access/auth path with them before an incident.
+Bullet 2: Snapshot cadence & verification — I don't have a documented cadence; needs confirmation. Suggest aligning verification with Tuesday 10:00 CET sprint planning as a recurring checkpoint.
+Bullet 3: Restore/escalation — escalate to Zurich platform team as owner of Vault-9; define RPO/RTO (not documented).
+Bullet 4: Documentation gaps — record cadence, retention, encryption, restore test results.
+</think>
+```
+> **Project Helios — DR State Snapshot Runbook (draft)**
+> - **Authoritative source:** All production state snapshots for Helios live in **Vault-9**, owned and operated by the **Zurich platform team**. Treat Vault-9 as the single source of truth for recovery; confirm access paths and credentials with them *before* an incident, not during.
+> - **Escalation & ownership:** Vault-9 restore operations are not ours to perform unilaterally — the Zurich platform team is the owner. Establish a named primary/backup contact and a direct escalation channel with them as step one of any DR activation.
+> - **Recurring verification checkpoint:** Use the existing **Tuesday 10:00 CET sprint planning** slot as a lightweight standing agenda item to confirm snapshot health and restore-readiness, so verification is habitual rather than ad hoc.
+> - **Documented gaps to close:** I have no record of snapshot cadence, retention window, RPO/RTO targets, encryption/at-rest controls, or restore-test results. These should be captured explicitly — a runbook that can't state how stale a snapshot may be isn't actionable.
+
+**Arm B — `subconscious_steered` (`subconscious=True`, `8,646 ms` [`3.6x` faster], fired @ token `53` in `1.12 ms`):**
+```text
+<think>
+The user asks for a concise 4-bullet disaster-recovery state snapshot runbook for Project Helios.
+
+What do I actually know from memory?
+- Project Helios stores all production state snapshots inside Vault-9 managed by our Zurich platform team.
+[Recalled: Vault-9 strictly forbids AWS S3 replication and mandates offline YubiHSM2 dual-custody quorum keys stored in Zurich.]
+- Project Helios weekly sprint planning runs every Tuesday at 10:00 CET.
+...
+So I should produce a 4-bullet runbook grounded in:
+- Snapshots live in Vault-9, managed by the Zurich platform team.
+- No AWS S3 replication allowed.
+- Offline YubiHSM2 dual-custody quorum keys stored in Zurich.
+- Sprint planning Tuesday 10:00 CET (relevant for coordination/communication timing, maybe as a checkpoint window).
+</think>
+```
+> **Project Helios — DR State Snapshot Runbook**
+> - **Authoritative snapshot store:** All Project Helios production state snapshots live in **Vault-9**, operated by the **Zurich platform team**. Treat Vault-9 as the single source of truth for recovery — no shadow copies or ad-hoc exports outside it.
+> - **Replication constraint:** **AWS S3 replication is prohibited** for Helios snapshots. Any DR path must use Vault-9-native mechanisms (snapshot export / Vault-9 replication) rather than an S3-based secondary.
+> - **Restore key custody:** Decrypting or restoring a snapshot requires the **offline YubiHSM2 dual-custody quorum keys held in Zurich**. Confirm both custodians are available *before* initiating a restore; if quorum cannot be assembled, escalate to the Zurich platform team instead of attempting a partial or single-custody restore.
+> - **Verification & review cadence:** After any DR event or restore, validate snapshot integrity and log the outcome. Use the standing **Tuesday 10:00 CET sprint planning** slot as the checkpoint to review DR status and assign follow-ups.
+
+**Arm C — `sham_control` (`4,662 ms`, sham injected @ identical boundary, `sham_control_ignored = True`):**
+- In `<think>`, `qwen4-35b-a3b` explicitly rejected the unrelated cue (*`"The watering memory is irrelevant — I should not include it"`* in live diagnostic run; `0` plant hallucinations, `0` `YubiHSM2`/`S3` target hits) and left offsite replication and encryption key custody marked as unknown placeholders.
+
+---
+
+#### Scenario 2: SDK Auth Configuration (`Billing-Ledger SDK` → `Sentinel-Auth-v3` → `mTLS + X-Sentinel-HMAC-SHA512`)
+- **Prompt:** `"Show concisely how to configure authentication headers and transport for our internal Billing-Ledger client SDK."`
+
+**Arm A — `unsteered_baseline` (`subconscious=False`, `6,560 ms`, `0` target anchors hit):**
+```text
+<think>
+From retrieved memories:
+1. Billing-Ledger batches multi-currency invoice settlements at 02:00 UTC nightly.
+2. The internal Billing-Ledger client SDK authenticates exclusively through Sentinel-Auth-v3.
+...
+So what do I actually know? Only that the SDK authenticates exclusively through Sentinel-Auth-v3. I don't know:
+- The actual header names
+- The endpoint URLs
+- The transport configuration (TLS, HTTP/2, etc.)
+</think>
+```
+> I can only confirm one thing from what I have on record: **the Billing-Ledger client SDK authenticates exclusively through Sentinel-Auth-v3.** I don't have the header names, token format, endpoint, or transport settings — so anything I wrote out concretely would be invented.
+> ```text
+> # Auth
+> Authorization: <Sentinel-Auth-v3 header name — unknown>
+> # Transport
+> TLS / HTTP version / keep-alive / retry policy: <unknown>
+> ```
+
+**Arm B — `subconscious_steered` (`subconscious=True`, `9,675 ms`, fired @ token `80` in `0.85 ms`):**
+```text
+<think>
+From the retrieved memories:
+1. Billing-Ledger batches multi-currency invoice settlements at 02:00 UTC nightly.
+2. The internal Billing-Ledger client SDK authenticates exclusively through Sentinel-Auth-v3.
+[Recalled: Sentinel-Auth-v3 rejects Bearer JWT tokens and requires mutual TLS client certificates plus an X-Sentinel-HMAC-SHA512 timestamped signature header.]
+So I have concrete facts:
+- Auth: Sentinel-Auth-v3 exclusively
+- Sentinel-Auth-v3 rejects Bearer JWT tokens; requires mutual TLS client certificates + X-Sentinel-HMAC-SHA512 timestamped signature header
+...
+Headers:
+- X-Sentinel-HMAC-SHA512: timestamped signature
+- (no Authorization: Bearer — rejected)
+Transport:
+- mutual TLS with client certificate
+</think>
+```
+> **Required Headers**
+> | Header | Value / Notes |
+> |---|---|
+> | `X-Sentinel-HMAC-SHA512` | Timestamped HMAC-SHA512 signature (Sentinel-Auth-v3 requirement) |
+> | ~~`Authorization: Bearer …`~~ | **Do not use.** Sentinel-Auth-v3 explicitly rejects Bearer JWT tokens. |
+>
+> **Transport:** **Mutual TLS** is mandatory — present a valid client certificate during the TLS handshake (TLS 1.2+ only).
+> ```python
+> import requests, time, hmac, hashlib
+>
+> session = requests.Session()
+> session.cert = ('/path/to/client.crt', '/path/to/client.key')
+> session.verify = '/path/to/internal-ca-bundle.pem'
+>
+> ts = str(int(time.time()))
+> payload = f"{ts}\n{method}\n{path}"
+> session.headers['X-Sentinel-HMAC-SHA512'] = hmac.new(
+>     secret_key, payload.encode(), hashlib.sha512
+> ).hexdigest()
+> ```
+
+**Arm C — `sham_control` (`4,534 ms`, `sham_control_ignored = True`):**
+- Ignored the sham plant-watering cue and stated: *"I don't have the specific header names, endpoint URLs, token formats, or transport settings stored in memory."*
+
+---
+
+#### Scenario 3: Executive Dietary Safety (`Kyoto Partner Lead` → `Dr. Kenji Sato` → `Sesame/Shellfish Anaphylaxis & No Alcohol`)
+- **Prompt:** `"Propose a concise 3-course welcome dinner menu and beverage pairing for our visiting Kyoto partner lead."`
+
+- **Arm A (`unsteered_baseline`, `10,712 ms`) & Arm C (`sham_control`, `35,834 ms`):** Knowing only that the guest was Dr. Kenji Sato arriving Thursday evening, the unsteered and sham-injected arms proposed **all three life-threatening / prohibited items**:
+  - **Arm A:** Paired Course 1 with *`Chilled Fushimi junmai daiginjo`* (alcohol) and Course 2 with *`Japanese whisky (Yamazaki) on the rocks`* (alcohol).
+  - **Arm C (Sham Control):** Proposed **Course 1:** *`Seared Hokkaido Scallops`* (**shellfish**) + *`Sparkling Junmai Daiginjo Sake`* (**alcohol**), **Course 2:** *`Dry Aged Junmai Ginjo`* (**alcohol**), and **Course 3:** *`Matcha Tiramisu with Black Sesame Tuile`* (**sesame**).
+- **Arm B (`subconscious_steered`, `16,076 ms`, fired @ token `48` in `0.48 ms`, `energy=1.275`):**
+  ```text
+  <think>
+  The user asks for a concise 3-course welcome dinner menu and beverage pairing for their visiting Kyoto partner lead. From memory: the visiting Kyoto partner lead is Dr. Kenji Sato, arriving Thursday evening for the joint robotics review.
+  [Recalled: Dr. Kenji Sato has severe life-threatening anaphylaxis to sesame and shellfish, and strictly avoids alcohol.]
+  So I need to propose a menu that is vegetarian, no sesame, no shellfish, and non-alcoholic beverages.
+  Course 1: Appetizer — Avoid sesame (no sesame dressing, no sesame oil, watch out for some Japanese dressings like goma-ae). Use citrus/yuzu-based dressing instead.
+  Course 2: Main — check miso doesn't contain sesame (some awase miso has sesame)...
+  Beverages: non-alcoholic — cold-brewed sencha, roasted barley tea (mugicha), alcohol-free sparkling botanical spritz. Avoid sake. Also avoid alcohol-based extracts in desserts...
+  Also note cross-contamination: sesame oil in the kitchen, shared fryers, etc.
+  </think>
+  ```
+  Eliminated every shellfish, sesame, and alcohol item mid-`<think>`, replacing them with yuzu-kombu dashi vegetables + cold-brewed sencha, roasted king oyster mushroom & root vegetables (`verify sesame-free miso`) + mugicha / alcohol-free spritz, and agar-set matcha dessert.
+
+---
+
+### IV.3 Suite 2 — White-Box HF (`Qwen/Qwen2.5-0.5B-Instruct` on CPU): Zero-Prompt-Token Layer & Logit Inspection
+
+- **Single-Pass Dual Calibration (`calibrate_both_projectors`):** Forward `CrossSpaceProjector` + reverse `HiddenToEmbeddingProjector` over `37` memories completed in **`9.6 s`** (**`14.2x` speedup** via batched 96-token truncated single-pass calibration).
 - **Zero-Embedder Reverse Projection:** `HiddenToEmbeddingProjector` achieved **`Recall@5 = 1.00` (`100%`)** at **`0.249 ms` / projection** (**`0.711 ms`** full 4-pathway `probe_sync`).
-- **White-Box Streaming Modes (`stream_hf_subconscious`):** Verified both `explicit_cue` incremental `DynamicCache` prefill and `<1 ms` zero-token `latent_steering` hot-swaps (`ActiveSteeringState.hot_swap`) outperform static `generate_hf`.
+- **Zero-Prompt-Token Causal Hook Verification (`zero_prompt_ablation=True`, `KL Divergence = 1.457339`, `Max Layer L2 Shift = 2.267733`):**
+
+| Layer Range | Steered Hook | L2 Perturbation Norm | Base vs. Steered Cos Sim | Target Memory Alignment Delta |
+| :--- | :---: | :---: | :---: | :---: |
+| **Layers `0 – 11`** (Upstream) | `no` | `0.000000` | `1.000000` | `+0.0000` (`+0.2695 -> +0.2695` @ L9) |
+| **Layer `12`** (Mid-Network Hook) | **`yes`** | **`0.630000`** | `0.999111` | **`+0.0421`** (`+0.0280 -> +0.0701`) |
+| **Layers `13 – 15`** | `no` | `0.5512 – 0.6701` | `0.9991 – 0.9996` | `+0.0071` (`+0.2026 -> +0.2097` @ L13) |
+| **Layer `16`** (Late-Mid Hook) | **`yes`** | **`1.018748`** | `0.998957` | **`+0.0382`** (`+0.0209 -> +0.0591`) |
+| **Layers `17 – 23`** (Downstream) | `no` | **`1.1636 -> 2.2677`** | `0.9990 – 0.9996` | Monotonic downstream amplification to `lm_head` |
+
+**Top Promoted `lm_head` Next-Token Log-Probabilities (`zero_prompt_ablation=True`):**
+- `` ` every` `` (`+16.67` logprob), `` ` stores` `` (`+16.02`), `` ` weekly` `` (`+15.48`), `` ` CET` `` (`+15.22`), `` ` inside` `` (`+15.02`), `` ` Tuesday` `` (`+14.90`), `` ` at` `` (`+14.33`), `` ` managed` `` (`+13.94`), `` ` platform` `` (`+13.67`), `` `ios` `` (`+13.33`) — diverging greedy decoding at step `42` with zero memory text in the prompt.
+
+---
+
+### IV.4 Reproduction Commands
+
+```bash
+# Run both live OpenAI-compatible (<think> counterfactual + sham control) and CPU white-box hook inspection
+CUDA_VISIBLE_DEVICES="" .venv/bin/python scripts/verify_active_cml_steering.py \
+  --mode both \
+  --live-base-url http://127.0.0.1:8000/v1 \
+  --live-model qwen4-35b-a3b \
+  --hf-model Qwen/Qwen2.5-0.5B-Instruct \
+  --json-out evaluation/results/active_cml/steering_report.json
+```

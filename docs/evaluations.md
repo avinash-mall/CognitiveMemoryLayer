@@ -45,6 +45,9 @@ Real-model paired A/B evaluation of Continuous Subconscious Associative Recall (
 | **Dual Forward + Reverse Calibration (`37` memories)** | **`9.6 s` (`14.2x` speedup)** | Batched truncated single-pass `calibrate_both_projectors` (`CrossSpaceProjector` + `HiddenToEmbeddingProjector`) |
 | **Zero-Embedder `HiddenToEmbeddingProjector` Retrieval** | **`Recall@5 = 1.00` (`100%`)** | `hidden_dim -> 768` All-but-the-Top Ridge/SVD at **`0.249 ms` / projection** (`0.711 ms` full 4-pathway `probe_sync`) |
 | **White-Box Streaming Modes (`stream_hf_subconscious`)** | **Both outperform static `generate_hf`** | Stepwise `DynamicCache` incremental `explicit_cue` KV prefill + `<1 ms` zero-token `latent_steering` hot-swaps (`ActiveSteeringState.hot_swap`) |
+| **Zero-Prompt-Token Layer & Logit Steering (`verify_steering`)** | **`KL = 1.457`, `Max L2 = 2.268`** | `0.0000` L2 shift on upstream layers `0–11`; **`+0.0421` / `+0.0382`** target alignment jump at steered layers `12` & `16`; `+13.3` to `+16.7` logprob boost on target memory tokens |
+
+> **Full Verbatim `qwen4-35b-a3b` `<think>` + Sham-Control Transcripts & Raw JSON:** See **[Part IV of `evaluation/EVALUATION_REPORT.md`](../evaluation/EVALUATION_REPORT.md#part-iv-continuous-subconscious-associative-recall-ab-benchmark-v340-2026-12-12)** for complete 3-arm `<think>` and final-answer transcripts across `Project Helios -> Vault-9`, `Billing-Ledger SDK -> Sentinel-Auth-v3`, and `Kyoto Lead -> Dr. Kenji Sato` (where unsteered/sham arms served `Seared Hokkaido Scallops`, `Junmai Daiginjo Sake`, and `Black Sesame Tuile`, while mid-`<think>` recall eliminated all allergens and alcohol at token `48`), plus [`v34_subconscious_qwen4_steering_2026-12-12_ab.json`](../evaluation/results/active_cml/v34_subconscious_qwen4_steering_2026-12-12_ab.json).
 
 ---
 
@@ -407,6 +410,9 @@ python evaluation/scripts/run_longmemeval_v2_local.py \
   --memory-context-max-tokens 16500 \
   --skip-existing \
   --resume
+
+# 3. Causal <think> Counterfactual + Sham Control & White-Box Layer/Logit Steering Diagnostic (v3.4.0)
+CUDA_VISIBLE_DEVICES="" .venv/bin/python scripts/verify_active_cml_steering.py --mode both
 ```
 
 See [evaluation/README.md](../evaluation/README.md) and [evaluation/EVALUATION_REPORT.md](../evaluation/EVALUATION_REPORT.md) for runner flags, checkpoint formats, and error-slice analysis.

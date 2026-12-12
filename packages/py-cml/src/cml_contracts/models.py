@@ -837,6 +837,95 @@ class DashboardIntrinsicOverviewResponse(BaseModel):
     supported_families: list[str] = Field(default_factory=list)
 
 
+class LayerSteeringDelta(BaseModel):
+    """Per-layer hidden-state perturbation and alignment delta for white-box steering."""
+
+    layer_idx: int
+    is_steered_layer: bool = False
+    l2_perturbation_norm: float = 0.0
+    cosine_similarity_base_vs_steered: float = 1.0
+    target_alignment_before: float | None = None
+    target_alignment_after: float | None = None
+    target_alignment_delta: float | None = None
+
+
+class LogitDeltaItem(BaseModel):
+    """Token-level next-token logit/probability shift between baseline and steered runs."""
+
+    token_id: int
+    token_text: str
+    logprob_base: float
+    logprob_steered: float
+    logprob_delta: float
+    prob_base: float = 0.0
+    prob_steered: float = 0.0
+
+
+class SteeringVerificationArmResult(BaseModel):
+    """Execution telemetry for a single steering verification arm."""
+
+    arm: str
+    thinking_text: str = ""
+    pre_injection_thinking: str = ""
+    post_injection_thinking: str = ""
+    visible_text: str = ""
+    thinking_chars: int = 0
+    stream_interrupts: int = 0
+    subconscious_recalls: list[SubconsciousRecallItem] = Field(default_factory=list)
+    matched_anchors_in_thinking: list[str] = Field(default_factory=list)
+    matched_anchors_in_answer: list[str] = Field(default_factory=list)
+    applied_mechanisms: list[str] = Field(default_factory=list)
+    elapsed_ms: float = 0.0
+
+
+class SteeringVerificationRequest(BaseModel):
+    """Request to verify causal ActiveCML steering across baseline, steered, and sham arms."""
+
+    prompt: str = Field(..., min_length=1, max_length=32_000)
+    query: str | None = Field(default=None, max_length=10_000)
+    target_model: str | None = Field(default=None, max_length=256)
+    provider: Literal["auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"] = "auto"
+    system_prompt: str = "You are a helpful assistant with persistent memory."
+    namespace: str | None = None
+    session_id: str | None = None
+    expected_anchors: list[str] = Field(default_factory=list)
+    max_results: int = Field(default=2, ge=1, le=50)
+    max_new_tokens: int = Field(default=512, ge=1, le=4096)
+    include_sham_control: bool = True
+    sham_cue_text: str = (
+        "Office plants in Building C are watered every alternate Wednesday morning."
+    )
+    zero_prompt_ablation: bool = True
+    top_k_logits: int = Field(default=10, ge=1, le=50)
+    fast_mode: bool = True
+
+
+class SteeringVerificationResponse(BaseModel):
+    """Response summarizing causal steering verification diagnostics."""
+
+    prompt: str
+    target_model: str
+    provider_used: str
+    verification_mode: str
+    thinking_steered: bool
+    sham_control_ignored: bool | None = None
+    whitebox_hidden_shifted: bool | None = None
+    whitebox_output_diverged: bool | None = None
+    first_divergent_step: int | None = None
+    kl_divergence: float | None = None
+    max_layer_l2_shift: float | None = None
+    mean_target_alignment_delta: float | None = None
+    baseline_arm: SteeringVerificationArmResult
+    steered_arm: SteeringVerificationArmResult
+    sham_arm: SteeringVerificationArmResult | None = None
+    layer_deltas: list[LayerSteeringDelta] = Field(default_factory=list)
+    top_promoted_tokens: list[LogitDeltaItem] = Field(default_factory=list)
+    top_suppressed_tokens: list[LogitDeltaItem] = Field(default_factory=list)
+    verdict_reasons: list[str] = Field(default_factory=list)
+    report_markdown: str = ""
+    elapsed_ms: float = 0.0
+
+
 # ---- Dashboard Explainability / Workbench Schemas ----
 
 

@@ -33,6 +33,8 @@ See [EVALUATION_REPORT.md](EVALUATION_REPORT.md) for the complete head-to-head b
 | `scripts/run_locomo_openrouter_batch.py` | End-to-end LoCoMo-Plus driver supporting OpenRouter sync/batch or local OpenAI-compatible servers with checkpointing and cost tracking. |
 | `scripts/run_longmemeval_v2_local.py` | End-to-end LongMemEval-V2 driver for local LLM/VLM servers (`--preingest-only`, `--consolidate-windowed`, `--evaluator-model`/`--evaluator-base-url` for cloud judges, `--resume`, `--skip-existing`, domain metric merging, and LAFS calculation). |
 | `scripts/serve_qwen35_9b.sh` | Serves the official LongMemEval-V2 reader/controller `Qwen/Qwen3.5-9B` (`Q8_0` + GPU `mmproj-F16`) via `llama-server` on port `8023`. |
+| `../scripts/verify_active_cml_steering.py` | Causal `<think>` 3-arm counterfactual + sham control (`qwen4-35b-a3b`) and white-box HF 24-layer L2/alignment + logit-lens diagnostic CLI (`memory.verify_steering`). |
+| `results/active_cml/` | Committed ActiveCML & Subconscious `<think>` Steering A/B JSON artifacts (`v34_subconscious_qwen4_steering_2026-12-12_ab.json`). |
 | `results/locomo_plus/` | Committed LoCoMo-Plus summary JSON artifacts. |
 | `results/longmemeval_v2/` | Committed LongMemEval-V2 summary & LAFS JSON artifacts. |
 | `outputs/locomo_plus/` | Runtime LoCoMo-Plus predictions, judged records, checkpoints, and `run_full_eval_state.json` (git-ignored). |

@@ -1057,11 +1057,17 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             skip_ce_fast = False
             if skip_llm_probing:
                 try:
-                    from .cross_encoder import get_cross_encoder
+                    ce_enabled = bool(
+                        getattr(get_settings().features, "cross_encoder_enabled", True)
+                    )
+                    if not ce_enabled:
+                        skip_ce_fast = True
+                    else:
+                        from .cross_encoder import get_cross_encoder
 
-                    ce_inst = get_cross_encoder()
-                    ce_inst._ensure_loaded()
-                    skip_ce_fast = ce_inst.device == "cpu"
+                        ce_inst = get_cross_encoder()
+                        ce_inst._ensure_loaded()
+                        skip_ce_fast = ce_inst.device == "cpu"
                 except Exception:
                     skip_ce_fast = False
             try:

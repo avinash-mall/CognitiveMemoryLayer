@@ -56,6 +56,7 @@ from cml.models import (
     SessionResponse,
     SimulateResponse,
     StatsResponse,
+    SteeringVerificationResponse,
     TurnResponse,
     UpdateResponse,
     WindowConsolidateResponse,
@@ -691,6 +692,51 @@ class CognitiveMemoryLayer:
         )
         return IntrinsicCalibrateResponse(
             **self._transport.request("POST", "/memory/intrinsic/calibrate", json=body)
+        )
+
+    def verify_steering(
+        self,
+        prompt: str,
+        *,
+        query: str | None = None,
+        target_model: str | None = None,
+        provider: Literal[
+            "auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"
+        ] = "auto",
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        namespace: str | None = None,
+        session_id: str | None = None,
+        expected_anchors: list[str] | None = None,
+        max_results: int = 2,
+        max_new_tokens: int = 512,
+        include_sham_control: bool = True,
+        sham_cue_text: str = (
+            "Office plants in Building C are watered every alternate Wednesday morning."
+        ),
+        zero_prompt_ablation: bool = True,
+        top_k_logits: int = 10,
+        fast_mode: bool = True,
+    ) -> SteeringVerificationResponse:
+        """Verify causal ActiveCML steering across baseline, steered, and optional sham arms."""
+        body = ep.build_verify_steering_body(
+            prompt,
+            query=query,
+            target_model=target_model,
+            provider=provider,
+            system_prompt=system_prompt,
+            namespace=namespace,
+            session_id=session_id,
+            expected_anchors=expected_anchors,
+            max_results=max_results,
+            max_new_tokens=max_new_tokens,
+            include_sham_control=include_sham_control,
+            sham_cue_text=sham_cue_text,
+            zero_prompt_ablation=zero_prompt_ablation,
+            top_k_logits=top_k_logits,
+            fast_mode=fast_mode,
+        )
+        return SteeringVerificationResponse.model_validate(
+            self._transport.request("POST", "/memory/verify_steering", json=body)
         )
 
     # ---- Admin & Dashboard operations ----
@@ -1671,6 +1717,47 @@ class NamespacedClient:
 
     def calibrate_intrinsic(self, model_id: str, **kwargs: Any) -> IntrinsicCalibrateResponse:
         return self._parent.calibrate_intrinsic(model_id, **kwargs)
+
+    def verify_steering(
+        self,
+        prompt: str,
+        *,
+        query: str | None = None,
+        target_model: str | None = None,
+        provider: Literal[
+            "auto", "hf_whitebox", "openai_compatible", "anthropic", "gemini"
+        ] = "auto",
+        system_prompt: str = "You are a helpful assistant with persistent memory.",
+        namespace: str | None = None,
+        session_id: str | None = None,
+        expected_anchors: list[str] | None = None,
+        max_results: int = 2,
+        max_new_tokens: int = 512,
+        include_sham_control: bool = True,
+        sham_cue_text: str = (
+            "Office plants in Building C are watered every alternate Wednesday morning."
+        ),
+        zero_prompt_ablation: bool = True,
+        top_k_logits: int = 10,
+        fast_mode: bool = True,
+    ) -> SteeringVerificationResponse:
+        return self._parent.verify_steering(
+            prompt,
+            query=query,
+            target_model=target_model,
+            provider=provider,
+            system_prompt=system_prompt,
+            namespace=namespace if namespace is not None else self._namespace,
+            session_id=session_id,
+            expected_anchors=expected_anchors,
+            max_results=max_results,
+            max_new_tokens=max_new_tokens,
+            include_sham_control=include_sham_control,
+            sham_cue_text=sham_cue_text,
+            zero_prompt_ablation=zero_prompt_ablation,
+            top_k_logits=top_k_logits,
+            fast_mode=fast_mode,
+        )
 
     def consolidate(self, **kwargs: Any) -> dict[str, Any]:
         return self._parent.consolidate(**kwargs)

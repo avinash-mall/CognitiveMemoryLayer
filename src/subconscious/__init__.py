@@ -9,6 +9,10 @@ from .accumulator import (
     SubconsciousSession,
     strip_recalled_tags,
 )
+from .diagnostics import (
+    SteeringDiagnosticVerifier,
+    format_steering_report_markdown,
+)
 from .resonance_index import (
     SingleFlightEmbedCoalescer,
     SubconsciousProbeEngine,
@@ -36,6 +40,7 @@ __all__ = [
     "ProbeEnvelope",
     "ResonanceCandidate",
     "SingleFlightEmbedCoalescer",
+    "SteeringDiagnosticVerifier",
     "SubconsciousAccumulator",
     "SubconsciousConfig",
     "SubconsciousCueEvent",
@@ -45,6 +50,7 @@ __all__ = [
     "TenantResonanceEntry",
     "TenantResonanceIndex",
     "TenantResonanceRegistry",
+    "format_steering_report_markdown",
     "get_tenant_resonance_registry",
     "invalidate_tenant_resonance",
     "strip_recalled_tags",

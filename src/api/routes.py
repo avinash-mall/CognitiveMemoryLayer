@@ -39,6 +39,8 @@ from .schemas import (
     SessionContextResponse,
     SimulateRequest,
     SimulateResponse,
+    SteeringVerificationRequest,
+    SteeringVerificationResponse,
     SubconsciousRecallItem,
     UpdateMemoryRequest,
     UpdateMemoryResponse,
@@ -1534,3 +1536,48 @@ async def generate_with_intrinsic_memory_stream(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.post("/memory/verify_steering", response_model=SteeringVerificationResponse)
+async def verify_intrinsic_steering(
+    body: SteeringVerificationRequest,
+    auth: AuthContext = Depends(get_auth_context),
+    orchestrator: MemoryOrchestrator = Depends(get_orchestrator),
+):
+    """Run causal steering verification across baseline, steered, and optional sham arms."""
+    settings = get_settings()
+    intrinsic_cfg = getattr(settings, "intrinsic", None)
+    effective_model = (
+        body.target_model
+        or getattr(intrinsic_cfg, "default_target_model", None)
+        or settings.llm_internal.model
+    )
+    try:
+        get_runtime_fn = _resolve_intrinsic_symbol("get_intrinsic_runtime", ("runtime",))
+        runtime = get_runtime_fn() if callable(get_runtime_fn) else None
+        from ..subconscious.diagnostics import SteeringDiagnosticVerifier
+
+        res = await SteeringDiagnosticVerifier(orchestrator, runtime=runtime).verify(
+            tenant_id=auth.tenant_id,
+            prompt=body.prompt,
+            query=body.query,
+            target_model=effective_model,
+            provider=body.provider,
+            system_prompt=body.system_prompt,
+            namespace=body.namespace,
+            session_id=body.session_id,
+            expected_anchors=list(body.expected_anchors),
+            max_results=body.max_results,
+            max_new_tokens=body.max_new_tokens,
+            include_sham_control=body.include_sham_control,
+            sham_cue_text=body.sham_cue_text,
+            zero_prompt_ablation=body.zero_prompt_ablation,
+            top_k_logits=body.top_k_logits,
+            fast_mode=body.fast_mode,
+        )
+        return SteeringVerificationResponse.model_validate(res)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("verify_steering_failed", tenant_id=auth.tenant_id, error=str(e))
+        raise HTTPException(status_code=500, detail=_safe_500_detail(e))
