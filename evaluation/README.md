@@ -234,6 +234,7 @@ Outputs are written to `evaluation/outputs/locomo_plus/locomo_plus_predictions.j
   - Round-4 Tracks 1–7 (`control_v33_r3` vs `treatment_round4` [`v3.4.0`], `32/32` quality metrics at `1.0000`, `-15.7%` p50 embedded write / `-1.8%` p50 embedded read / `-3.2%` constraint supersession / `-2.3%` packet builder): [`results/v33_round4_2026-12-11_ab_summary.json`](results/v33_round4_2026-12-11_ab_summary.json)
   - Round-5 Tracks 1–8 (`control_round5_paired` vs `treatment_round5_paired`, **`38/38` quality metrics at `1.0000`** across `57` graduated OpenClaw suggestions, zero latency regression across all 5 hot-path tracks): [`results/v33_round5_2026-12-12_ab_summary.json`](results/v33_round5_2026-12-12_ab_summary.json)
   - Round-6 Tracks 1–9 (`control_round6_paired` vs `treatment_round6_paired`, **`44/44` quality metrics at `1.0000`** across `63` graduated OpenClaw suggestions, `-2.7%` reranker / `-5.4%` packet-builder / `-4.7%` constraint / `-5.3%` embedded write `p50` latency): [`results/v33_round6_2026-12-13_ab_summary.json`](results/v33_round6_2026-12-13_ab_summary.json)
+  - Round-7 Tracks 1–10 (`control_round7_paired` vs `treatment_round7_paired`, **`46/46` quality metrics at `1.0000`** across `65` graduated OpenClaw suggestions, `-1.5%` reranker / `-0.3%` embedded write / `-9.5%` embedded read `p50` latency): [`results/v33_round7_2026-12-13_ab_summary.json`](results/v33_round7_2026-12-13_ab_summary.json)
 
 ---
 

@@ -196,12 +196,14 @@ memory.write(
 
 # 6. Inspect completeness_manifest, typed_constraints, slot_provenance, precedence_drift, prefix_stability, and serve_status_marker
 # Use record_access=False on diagnostic/audit probes so recency/access_count is isolated from self-witnessing.
+# Note: procedural skills track origin_episode_ids and demote to OriginStatus: origin-unverified (0.5x weight) on forget().
 res = memory.read("healthcheck and deploy status", include_pending=True)
 print(res.retrieval_meta.get("completeness_manifest"))  # run_id, probe_ts, scope_hash, population_conserved
 print(res.retrieval_meta.get("typed_constraints"))      # mandatory vs advisory ranked via compute_structural_precedence
 print(res.retrieval_meta.get("slot_provenance"))        # forbid_user_request_slot=True, allows_policy_expansion=False
 print(res.retrieval_meta.get("precedence_drift"))       # lower-scope override drift alerts if any
 print(res.retrieval_meta.get("prefix_stability"))       # stable_prefix_hash, stable_chars, volatile_chars
+print(res.retrieval_meta.get("procedural_skills"))      # includes OriginStatus: origin-unverified when origin forgotten
 for item in res.memories:
     print(item.metadata.get("serve_status_marker"), item.metadata.get("correction_provenance"), item.text)
 

@@ -795,6 +795,7 @@ class MemoryOrchestrator(WritePipelineMixin):
             "semantic_facts": 0,
             "hypergraph_pruned": 0,
             "working_memory_evicted": 0,
+            "procedural_rules": 0,
         }
         verified_stores: list[str] = ["hippocampal_store"]
         failed_or_unverifiable_stores: list[str] = []
@@ -894,6 +895,22 @@ class MemoryOrchestrator(WritePipelineMixin):
                     extra={"tenant_id": tenant_id, "error": str(exc)},
                 )
                 failed_or_unverifiable_stores.append("associative_cache")
+
+        proc = getattr(self, "procedural_engine", None)
+        prop_proc = getattr(proc, "propagate_tombstones", None) if proc is not None else None
+        if proc is not None and not isinstance(proc, MagicMock) and callable(prop_proc):
+            try:
+                proc_res = prop_proc(tenant_id, str_ids, action=action)
+                if inspect.isawaitable(proc_res):
+                    proc_res = await proc_res
+                counts["procedural_rules"] = int(proc_res or 0)
+                verified_stores.append("procedural_skills")
+            except Exception as exc:
+                logger.warning(
+                    "tombstone_propagation_procedural_failed",
+                    extra={"tenant_id": tenant_id, "error": str(exc)},
+                )
+                failed_or_unverifiable_stores.append("procedural_skills")
 
         _invalidate_subconscious_cache(tenant_id)
         verified_stores.append("subconscious_cache")
@@ -1026,6 +1043,7 @@ class MemoryOrchestrator(WritePipelineMixin):
                         "semantic_facts": 0,
                         "hypergraph_pruned": 0,
                         "working_memory_evicted": 0,
+                        "procedural_rules": 0,
                     },
                     "scoped_status": "noop",
                 },

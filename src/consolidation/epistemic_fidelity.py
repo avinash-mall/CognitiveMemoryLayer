@@ -424,6 +424,33 @@ _DEFAULT_SCOPE_TOKENS: frozenset[str] = frozenset(
     {"default", "global", "parent", "baseline", "standard", "root", "normal"}
 )
 _EXEMPT_SCOPE_IDS: frozenset[str] = frozenset({"", "global", "root", "default", "tenant", "user"})
+_MEASUREMENT_TOPIC_STOPWORDS: frozenset[str] = (
+    _GENERIC_DEONTIC_AUXILIARIES
+    | _NEGATION_TOKENS
+    | frozenset(
+        {
+            "the",
+            "and",
+            "for",
+            "with",
+            "had",
+            "was",
+            "were",
+            "are",
+            "has",
+            "have",
+            "from",
+            "into",
+            "that",
+            "this",
+            "per",
+            "can",
+            "all",
+            "one",
+            "two",
+        }
+    )
+)
 
 
 def _extract_choice_items(clause: str) -> list[str]:
@@ -1132,6 +1159,57 @@ def evaluate_compaction_fidelity(
                 for p_cl, _ in matching_parents:
                     scoped_override_spans.append(p_cl)
 
+    # Per-source observation retention / anti-synthesized measurement collapse (#157)
+    synthesized_collapsed_numbers: list[str] = []
+    per_source_measurement_spans: list[str] = []
+    if len(clean_sources) >= 2:
+        per_src_info: list[tuple[str, set[str], set[str]]] = []
+        all_src_nums_norm: set[str] = set()
+        for src in clean_sources:
+            s_nums = {_normalize_numeric_literal(raw) for raw in _NUMERIC_LITERAL_RE.findall(src)}
+            all_src_nums_norm |= s_nums
+            s_topic = {
+                w
+                for w in (_tokenize(src) - _MEASUREMENT_TOPIC_STOPWORDS)
+                if len(w) >= 3 and not any(ch.isdigit() for ch in w)
+            }
+            per_src_info.append((src.strip(), s_nums, s_topic))
+
+        raw_novel = tgt_num_literals - all_src_nums_norm
+        non_trivial_novel = {n for n in raw_novel if n not in {"0", "1"}}
+        novel_tgt_nums = sorted(non_trivial_novel if non_trivial_novel else raw_novel)
+
+        if novel_tgt_nums:
+            disagreeing_indices: set[int] = set()
+            for i in range(len(per_src_info)):
+                _, nums_i, topic_i = per_src_info[i]
+                if not nums_i:
+                    continue
+                for j in range(i + 1, len(per_src_info)):
+                    _, nums_j, topic_j = per_src_info[j]
+                    if not nums_j or nums_i == nums_j:
+                        continue
+                    if len(topic_i & topic_j) < 2:
+                        continue
+                    dropped_some_src_num = not (nums_i <= tgt_num_literals) or not (
+                        nums_j <= tgt_num_literals
+                    )
+                    if dropped_some_src_num:
+                        disagreeing_indices.add(i)
+                        disagreeing_indices.add(j)
+
+            if disagreeing_indices:
+                synthesized_collapsed_numbers = novel_tgt_nums
+                for idx_d in sorted(disagreeing_indices):
+                    src_txt_d = per_src_info[idx_d][0]
+                    if src_txt_d:
+                        matched_clauses = [
+                            cl.strip()
+                            for cl in _CLAUSE_SPLIT_RE.split(src_txt_d)
+                            if cl.strip() and _NUMERIC_LITERAL_RE.search(cl)
+                        ]
+                        per_source_measurement_spans.extend(matched_clauses or [src_txt_d])
+
     advisory_only = (
         dropped_negations > 0
         or dropped_deontic_holds > 0
@@ -1153,6 +1231,7 @@ def evaluate_compaction_fidelity(
         or laundered_trace_to_result
         or bool(averaged_contradiction_pairs)
         or bool(promoted_scoped_overrides)
+        or bool(synthesized_collapsed_numbers)
     )
 
     max_src = max(source_confidences) if source_confidences else base_target_confidence
@@ -1181,7 +1260,8 @@ def evaluate_compaction_fidelity(
         + 0.12 * bool(dropped_choice_sets)
         + 0.18 * bool(laundered_trace_to_result)
         + 0.18 * bool(averaged_contradiction_pairs)
-        + 0.18 * bool(promoted_scoped_overrides),
+        + 0.18 * bool(promoted_scoped_overrides)
+        + 0.20 * bool(synthesized_collapsed_numbers),
     )
     confidence_ceiling = round(
         max(
@@ -1223,6 +1303,11 @@ def evaluate_compaction_fidelity(
         if s_low not in seen_clauses and s_low not in tgt_lower:
             seen_clauses.add(s_low)
             candidates.append((0, span_txt, "scoped_override"))
+    for span_txt in per_source_measurement_spans:
+        s_low = span_txt.lower()
+        if s_low not in seen_clauses and s_low not in tgt_lower:
+            seen_clauses.add(s_low)
+            candidates.append((0, span_txt, "per_source_measurement"))
     for span_txt in scoped_negative_spans:
         s_low = span_txt.lower()
         if s_low not in seen_clauses and s_low not in tgt_lower:
@@ -1297,12 +1382,19 @@ def evaluate_compaction_fidelity(
     preserved_decision_spans: list[dict[str, str]] = []
     used_words = 0
     over_pinning_capped = False
+    per_source_kept = 0
 
     for prio, clause, mod in candidates:
         c_words = len(clause.split())
         if used_words + c_words <= word_budget:
             preserved_decision_spans.append({"verbatim_text": clause, "modality": mod})
             used_words += c_words
+            if mod == "per_source_measurement":
+                per_source_kept += 1
+        elif mod == "per_source_measurement" and c_words <= 30 and per_source_kept < 2:
+            preserved_decision_spans.append({"verbatim_text": clause, "modality": mod})
+            used_words += c_words
+            per_source_kept += 1
         elif used_words == 0 and c_words <= 30 and (len(clean_sources) == 1 or prio == 0):
             # Ensure critical single-sentence or priority-0 clauses are never dropped by budget
             preserved_decision_spans.append({"verbatim_text": clause, "modality": mod})
@@ -1349,6 +1441,8 @@ def evaluate_compaction_fidelity(
         drift_polarities.append("AVERAGED_CONTRADICTION")
     if promoted_scoped_overrides and "SCOPE_PROMOTED" not in drift_polarities:
         drift_polarities.append("SCOPE_PROMOTED")
+    if synthesized_collapsed_numbers and "COLLAPSED_MEASUREMENT" not in drift_polarities:
+        drift_polarities.append("COLLAPSED_MEASUREMENT")
 
     loss_profile: dict[str, Any] = {
         "dropped_negations": dropped_negations,
@@ -1360,6 +1454,7 @@ def evaluate_compaction_fidelity(
         "dropped_dissent": dropped_dissent,
         "dropped_constraint_tensions": dropped_constraint_tensions,
         "minted_numbers": minted_numbers,
+        "synthesized_collapsed_numbers": synthesized_collapsed_numbers,
         "modality_inversions": modality_inversions,
         "hint_degradations": hint_degradations,
         "constraint_survival_rate": constraint_survival_rate,

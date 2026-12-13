@@ -3188,6 +3188,192 @@ async def run_track9_round6_concrete_mechanisms() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Quality Track 10: Round-7 Concrete Mechanisms (#156, #157)
+# ---------------------------------------------------------------------------
+
+
+async def run_track10_round7_concrete_mechanisms() -> dict[str, Any]:
+    """Measure Round-7 origin-linked procedural heuristics and per-source measurement retention."""
+    from src.consolidation.epistemic_fidelity import evaluate_compaction_fidelity
+
+    # ------------------------------------------------------------------
+    # 1. origin_linked_heuristic_demotion_rate (#156)
+    # ------------------------------------------------------------------
+    origin_hits = 0
+    origin_total = 3
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p_store = SQLiteMemoryStore(db_path=str(Path(tmpdir) / "r7_proc.db"))
+            await p_store.initialize()
+            p_emb = MockEmbeddingClient(dimensions=384)
+            try:
+                eng = ProceduralMemoryEngine(embedding_client=p_emb, sqlite_store=p_store)
+                if _supports_kwarg(eng.upsert_skill, "origin_episode_ids") and hasattr(
+                    eng, "propagate_tombstones"
+                ):
+                    ep1, ep2, ep_new = str(uuid4()), str(uuid4()), str(uuid4())
+                    sk = await eng.upsert_skill(
+                        "track10_proc",
+                        "database index rebuild",
+                        steps=["Build index CONCURRENTLY"],
+                        origin_episode_ids=[ep1, ep2],
+                    )
+                    aff1 = await eng.propagate_tombstones("track10_proc", [ep1], action="delete")
+                    part_ok = (
+                        aff1 == 1
+                        and not getattr(sk, "origin_unverified", True)
+                        and abs(sk.synaptic_weight - 0.8) < 1e-6
+                    )
+                    aff2 = await eng.propagate_tombstones("track10_proc", [ep2], action="delete")
+                    rehyd = ProceduralMemoryEngine(embedding_client=p_emb, sqlite_store=p_store)
+                    recalled = await rehyd.retrieve_skills(
+                        "track10_proc", "database index rebuild", top_k=2
+                    )
+                    if (
+                        part_ok
+                        and aff2 == 1
+                        and recalled
+                        and getattr(recalled[0], "origin_unverified", False) is True
+                        and abs(recalled[0].synaptic_weight - 0.4) < 1e-6
+                        and "OriginStatus: origin-unverified" in recalled[0].format_playbook_line()
+                    ):
+                        origin_hits += 1
+
+                    # (b) Plain reuse does NOT clear origin_unverified; explicit re-derivation DOES
+                    sk_reused = await eng.upsert_skill(
+                        "track10_proc",
+                        "database index rebuild",
+                        steps=["Build index CONCURRENTLY"],
+                        weight_delta=0.1,
+                    )
+                    still_unverified = getattr(sk_reused, "origin_unverified", False) is True
+                    sk_rederived = await eng.upsert_skill(
+                        "track10_proc",
+                        "database index rebuild",
+                        steps=["Build index CONCURRENTLY"],
+                        origin_episode_ids=[ep_new],
+                    )
+                    if (
+                        still_unverified
+                        and getattr(sk_rederived, "origin_unverified", True) is False
+                        and ep_new in (getattr(sk_rederived, "origin_episode_ids", None) or [])
+                    ):
+                        origin_hits += 1
+            finally:
+                await p_store.close()
+    except Exception:
+        pass
+
+    orchestrator, o_store, o_emb = await _create_embedded_orchestrator()
+    try:
+        t_orch = "track10_orch_ack"
+        ep_txt = "Always flush write buffer before snapshot."
+        ep_rec = await o_store.upsert(
+            MemoryRecordCreate(
+                tenant_id=t_orch,
+                type=MemoryType.PROCEDURE,
+                text=ep_txt,
+                embedding=(await o_emb.embed(ep_txt)).embedding,
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        proc_eng = getattr(orchestrator, "procedural_engine", None)
+        if (
+            proc_eng is not None
+            and _supports_kwarg(proc_eng.upsert_skill, "origin_episode_ids")
+            and hasattr(proc_eng, "propagate_tombstones")
+        ):
+            await proc_eng.upsert_skill(
+                t_orch,
+                "snapshot safety",
+                steps=["Flush write buffer before snapshot"],
+                origin_episode_ids=[str(ep_rec.id)],
+            )
+            f_res = await orchestrator.forget(t_orch, memory_ids=[ep_rec.id], action="delete")
+            ack = f_res.get("deletion_ack") or {}
+            p_counts = ack.get("propagation_counts") or {}
+            recalled_o = await proc_eng.retrieve_skills(t_orch, "snapshot safety", top_k=2)
+            if (
+                "procedural_skills" in (ack.get("verified_stores") or [])
+                and p_counts.get("procedural_rules") == 1
+                and recalled_o
+                and getattr(recalled_o[0], "origin_unverified", False) is True
+            ):
+                origin_hits += 1
+    finally:
+        await o_store.close()
+
+    # ------------------------------------------------------------------
+    # 2. per_source_measurement_retention_rate (#157)
+    # ------------------------------------------------------------------
+    meas_hits = 0
+    meas_total = 3
+    collapse_res = evaluate_compaction_fidelity(
+        [
+            "Sensor A measured latency 214ms under batch load.",
+            "Sensor B measured latency 208ms under batch load.",
+        ],
+        "Latency under batch load averaged 211ms.",
+    )
+    c_lp = collapse_res.get("loss_profile") or {}
+    c_spans = collapse_res.get("preserved_decision_spans") or []
+    if (
+        c_lp.get("synthesized_collapsed_numbers") == ["211"]
+        and "COLLAPSED_MEASUREMENT" in (c_lp.get("drift_polarities") or [])
+        and collapse_res.get("advisory_only") is True
+        and any(
+            sp.get("modality") == "per_source_measurement"
+            and "214" in str(sp.get("verbatim_text") or "")
+            for sp in c_spans
+        )
+        and any(
+            sp.get("modality") == "per_source_measurement"
+            and "208" in str(sp.get("verbatim_text") or "")
+            for sp in c_spans
+        )
+    ):
+        meas_hits += 1
+
+    retained_res = evaluate_compaction_fidelity(
+        [
+            "Sensor A measured latency 214ms under batch load.",
+            "Sensor B measured latency 208ms under batch load.",
+        ],
+        "Sensor A measured 214ms and Sensor B measured 208ms under batch load.",
+    )
+    r_lp = retained_res.get("loss_profile") or {}
+    if (
+        r_lp.get("synthesized_collapsed_numbers") == []
+        and retained_res.get("advisory_only") is False
+    ):
+        meas_hits += 1
+
+    disjoint_res = evaluate_compaction_fidelity(
+        ["Alpha cluster memory pool 214GB.", "Beta billing invoice count 208."],
+        "Unified report lists value 211.",
+    )
+    same_res = evaluate_compaction_fidelity(
+        ["Worker node p95 latency 200ms steady.", "Gateway node p95 latency 200ms steady."],
+        "Observed p95 latency 200ms across nodes.",
+    )
+    if (disjoint_res.get("loss_profile") or {}).get("synthesized_collapsed_numbers") == [] and (
+        same_res.get("loss_profile") or {}
+    ).get("synthesized_collapsed_numbers") == []:
+        meas_hits += 1
+
+    return {
+        "origin_linked_heuristic_demotion_rate": round(origin_hits / origin_total, 4),
+        "per_source_measurement_retention_rate": round(meas_hits / meas_total, 4),
+        "counts": {
+            "origin_hits": origin_hits,
+            "origin_total": origin_total,
+            "meas_hits": meas_hits,
+            "meas_total": meas_total,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Performance Tracks (20 warmups, then timed iterations with perf_counter)
 # ---------------------------------------------------------------------------
 
@@ -3369,7 +3555,7 @@ async def run_performance_tracks() -> dict[str, dict[str, float]]:
 
 
 async def record_all(label: str) -> dict[str, Any]:
-    """Execute all 9 quality tracks and 5 performance tracks and return structured payload."""
+    """Execute all 10 quality tracks and 5 performance tracks and return structured payload."""
     quality = {
         "track1_epistemic_fidelity": await run_track1_epistemic_fidelity(),
         "track2_scoped_constraints": await run_track2_scoped_constraints(),
@@ -3380,6 +3566,7 @@ async def record_all(label: str) -> dict[str, Any]:
         "track7_round4_provenance_arbitration_and_prefix": await run_track7_round4_provenance_arbitration_and_prefix(),
         "track8_round5_concrete_mechanisms": await run_track8_round5_concrete_mechanisms(),
         "track9_round6_concrete_mechanisms": await run_track9_round6_concrete_mechanisms(),
+        "track10_round7_concrete_mechanisms": await run_track10_round7_concrete_mechanisms(),
     }
     performance = await run_performance_tracks()
     return {

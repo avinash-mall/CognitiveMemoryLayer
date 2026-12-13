@@ -1,7 +1,7 @@
 # CML Evaluation Report: LoCoMo-Plus (2,387 Samples), LongMemEval-V2 (451 Questions) & v3.4.0 Subconscious Recall A/B
 
 **Date:** 2026-12-13  
-**CML Version:** 3.4 (`v3.4.0` Continuous Subconscious Associative Recall + Cognitive Fidelity Rounds 3–6 + Whole-Brain Architecture)
+**CML Version:** 3.4 (`v3.4.0` Continuous Subconscious Associative Recall + Cognitive Fidelity Rounds 3–7 + Whole-Brain Architecture)
 
 ## Executive Summary Across Benchmarks
 
@@ -9,7 +9,7 @@
 | :--- | :--- | :--- | :---: | :--- | :---: | :--- |
 | **Continuous Subconscious A/B** *(Suite 1: Open-Weights `v3.4.0`)* | `5` multi-hop + negative-control scenarios (`max_results=2`) | Local `qwen4-35b-a3b` + `nomic-embed-text-v2-moe` | **`5 / 5` (`100%`)** vs `2 / 5` (`40%`) baseline | All 4 2-hop chains resolved (`12.2 s` vs `41.7 s`, `3.4x` faster); `0.33–1.16 ms` probe; `0` false codegen interrupts; `0` tag leaks | **`$0.00`** | See [Part IV](#part-iv-continuous-subconscious-associative-recall-ab-benchmark-v340-2026-12-12) |
 | **Continuous Subconscious A/B** *(Suite 2: White-Box HF `v3.4.0`)* | `37` memories (CPU) | `Qwen/Qwen2.5-0.5B-Instruct` | **`Recall@5 = 1.00` (`100%`)** | Dual calibration **`9.6 s`** (`14.2x` speedup); `0.249 ms`/proj (`0.711 ms` 4-pathway `probe_sync`); `explicit_cue` & `latent_steering` > static | **`$0.00`** | See [Part IV](#part-iv-continuous-subconscious-associative-recall-ab-benchmark-v340-2026-12-12) |
-| **Cognitive Fidelity & Safety A/B** *(Rounds 1–6, `v3.4.0`, `63` proposals)* | `44` quality gates across `9` tracks + `5` latency tracks | Offline deterministic (`mock` + `FEATURES__USE_LLM_ENABLED=false`) | **`44 / 44` (`1.0000`)** | `+1.0000` on 5 Track-9 gates (`+0.6667` scoped-override); `-5.4%` packet-builder & `-5.3%` SQLite write `p50` | **`$0.00`** | [`v33_round6_2026-12-13_ab_summary.json`](results/v33_round6_2026-12-13_ab_summary.json) |
+| **Cognitive Fidelity & Safety A/B** *(Rounds 1–7, `v3.4.0`, `65` proposals)* | `46` quality gates across `10` tracks + `5` latency tracks | Offline deterministic (`mock` + `FEATURES__USE_LLM_ENABLED=false`) | **`46 / 46` (`1.0000`)** | `+1.0000` on both Track-10 gates; `-1.5%` reranker & `-9.5%` SQLite read `p50` | **`$0.00`** | [`v33_round7_2026-12-13_ab_summary.json`](results/v33_round7_2026-12-13_ab_summary.json) |
 | **LoCoMo-Plus** *(100% Local `v3.1` Whole-Brain)* | `2,387` samples (`6` chat categories) | Local `qwen3.8-27b` (`NVFP4` + `draft-mtp`) `LLM_INTERNAL` + QA + Judge | **71.01%** Overall (**73.41%** Factual) | **91.93%** Adversarial (**#1**), **59.10%** Cognitive (`72.28%` causal), **74.61%** Single-hop | **\$0.00** | [`locomo_plus_2026-12-03_cml_v3_1_qwen38_wholebrain_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-12-03_cml_v3_1_qwen38_wholebrain_full_2387_summary.json) |
 | **LoCoMo-Plus** *(Official Table 1)* | `2,387` samples (`6` chat categories) | `openai/gpt-4o` QA + `gemini-2.5-flash` Judge (`LLM_INTERNAL` on) | **66.65%** Overall (`69.99%` Factual) | **91.70%** Adversarial (**#1**), **50.12%** Cognitive (**#1**), **71.70%** Single-hop | Cloud | [`locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json) |
 | **LoCoMo-Plus** *(100% Local `v3.0`)* | `2,387` samples (`6` chat categories) | Local `qwen3.8-27b` (`IQ3_S` + `dflash2`) QA + Judge | **63.53%** Overall (`68.40%` Factual) | **82.06%** Adversarial, **70.25%** Temporal, **70.21%** Single-hop | **\$0.00** | [`locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json) |
@@ -484,6 +484,44 @@ Evaluated deterministically back-to-back offline on `2026-12-13` (`EMBEDDING_INT
 | `e2e_embedded_read_ms` (`n=60`) | `p95_ms` | `38.5283` | `43.2598` | `+4.7315` | `+12.3%` |
 | `e2e_embedded_read_ms` (`n=60`) | `p99_ms` | `62.3139` | `71.2866` | `+8.9727` | `+14.4%` |
 | `e2e_embedded_read_ms` (`n=60`) | `mean_ms` | `31.8235` | `33.8978` | `+2.0743` | `+6.5%` |
+
+### Round-7 Concrete Mechanisms A/B (`2026-12-13`, `46 / 46`)
+
+Evaluated deterministically back-to-back offline on `2026-12-13` (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`) comparing `control_round7_paired` (`HEAD` `7d8151d`) against `treatment_round7_paired` across all 10 tracks (`46` quality metrics covering `65` graduated OpenClaw suggestions + `5` latency benchmarks; committed artifact: [`results/v33_round7_2026-12-13_ab_summary.json`](results/v33_round7_2026-12-13_ab_summary.json)). All **`46 / 46`** quality metrics reach **`1.0000`**: all `44` Tracks 1–9 metrics hold `1.0000 -> 1.0000` (`+0.0000`), and both Track 10 gates reach `1.0000` with lower reranker (`-1.5%` p50, `-28.9%` p99), embedded write (`-0.3%` p50), and embedded read (`-9.5%` p50) latency.
+
+#### Round-7 Quality A/B Results (`track10_round7_concrete_mechanisms`, 2 Metrics)
+
+| Track | Metric | `control_round7_paired` | `treatment_round7_paired` | Delta |
+| :--- | :--- | :---: | :---: | :---: |
+| `track10_round7_concrete_mechanisms` | `origin_linked_heuristic_demotion_rate` | `0.0000` (`0/3`) | **`1.0000` (`3/3`)** | **`+1.0000`** |
+| `track10_round7_concrete_mechanisms` | `per_source_measurement_retention_rate` | `0.0000` (`0/3`) | **`1.0000` (`3/3`)** | **`+1.0000`** |
+
+*(Tracks 1–9 remain `1.0000` across all `44` metrics in both `control_round7_paired` and `treatment_round7_paired`.)*
+
+#### Round-7 Latency Performance A/B Results (`p50`, `p95`, `p99`, `mean` in ms)
+
+| Benchmark | Metric | `control_round7_paired` | `treatment_round7_paired` | Delta (ms) | Delta (%) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `reranker_50_candidates_ms` (`n=200`) | `p50_ms` | `5.9593` | **`5.8673`** | `-0.0920` | **`-1.5%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `p95_ms` | `6.5953` | **`6.5137`** | `-0.0816` | **`-1.2%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `p99_ms` | `9.3050` | **`6.6162`** | `-2.6888` | **`-28.9%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `mean_ms` | `6.1149` | **`5.9168`** | `-0.1981` | **`-3.2%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p50_ms` | `1.2557` | **`1.2553`** | `-0.0004` | **`-0.0%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p95_ms` | `1.3772` | `1.5489` | `+0.1717` | `+12.5%` |
+| `packet_builder_30_items_ms` (`n=200`) | `p99_ms` | `1.6599` | **`1.6275`** | `-0.0324` | **`-2.0%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `mean_ms` | `1.2737` | `1.2979` | `+0.0242` | `+1.9%` |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p50_ms` | `0.0634` | `0.0645` | `+0.0011` | `+1.7%` |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p95_ms` | `0.0687` | `0.1215` | `+0.0528` | `+76.9%` |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p99_ms` | `0.0712` | `0.1469` | `+0.0757` | `+106.3%` |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `mean_ms` | `0.0639` | `0.0718` | `+0.0079` | `+12.4%` |
+| `e2e_embedded_write_ms` (`n=60`) | `p50_ms` | `1.6794` | **`1.6742`** | `-0.0052` | **`-0.3%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `p95_ms` | `1.9235` | **`1.9223`** | `-0.0012` | **`-0.1%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `p99_ms` | `2.0489` | `2.0694` | `+0.0205` | `+1.0%` |
+| `e2e_embedded_write_ms` (`n=60`) | `mean_ms` | `1.7102` | **`1.6965`** | `-0.0137` | **`-0.8%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `p50_ms` | `31.2146` | **`28.2527`** | `-2.9619` | **`-9.5%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `p95_ms` | `35.6180` | **`34.3858`** | `-1.2322` | **`-3.5%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `p99_ms` | `59.8559` | `63.1888` | `+3.3329` | `+5.6%` |
+| `e2e_embedded_read_ms` (`n=60`) | `mean_ms` | `32.4099` | **`30.1428`** | `-2.2671` | **`-7.0%`** |
 
 ---
 

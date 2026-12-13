@@ -106,6 +106,8 @@ _CORE_ACTION_VERBS: frozenset[str] = frozenset(
 )
 _CONTRA_PAIR_PREFIX = "[contra_pair:"
 _EVENT_REF_PREFIX = "[event_ref:"
+_ORIGIN_IDS_PREFIX = "[origin_ids:"
+_ORIGIN_UNVERIFIED_TAG = "[origin_unverified]"
 
 
 def _tokenize_prescription(clause: str) -> tuple[bool, frozenset[str]]:
@@ -161,34 +163,63 @@ def _encode_pitfalls_for_storage(
     pitfalls: list[str],
     contradiction_pair_key: str | None,
     event_ref: str | None,
+    origin_episode_ids: list[str] | None = None,
+    origin_unverified: bool = False,
 ) -> list[str]:
     out = [
         p
         for p in pitfalls
-        if p and not p.startswith(_CONTRA_PAIR_PREFIX) and not p.startswith(_EVENT_REF_PREFIX)
+        if p
+        and not p.startswith(_CONTRA_PAIR_PREFIX)
+        and not p.startswith(_EVENT_REF_PREFIX)
+        and not p.startswith(_ORIGIN_IDS_PREFIX)
+        and p != _ORIGIN_UNVERIFIED_TAG
     ]
     if contradiction_pair_key:
         out.append(f"{_CONTRA_PAIR_PREFIX}{contradiction_pair_key}]")
     if event_ref:
         out.append(f"{_EVENT_REF_PREFIX}{event_ref}]")
+    dedup_origins: list[str] = []
+    seen_o: set[str] = set()
+    for oid in origin_episode_ids or []:
+        s_oid = str(oid).strip()
+        if s_oid and s_oid not in seen_o:
+            seen_o.add(s_oid)
+            dedup_origins.append(s_oid)
+    if dedup_origins:
+        out.append(f"{_ORIGIN_IDS_PREFIX}{','.join(dedup_origins)}]")
+    if origin_unverified:
+        out.append(_ORIGIN_UNVERIFIED_TAG)
     return out
 
 
 def _decode_pitfalls_from_storage(
     raw_pitfalls: list[str] | None,
-) -> tuple[list[str], str | None, str | None]:
+) -> tuple[list[str], str | None, str | None, list[str], bool]:
     clean: list[str] = []
     pair_key: str | None = None
     ev_ref: str | None = None
+    origin_ids: list[str] = []
+    seen_o: set[str] = set()
+    origin_unverified = False
     for p in raw_pitfalls or []:
         s = str(p or "")
         if s.startswith(_CONTRA_PAIR_PREFIX) and s.endswith("]"):
             pair_key = s[len(_CONTRA_PAIR_PREFIX) : -1] or None
         elif s.startswith(_EVENT_REF_PREFIX) and s.endswith("]"):
             ev_ref = s[len(_EVENT_REF_PREFIX) : -1] or None
+        elif s.startswith(_ORIGIN_IDS_PREFIX) and s.endswith("]"):
+            raw_ids = s[len(_ORIGIN_IDS_PREFIX) : -1]
+            for part in raw_ids.split(","):
+                o = part.strip()
+                if o and o not in seen_o:
+                    seen_o.add(o)
+                    origin_ids.append(o)
+        elif s == _ORIGIN_UNVERIFIED_TAG:
+            origin_unverified = True
         elif s:
             clean.append(s)
-    return clean, pair_key, ev_ref
+    return clean, pair_key, ev_ref, origin_ids, origin_unverified
 
 
 @dataclass
@@ -206,6 +237,8 @@ class ProceduralSkill:
     embedding: list[float] | None = None
     contradiction_pair_key: str | None = None
     event_ref: str | None = None
+    origin_episode_ids: list[str] = field(default_factory=list)
+    origin_unverified: bool = False
 
     def format_playbook_line(self, max_steps: int = 10, max_pitfalls: int = 5) -> str:
         parts = [f"When: {self.trigger_pattern}"]
@@ -217,6 +250,8 @@ class ProceduralSkill:
             parts.append(f"ConflictPair: {self.contradiction_pair_key}")
         if self.event_ref:
             parts.append(f"EventRef: {self.event_ref}")
+        if self.origin_unverified:
+            parts.append("OriginStatus: origin-unverified")
         total = max(1, self.success_count + self.failure_count)
         rate = self.success_count / total
         parts.append(f"(weight={self.synaptic_weight:.2f}, reliability={rate:.0%})")
@@ -234,6 +269,8 @@ class ProceduralSkill:
             "embedding": self.embedding,
             "contradiction_pair_key": self.contradiction_pair_key,
             "event_ref": self.event_ref,
+            "origin_episode_ids": self.origin_episode_ids,
+            "origin_unverified": self.origin_unverified,
         }
 
 
@@ -279,8 +316,8 @@ class ProceduralMemoryEngine:
                             .limit(500)
                         )
                         for row in res.scalars().all():
-                            clean_pf, pair_k, ev_ref = _decode_pitfalls_from_storage(
-                                list(row.pitfalls or [])
+                            clean_pf, pair_k, ev_ref, origin_ids, origin_unv = (
+                                _decode_pitfalls_from_storage(list(row.pitfalls or []))
                             )
                             bucket[row.skill_key] = ProceduralSkill(
                                 skill_key=row.skill_key,
@@ -294,6 +331,8 @@ class ProceduralMemoryEngine:
                                 embedding=list(row.embedding_json) if row.embedding_json else None,
                                 contradiction_pair_key=pair_k,
                                 event_ref=ev_ref,
+                                origin_episode_ids=origin_ids,
+                                origin_unverified=origin_unv,
                             )
                 except Exception:
                     pass
@@ -304,8 +343,8 @@ class ProceduralMemoryEngine:
                 try:
                     rows = await self.sqlite_store.load_procedural_skills(tenant_id)
                     for r in rows:
-                        clean_pf, pair_k, ev_ref = _decode_pitfalls_from_storage(
-                            list(r.get("pitfalls") or [])
+                        clean_pf, pair_k, ev_ref, origin_ids, origin_unv = (
+                            _decode_pitfalls_from_storage(list(r.get("pitfalls") or []))
                         )
                         bucket[r["skill_key"]] = ProceduralSkill(
                             skill_key=r["skill_key"],
@@ -319,12 +358,29 @@ class ProceduralMemoryEngine:
                             embedding=r.get("embedding"),
                             contradiction_pair_key=r.get("contradiction_pair_key") or pair_k,
                             event_ref=r.get("event_ref") or ev_ref,
+                            origin_episode_ids=list(r.get("origin_episode_ids") or origin_ids),
+                            origin_unverified=bool(r.get("origin_unverified", origin_unv)),
                         )
                 except Exception:
                     pass
 
             self._hydrated.add(tenant_id)
         return bucket
+
+    @staticmethod
+    def _merge_origin_ids(
+        existing_ids: list[str] | None,
+        incoming_ids: list[str] | None,
+        event_ref: str | None,
+    ) -> list[str]:
+        merged: list[str] = []
+        seen: set[str] = set()
+        for raw in [*(existing_ids or []), *(incoming_ids or []), event_ref]:
+            s = str(raw or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                merged.append(s)
+        return merged
 
     async def upsert_skill(
         self,
@@ -337,12 +393,17 @@ class ProceduralMemoryEngine:
         is_success: bool = True,
         skill_key: str | None = None,
         event_ref: str | None = None,
+        origin_episode_ids: list[str] | None = None,
     ) -> ProceduralSkill:
         bucket = await self._ensure_hydrated(tenant_id)
         skey = skill_key or self.make_skill_key(trigger_pattern)
         existing = bucket.get(skey)
         clean_steps = [str(st).strip() for st in (steps or []) if str(st).strip()]
         clean_pitfalls = [str(pf).strip() for pf in (pitfalls or []) if str(pf).strip()]
+        clean_incoming_origins = [
+            str(oid).strip() for oid in (origin_episode_ids or []) if str(oid).strip()
+        ]
+        has_rederivation_origins = bool(clean_incoming_origins)
 
         if existing is not None:
             conflict = _detect_prescription_conflict(
@@ -377,6 +438,11 @@ class ProceduralMemoryEngine:
                     )
                     if event_ref:
                         pair_existing.event_ref = event_ref
+                    pair_existing.origin_episode_ids = self._merge_origin_ids(
+                        pair_existing.origin_episode_ids, clean_incoming_origins, event_ref
+                    )
+                    if has_rederivation_origins:
+                        pair_existing.origin_unverified = False
                     pair_skill = pair_existing
                 else:
                     emb: list[float] | None = existing.embedding
@@ -398,6 +464,9 @@ class ProceduralMemoryEngine:
                         embedding=emb,
                         contradiction_pair_key=skey,
                         event_ref=event_ref,
+                        origin_episode_ids=self._merge_origin_ids(
+                            None, clean_incoming_origins, event_ref
+                        ),
                     )
                     bucket[pair_key] = pair_skill
                 await self._persist_skill(tenant_id, pair_skill)
@@ -416,6 +485,11 @@ class ProceduralMemoryEngine:
             existing.synaptic_weight = max(0.2, min(2.5, existing.synaptic_weight + weight_delta))
             if event_ref:
                 existing.event_ref = event_ref
+            existing.origin_episode_ids = self._merge_origin_ids(
+                existing.origin_episode_ids, clean_incoming_origins, event_ref
+            )
+            if has_rederivation_origins:
+                existing.origin_unverified = False
             skill = existing
         else:
             emb = None
@@ -438,15 +512,56 @@ class ProceduralMemoryEngine:
                 synaptic_weight=max(0.2, min(2.5, 1.0 + weight_delta)),
                 embedding=emb,
                 event_ref=event_ref,
+                origin_episode_ids=self._merge_origin_ids(None, clean_incoming_origins, event_ref),
             )
             bucket[skey] = skill
 
         await self._persist_skill(tenant_id, skill)
         return skill
 
+    async def propagate_tombstones(
+        self,
+        tenant_id: str,
+        forgotten_ids: list[str],
+        action: str = "delete",
+    ) -> int:
+        """Mark or discount procedural skills whose origin episodes were forgotten."""
+        _ = action
+        bucket = await self._ensure_hydrated(tenant_id)
+        if not bucket or not forgotten_ids:
+            return 0
+        forgotten_set = {str(fid).strip() for fid in forgotten_ids if str(fid).strip()}
+        if not forgotten_set:
+            return 0
+
+        affected = 0
+        for skill in list(bucket.values()):
+            linked_origins = set(skill.origin_episode_ids) | (
+                {str(skill.event_ref).strip()} if skill.event_ref else set()
+            )
+            if not (linked_origins & forgotten_set):
+                continue
+
+            remaining_origins = [
+                oid for oid in skill.origin_episode_ids if oid not in forgotten_set
+            ]
+            skill.origin_episode_ids = remaining_origins
+            if not remaining_origins:
+                skill.origin_unverified = True
+                skill.synaptic_weight = max(0.2, round(skill.synaptic_weight * 0.5, 4))
+            else:
+                skill.synaptic_weight = max(0.2, round(skill.synaptic_weight * 0.8, 4))
+            await self._persist_skill(tenant_id, skill)
+            affected += 1
+        return affected
+
     async def _persist_skill(self, tenant_id: str, skill: ProceduralSkill) -> None:
         encoded_pitfalls = _encode_pitfalls_for_storage(
-            skill.pitfalls, skill.contradiction_pair_key, skill.event_ref
+            skill.pitfalls,
+            skill.contradiction_pair_key,
+            skill.event_ref,
+            skill.origin_episode_ids,
+            skill.origin_unverified,
         )
         if self.pg_session_factory is not None:
             try:
@@ -724,12 +839,14 @@ class ProceduralMemoryEngine:
             if result is None:
                 continue
             final_trigger, steps, pitfalls, is_success = result
+            origin_ids = [str(r.id) for _, r in group if getattr(r, "id", None) is not None]
             await self.upsert_skill(
                 tenant_id,
                 final_trigger,
                 steps=steps,
                 pitfalls=pitfalls,
                 is_success=is_success,
+                origin_episode_ids=origin_ids or None,
             )
             compiled += 1
 
