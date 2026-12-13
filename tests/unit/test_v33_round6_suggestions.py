@@ -468,7 +468,7 @@ def test_openai_helper_chat_sanitizes_extra_messages_and_records_violations() ->
         choices=[SimpleNamespace(message=SimpleNamespace(content="Done."))]
     )
 
-    helper = CMLOpenAIHelper(mock_memory, mock_openai)
+    helper = CMLOpenAIHelper(mock_memory, mock_openai, model="gpt-4o-mini")
     reply = helper.chat(
         "What Python version?",
         extra_messages=[
