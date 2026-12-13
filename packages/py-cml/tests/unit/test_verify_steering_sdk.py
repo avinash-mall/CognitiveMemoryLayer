@@ -9,8 +9,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
 import cml
 import cml.models as sdk_models
@@ -183,7 +181,11 @@ def _install_fake_diagnostics(
 
 def test_steering_contract_reexports_and_validation() -> None:
     """All 5 steering models share canonical identity across cml_contracts, src.api.schemas, and cml."""
-    from src.api import schemas as server_schemas
+    server_schemas: Any | None
+    try:
+        from src.api import schemas as server_schemas
+    except ModuleNotFoundError:
+        server_schemas = None
 
     for name in (
         "LayerSteeringDelta",
@@ -193,10 +195,11 @@ def test_steering_contract_reexports_and_validation() -> None:
         "SteeringVerificationResponse",
     ):
         canonical = getattr(contracts_models, name)
-        assert getattr(server_schemas, name) is canonical
+        if server_schemas is not None:
+            assert getattr(server_schemas, name) is canonical
+            assert name in server_schemas.__all__
         assert getattr(sdk_models, name) is canonical
         assert getattr(cml, name) is canonical
-        assert name in server_schemas.__all__
         assert name in sdk_models.__all__
         assert name in cml.__all__
 
@@ -443,6 +446,10 @@ async def test_embedded_verify_steering(monkeypatch: pytest.MonkeyPatch) -> None
 
 def test_fastapi_verify_steering_route(monkeypatch: pytest.MonkeyPatch) -> None:
     """POST /api/v1/memory/verify_steering invokes SteeringDiagnosticVerifier and validates output."""
+    pytest.importorskip("fastapi")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
     from src.api import routes
 
     captured: list[dict[str, Any]] = []

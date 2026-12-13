@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -22,6 +23,7 @@ from .resonance_index import (
     SingleFlightEmbedCoalescer,
     SubconsciousProbeEngine,
     TenantResonanceIndex,
+    _iter_alnum_codes,
     get_tenant_resonance_registry,
 )
 from .schemas import SUBCONSCIOUS_SYSTEM_CONDITIONING, SubconsciousConfig
@@ -30,10 +32,8 @@ _logger = get_logger(__name__)
 
 _STOP_TOKENS: list[str] = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"]
 _CLAUSE_PUNCT_CHARS = frozenset(".?!;\n")
-_THINK_BLOCK_RE = re.compile(r"<think>([\s\S]*?)</think>", re.IGNORECASE)
 _CLOUD_OPENAI_CHAT_ONLY_PREFIXES = ("gpt-4o", "gpt-4-", "gpt-3.5", "o1", "o3", "o4")
 _PROMPT_PROPER_NOUN_RE = re.compile(r"\b[A-Z][a-zA-Z0-9_-]{2,}\b")
-_PROMPT_ALNUM_CODE_RE = re.compile(r"\b[a-zA-Z]+[-_]?[0-9]+[a-zA-Z0-9_-]*\b")
 
 
 def _extract_prompt_anchors(prompt: str) -> set[str]:
@@ -43,8 +43,8 @@ def _extract_prompt_anchors(prompt: str) -> set[str]:
         return anchors
     for m in _PROMPT_PROPER_NOUN_RE.finditer(prompt):
         anchors.add(m.group(0).lower())
-    for m in _PROMPT_ALNUM_CODE_RE.finditer(prompt):
-        anchors.add(m.group(0).lower())
+    for code in _iter_alnum_codes(prompt):
+        anchors.add(code)
     return anchors
 
 
@@ -75,21 +75,31 @@ def _split_think_and_visible(
     has_close = "</think>" in lower
 
     if has_open and has_close:
-        thinking_parts = [
-            m.group(1).strip() for m in _THINK_BLOCK_RE.finditer(text) if m.group(1).strip()
-        ]
-        remainder = _THINK_BLOCK_RE.sub("", text)
-        rem_lower = remainder.lower()
-        if "<think>" in rem_lower:
-            open_idx = rem_lower.find("<think>")
-            before_unclosed = remainder[:open_idx]
-            unclosed_think = remainder[open_idx + len("<think>") :].strip()
-            if unclosed_think:
-                thinking_parts.append(unclosed_think)
-            visible_raw = before_unclosed.strip()
-        else:
-            visible_raw = remainder.strip()
+        open_tag = "<think>"
+        close_tag = "</think>"
+        thinking_parts: list[str] = []
+        visible_chunks: list[str] = []
+        pos = 0
+        n = len(text)
+        while pos < n:
+            open_idx = lower.find(open_tag, pos)
+            if open_idx == -1:
+                visible_chunks.append(text[pos:])
+                break
+            visible_chunks.append(text[pos:open_idx])
+            body_start = open_idx + len(open_tag)
+            close_idx = lower.find(close_tag, body_start)
+            if close_idx == -1:
+                unclosed_think = text[body_start:].strip()
+                if unclosed_think:
+                    thinking_parts.append(unclosed_think)
+                break
+            inner = text[body_start:close_idx].strip()
+            if inner:
+                thinking_parts.append(inner)
+            pos = close_idx + len(close_tag)
 
+        visible_raw = "".join(visible_chunks).strip()
         thinking_text = "\n".join(thinking_parts).strip()
         final_visible = (strip_recalled_tags(visible_raw) if strip_tags else visible_raw).strip()
         if strip_tags:
@@ -166,9 +176,13 @@ def _is_hf_model_registered(runtime: Any, model_id: str) -> bool:
 
 
 def _is_cloud_openai_chat_only(base_url: str, model_name: str) -> bool:
-    low_url = (base_url or "").lower()
+    raw_url = (base_url or "").strip()
+    if not raw_url:
+        return False
+    parsed = urlparse(raw_url if "://" in raw_url else f"https://{raw_url}")
+    host = (parsed.hostname or "").lower()
     low_model = (model_name or "").lower()
-    return "api.openai.com" in low_url and any(
+    return host == "api.openai.com" and any(
         pref in low_model for pref in _CLOUD_OPENAI_CHAT_ONLY_PREFIXES
     )
 

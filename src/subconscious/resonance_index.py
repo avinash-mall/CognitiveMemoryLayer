@@ -28,7 +28,40 @@ _QUARANTINED_STATES = frozenset({"pending", "unverified", "quarantined"})
 _DIALOGUE_LINE_RE = re.compile(r"(?im)(?:^|\n)\s*(?:user|assistant|human|ai)\s*:")
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
 _PROPER_NOUN_RE = re.compile(r"\b[A-Z][a-zA-Z0-9_-]{2,}\b")
-_ALNUM_CODE_RE = re.compile(r"\b[a-zA-Z]+[-_]?[0-9]+[a-zA-Z0-9_-]*\b")
+
+
+def _iter_alnum_codes(text: str) -> list[str]:
+    """Extract lowercased alpha-digit identifier tokens in O(N) time without regex backtracking."""
+    out: list[str] = []
+    if not text:
+        return out
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if (
+            ch.isascii()
+            and ch.isalpha()
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+        ):
+            j = i + 1
+            while j < n and text[j].isascii() and text[j].isalpha():
+                j += 1
+            sep_j = j + 1 if (j < n and text[j] in "-_") else j
+            if sep_j < n and text[sep_j].isascii() and text[sep_j].isdigit():
+                k = sep_j + 1
+                while k < n and ((text[k].isascii() and text[k].isalnum()) or text[k] in "_-"):
+                    k += 1
+                while k > sep_j and text[k - 1] == "-":
+                    k -= 1
+                out.append(text[i:k].lower())
+                i = k
+                continue
+            i = j
+            continue
+        i += 1
+    return out
+
 
 _LEXICAL_STOPWORDS = frozenset(
     {
@@ -183,8 +216,8 @@ def _extract_lexical_features(text: str) -> tuple[set[str], set[str]]:
         if low not in _LEXICAL_STOPWORDS:
             anchors.add(low)
 
-    for m in _ALNUM_CODE_RE.finditer(text or ""):
-        anchors.add(m.group(0).lower())
+    for code in _iter_alnum_codes(text or ""):
+        anchors.add(code)
 
     for raw in _TOKEN_RE.findall(text or ""):
         low = raw.lower()

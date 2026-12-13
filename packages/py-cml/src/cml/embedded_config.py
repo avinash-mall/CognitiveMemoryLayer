@@ -46,11 +46,21 @@ def _env_int(key: str, default: int = 0) -> int:
         return default
 
 
+_VALID_EMBEDDING_PROVIDERS = ("openai", "local", "openai_compatible", "vllm", "ollama", "mock")
+
+
+def _default_embedding_provider() -> Any:
+    prov = _env("EMBEDDING_INTERNAL__PROVIDER")
+    if prov in _VALID_EMBEDDING_PROVIDERS:
+        return prov
+    return "local"
+
+
 class EmbeddedEmbeddingConfig(BaseModel):
     """Embedding configuration for embedded mode. Read from .env: EMBEDDING_INTERNAL__*."""
 
     provider: Literal["openai", "local", "openai_compatible", "vllm", "ollama", "mock"] = Field(
-        default="local"
+        default_factory=_default_embedding_provider
     )
     model: str = Field(
         default="",
@@ -65,13 +75,8 @@ class EmbeddedEmbeddingConfig(BaseModel):
     def from_env(cls, data: object) -> object:
         if not isinstance(data, dict):
             return data
-        prov = _env("EMBEDDING_INTERNAL__PROVIDER")
-        if (
-            not data.get("provider")
-            and prov
-            and prov in ("openai", "local", "openai_compatible", "vllm", "ollama", "mock")
-        ):
-            data = {**data, "provider": prov}
+        if "provider" in data and not data.get("provider"):
+            data = {k: v for k, v in data.items() if k != "provider"}
         if (not data.get("model") or data.get("model") == "") and _env("EMBEDDING_INTERNAL__MODEL"):
             data = {**data, "model": _env("EMBEDDING_INTERNAL__MODEL")}
         if (not data.get("model") or data.get("model") == "") and _env(

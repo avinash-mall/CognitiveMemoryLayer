@@ -11,11 +11,8 @@ import numpy as np
 
 from .schemas import ProbeEnvelope, ResonanceCandidate, SubconsciousConfig, SubconsciousCueEvent
 
-RECALLED_TAG_RE = re.compile(r"\n?\[Recalled:\s*[^\]]*\]\n?", re.IGNORECASE)
+RECALLED_TAG_RE = re.compile(r"\n?\[Recalled:[^\]]*\]\n?", re.IGNORECASE)
 
-_TRUNCATED_RECALLED_RE = re.compile(r"[ \t]*\n*\[Recalled:[^\]]*$", re.IGNORECASE)
-_UNCLOSED_RECALLED_RE = re.compile(r"\[Recalled:", re.IGNORECASE)
-_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
 _DIALOGUE_PREFIX_RE = re.compile(r"^(?:user|assistant|human|ai)\s*:\s*", re.IGNORECASE)
 _DISCOURSE_MARKER_RE = re.compile(
     r"(?:^|[\s(>\"'])(?:Wait|Actually|However|Hmm),\s?$",
@@ -178,41 +175,60 @@ _IRREGULAR_3SG: dict[str, str] = {
 
 
 def strip_recalled_tags(text: str) -> str:
-    """Strip [Recalled: ...] blocks cleanly without leaving extra blank lines or glued words."""
+    """Strip [Recalled: ...] blocks cleanly in O(N) time without regex backtracking."""
     if not text:
         return ""
 
-    # Collect matches using RECALLED_TAG_RE and adjust adjacent spacing cleanly
+    lower = text.lower()
+    tag = "[recalled:"
+    tag_len = len(tag)
+    n = len(text)
     pieces: list[str] = []
     cursor = 0
-    for match in RECALLED_TAG_RE.finditer(text):
-        start, end = match.span()
-        matched = match.group(0)
-        pieces.append(text[cursor:start])
+    truncated_at_end = False
 
-        has_lead_nl = matched.startswith("\n")
-        has_trail_nl = matched.endswith("\n")
+    while cursor < n:
+        idx = lower.find(tag, cursor)
+        if idx == -1:
+            pieces.append(text[cursor:])
+            break
+
+        close_idx = text.find("]", idx + tag_len)
+        if close_idx == -1:
+            pieces.append(text[cursor:idx])
+            truncated_at_end = True
+            break
+
+        start = idx - 1 if (idx > cursor and text[idx - 1] == "\n") else idx
+        end = (
+            close_idx + 2 if (close_idx + 1 < n and text[close_idx + 1] == "\n") else close_idx + 1
+        )
+
+        pieces.append(text[cursor:start])
+        has_lead_nl = start < idx
+        has_trail_nl = end > close_idx + 1
         before = text[start - 1] if start > 0 else ""
-        after = text[end] if end < len(text) else ""
+        after = text[end] if end < n else ""
 
         if has_lead_nl and has_trail_nl:
-            if start > 0 and end < len(text):
+            if start > 0 and end < n:
                 pieces.append("\n")
         elif has_lead_nl or has_trail_nl:
             pass
         else:
             if before == " " and after == " ":
-                # Collapse double space across removed inline tag
-                pieces[-1] = pieces[-1][:-1]
+                if pieces[-1].endswith(" "):
+                    pieces[-1] = pieces[-1][:-1]
             elif before and not before.isspace() and after and not after.isspace():
                 pieces.append(" ")
 
         cursor = end
 
-    pieces.append(text[cursor:])
     cleaned = "".join(pieces)
-    cleaned = _TRUNCATED_RECALLED_RE.sub("", cleaned)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    if truncated_at_end:
+        cleaned = cleaned.rstrip("\n").rstrip(" \t")
+    while "\n\n\n" in cleaned:
+        cleaned = cleaned.replace("\n\n\n", "\n\n")
     return cleaned.strip(" ") if cleaned.startswith(" ") or cleaned.endswith(" ") else cleaned
 
 
@@ -367,14 +383,12 @@ class BoundaryDetector:
         text = accumulated_text.replace("\r\n", "\n")
 
         # 1. Suppress inside unclosed [Recalled: ...]
-        last_recall = None
-        for m in _UNCLOSED_RECALLED_RE.finditer(text):
-            last_recall = m.start()
-        if last_recall is not None and text.find("]", last_recall) == -1:
+        lower = text.lower()
+        last_recall = lower.rfind("[recalled:")
+        if last_recall != -1 and text.find("]", last_recall) == -1:
             return False
 
         # 2. Suppress inside unclosed <tool_call>...</tool_call>
-        lower = text.lower()
         open_tc = lower.rfind("<tool_call")
         if open_tc != -1:
             close_tc = lower.rfind("</tool_call>", open_tc)
@@ -386,19 +400,21 @@ class BoundaryDetector:
             return False
 
         # 4. Suppress inside unbalanced structured JSON objects/arrays
-        scrubbed = _CODE_BLOCK_RE.sub(" ", RECALLED_TAG_RE.sub(" ", text))
+        no_recalled = strip_recalled_tags(text)
+        scrubbed = " ".join(no_recalled.split("```")[::2])
         if BoundaryDetector._has_unbalanced_json(scrubbed):
             return False
 
         # 5. Require natural BPE-safe boundary at the end of accumulated_text
         if text.endswith((". ", ".\n", "? ", "?\n", "! ", "!\n", "; ", ";\n", ":\n", "\n\n")):
             return True
-        if _NEWLINE_BOUNDARY_RE.search(text):
+        tail = text[-128:]
+        if _NEWLINE_BOUNDARY_RE.search(tail):
             return True
-        if _BPE_SENTENCE_END_RE.search(text):
+        if _BPE_SENTENCE_END_RE.search(tail):
             return True
 
-        return bool(_DISCOURSE_MARKER_RE.search(text))
+        return bool(_DISCOURSE_MARKER_RE.search(tail))
 
     @staticmethod
     def _scan_json_depths(snippet: str) -> tuple[int, int]:
