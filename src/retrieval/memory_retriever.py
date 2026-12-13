@@ -566,12 +566,15 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         for old_id in list(edges.keys()):
             curr = old_id
             visited: set[str] = {curr}
+            chain_ancestors: list[str] = [curr]
             for _ in range(8):
                 nxt = edges.get(curr)
                 if not nxt or nxt in visited:
                     break
                 visited.add(nxt)
                 curr = nxt
+                if nxt in edges:
+                    chain_ancestors.append(nxt)
             term_id = curr
             if term_id == old_id or term_id not in by_id or old_id not in by_id:
                 continue
@@ -588,6 +591,37 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 float(term_meta.get("_supersession_floor") or 0.0), inherited
             )
             term_meta["supersedes_resolved_from"] = old_id
+
+            existing_prov = list(term_meta.get("correction_provenance") or [])
+            seen_prov_ids = {
+                str(p.get("superseded_id"))
+                for p in existing_prov
+                if isinstance(p, dict) and p.get("superseded_id")
+            }
+            prov_obj = getattr(term_cand.record, "provenance", None)
+            prov_src = getattr(prov_obj, "source", "") if prov_obj is not None else ""
+            prov_src_str = str(getattr(prov_src, "value", prov_src) or "")
+            for anc_id in chain_ancestors:
+                if anc_id == term_id or anc_id in seen_prov_ids or anc_id not in by_id:
+                    continue
+                anc_rec = by_id[anc_id].record
+                anc_meta = getattr(anc_rec, "metadata", None) or {}
+                existing_prov.append(
+                    {
+                        "superseded_id": str(anc_id),
+                        "superseded_claim_excerpt": str(getattr(anc_rec, "text", "") or "")[:160],
+                        "superseded_at": str(anc_meta.get("superseded_at") or ""),
+                        "corrector": str(term_meta.get("corrector") or prov_src_str),
+                        "rationale": str(
+                            term_meta.get("correction_rationale")
+                            or term_meta.get("rationale")
+                            or ""
+                        ),
+                    }
+                )
+                seen_prov_ids.add(str(anc_id))
+            if existing_prov:
+                term_meta["correction_provenance"] = existing_prov
             term_cand.record.metadata = term_meta
 
             old_meta = dict(getattr(old_cand.record, "metadata", None) or {})
@@ -1755,6 +1789,11 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     rm_merged = dict(retrieval_meta.get("reality_monitoring") or {})
                     rm_merged["conflicts"] = list(pkg_rm["conflicts"])
                     retrieval_meta["reality_monitoring"] = rm_merged
+                if isinstance(pkg_meta, dict):
+                    if "slot_provenance" in pkg_meta:
+                        retrieval_meta["slot_provenance"] = pkg_meta["slot_provenance"]
+                    if "precedence_drift" in pkg_meta:
+                        retrieval_meta["precedence_drift"] = pkg_meta["precedence_drift"]
 
                 if getattr(settings.features, "preplay_simulation_enabled", True) and (
                     is_cognitive_cue or proc_lines

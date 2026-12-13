@@ -90,6 +90,8 @@ class FactStoreLike(Protocol):
         tenant_id: str,
         key: str,
         include_historical: bool = False,
+        *,
+        scope: str | None = None,
     ) -> SemanticFact | None: ...
 
     async def get_tenant_profile(self, tenant_id: str) -> dict[str, Any]: ...
@@ -231,8 +233,17 @@ class NeocorticalStore:
         self,
         tenant_id: str,
         key: str,
+        include_historical: bool = False,
+        *,
+        scope: str | None = None,
     ) -> SemanticFact | None:
-        """Get a fact by key. Holistic: tenant-only."""
+        """Get a fact by key (optionally filtered to *scope*). Holistic: tenant-only."""
+        if scope is not None:
+            return await self.facts.get_fact(
+                tenant_id, key, include_historical=include_historical, scope=scope
+            )
+        if include_historical:
+            return await self.facts.get_fact(tenant_id, key, include_historical=True)
         return await self.facts.get_fact(tenant_id, key)
 
     async def get_tenant_profile(self, tenant_id: str) -> dict[str, Any]:

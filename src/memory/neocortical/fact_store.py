@@ -34,6 +34,33 @@ def _already_ended(valid_to: datetime | None) -> bool:
     return end is not None and now is not None and end <= now
 
 
+def _extract_fact_qualifiers(tags: list[str] | None) -> tuple[str | None, str | None, bool]:
+    """Extract ``(scope, axis, explicit_composes)`` qualifiers from fact ``context_tags``."""
+    scope: str | None = None
+    axis: str | None = None
+    explicit_composes = False
+    for raw_tag in tags or []:
+        t_low = str(raw_tag or "").strip().lower()
+        if t_low.startswith("scope:") and scope is None:
+            val = t_low[6:].strip()
+            if val:
+                scope = val
+        elif t_low.startswith("axis:") and axis is None:
+            val = t_low[5:].strip()
+            if val:
+                axis = val
+        elif t_low == "relation:composes":
+            explicit_composes = True
+    return scope, axis, explicit_composes
+
+
+def _append_unique_tag(tags: list[str] | None, tag: str) -> list[str]:
+    out = [str(t) for t in (tags or []) if t]
+    if tag not in out:
+        out.append(tag)
+    return out
+
+
 class SemanticFactStore:
     """
     Stores and manages semantic facts.
@@ -55,16 +82,33 @@ class SemanticFactStore:
         context_tags: list[str] | None = None,
         valid_to: datetime | None = None,
     ) -> SemanticFact:
-        """Insert or update a semantic fact. Holistic: tenant-only."""
+        """Insert or update a semantic fact with typed-triple scoping and retirement."""
         async with self.session_factory() as session:
             category, predicate = self._parse_key(key)
             schema = self._get_schema(key)
-            existing = await self._get_existing_fact(session, tenant_id, key)
+            current_rows = await self._get_existing_facts(session, tenant_id, key)
+            in_scope, in_axis, in_composes = _extract_fact_qualifiers(context_tags)
 
-            if existing:
+            matched: SemanticFactModel | None = None
+            for row in current_rows:
+                ex_scope, ex_axis, _ = _extract_fact_qualifiers(
+                    typing_cast("list[str] | None", getattr(row, "context_tags", None))
+                )
+                if (not in_composes or in_axis is not None) and (ex_scope, ex_axis) == (
+                    in_scope,
+                    in_axis,
+                ):
+                    matched = row
+                    break
+                elif in_composes and in_axis is None and (ex_scope, ex_axis) == (in_scope, None):
+                    if self._model_to_fact(row).value == value:
+                        matched = row
+                        break
+
+            if matched is not None:
                 return await self._update_fact(
                     session,
-                    existing,
+                    matched,
                     value,
                     confidence,
                     evidence_ids,
@@ -73,6 +117,30 @@ class SemanticFactStore:
                     valid_to,
                     context_tags=context_tags,
                 )
+
+            new_tags = list(context_tags or [])
+            if current_rows:
+                same_scope_sibling = any(
+                    _extract_fact_qualifiers(
+                        typing_cast("list[str] | None", getattr(sib, "context_tags", None))
+                    )[0]
+                    == in_scope
+                    for sib in current_rows
+                )
+                rel_tag = (
+                    "relation:composes"
+                    if (same_scope_sibling or in_composes)
+                    else "relation:scoped_parallel"
+                )
+                for sib in current_rows:
+                    sib_tags = _append_unique_tag(
+                        typing_cast("list[str] | None", getattr(sib, "context_tags", None)),
+                        rel_tag,
+                    )
+                    setattr(sib, "context_tags", sib_tags)
+                await session.flush()
+                new_tags = _append_unique_tag(new_tags, rel_tag)
+
             return await self._create_fact(
                 session,
                 tenant_id,
@@ -83,7 +151,7 @@ class SemanticFactStore:
                 confidence,
                 evidence_ids,
                 valid_from,
-                context_tags or [],
+                new_tags,
                 valid_to,
             )
 
@@ -92,8 +160,15 @@ class SemanticFactStore:
         tenant_id: str,
         key: str,
         include_historical: bool = False,
+        *,
+        scope: str | None = None,
     ) -> SemanticFact | None:
-        """Get a fact by key. Holistic: tenant-only."""
+        """Get a fact by key (optionally filtered to a ``scope:<value>`` tag). Holistic: tenant-only."""
+        scope_tag: str | None = None
+        if scope is not None and scope.strip():
+            s_low = scope.strip().lower()
+            scope_tag = s_low if s_low.startswith("scope:") else f"scope:{s_low}"
+
         async with self.session_factory() as session:
             q = select(SemanticFactModel).where(
                 and_(
@@ -112,10 +187,19 @@ class SemanticFactStore:
                         ),
                     )
                 )
-            q = q.order_by(SemanticFactModel.version.desc()).limit(1)
+            q = q.order_by(SemanticFactModel.version.desc(), SemanticFactModel.updated_at.desc())
+            if scope_tag is None:
+                q = q.limit(1)
+                result = await session.execute(q)
+                model = result.scalar_one_or_none()
+                return self._model_to_fact(model) if model else None
+
             result = await session.execute(q)
-            model = result.scalar_one_or_none()
-            return self._model_to_fact(model) if model else None
+            for row in result.scalars().all():
+                row_tags = [str(t).strip().lower() for t in (row.context_tags or [])]
+                if scope_tag in row_tags:
+                    return self._model_to_fact(row)
+            return None
 
     async def get_facts_by_category(
         self,
@@ -589,22 +673,36 @@ class SemanticFactStore:
                 await session.commit()
             return affected
 
+    async def _get_existing_facts(
+        self,
+        session: AsyncSession,
+        tenant_id: str,
+        key: str,
+    ) -> list[SemanticFactModel]:
+        """Get all existing current facts for *(tenant_id, key)* ordered newest first."""
+        q = (
+            select(SemanticFactModel)
+            .where(
+                and_(
+                    SemanticFactModel.tenant_id == tenant_id,
+                    SemanticFactModel.key == key,
+                    SemanticFactModel.is_current.is_(True),
+                )
+            )
+            .order_by(SemanticFactModel.version.desc(), SemanticFactModel.updated_at.desc())
+        )
+        result = await session.execute(q)
+        return list(result.scalars().all())
+
     async def _get_existing_fact(
         self,
         session: AsyncSession,
         tenant_id: str,
         key: str,
     ) -> SemanticFactModel | None:
-        """Get existing current fact as the ORM model (avoids double-fetch, LOW-10)."""
-        q = select(SemanticFactModel).where(
-            and_(
-                SemanticFactModel.tenant_id == tenant_id,
-                SemanticFactModel.key == key,
-                SemanticFactModel.is_current.is_(True),
-            )
-        )
-        result = await session.execute(q)
-        return result.scalar_one_or_none()
+        """Get highest-version existing current fact as the ORM model."""
+        rows = await self._get_existing_facts(session, tenant_id, key)
+        return rows[0] if rows else None
 
     async def _update_fact(
         self,
@@ -669,7 +767,9 @@ class SemanticFactStore:
         else:
             value_type = "str" if new_value is None else type(new_value).__name__.lower()
             effective_tags = (
-                list(context_tags) if context_tags is not None else list(existing.context_tags)
+                list(context_tags)
+                if context_tags is not None
+                else [str(t) for t in existing.context_tags if not str(t).startswith("retirement:")]
             )
             if (
                 valid_from is not None
@@ -699,15 +799,31 @@ class SemanticFactStore:
                 await self._insert_fact(session, older_fact)
                 return older_fact
 
-            # Normal chronological progression: supersede old fact (at most one current per key)
-            eff_valid_from = naive_utc(valid_from or datetime.now(UTC))
+            # Chronological progression: distinguish warranted time-expiry vs contradiction
+            eff_valid_from_dt = valid_from or datetime.now(UTC)
+            eff_valid_from = naive_utc(eff_valid_from_dt)
+            prior_tags = list(existing.context_tags or [])
             setattr(model, "is_current", False)
-            setattr(model, "valid_to", eff_valid_from)
+            if existing.valid_to is not None and _norm_utc(existing.valid_to) <= _norm_utc(
+                eff_valid_from_dt
+            ):
+                setattr(
+                    model, "context_tags", _append_unique_tag(prior_tags, "retirement:time_expired")
+                )
+                new_tags = _append_unique_tag(effective_tags, "retirement:time_warranted")
+            else:
+                setattr(model, "valid_to", eff_valid_from)
+                setattr(
+                    model,
+                    "context_tags",
+                    _append_unique_tag(prior_tags, "retirement:contradiction"),
+                )
+                new_tags = effective_tags
             await session.flush()
             new_fact = SemanticFact(
                 id=str(uuid4()),
                 tenant_id=existing.tenant_id,
-                context_tags=effective_tags,
+                context_tags=new_tags,
                 category=existing.category,
                 key=existing.key,
                 subject=existing.subject,
@@ -719,7 +835,7 @@ class SemanticFactStore:
                 evidence_ids=evidence_ids or [],
                 valid_from=eff_valid_from,
                 valid_to=naive_utc(valid_to) if valid_to else None,
-                is_current=True,
+                is_current=not _already_ended(valid_to),
                 version=existing.version + 1,
                 supersedes_id=existing.id,
             )

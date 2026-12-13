@@ -194,14 +194,16 @@ memory.write(
     metadata={"source_trust": "untrusted_external"},
 )
 
-# 6. Inspect completeness_manifest, typed_constraints, prefix_stability, and serve_status_marker
+# 6. Inspect completeness_manifest, typed_constraints, slot_provenance, precedence_drift, prefix_stability, and serve_status_marker
 # Use record_access=False on diagnostic/audit probes so recency/access_count is isolated from self-witnessing.
 res = memory.read("healthcheck and deploy status", include_pending=True)
 print(res.retrieval_meta.get("completeness_manifest"))  # run_id, probe_ts, scope_hash, population_conserved
-print(res.retrieval_meta.get("typed_constraints"))      # mandatory vs advisory enforcement
+print(res.retrieval_meta.get("typed_constraints"))      # mandatory vs advisory ranked via compute_structural_precedence
+print(res.retrieval_meta.get("slot_provenance"))        # forbid_user_request_slot=True, allows_policy_expansion=False
+print(res.retrieval_meta.get("precedence_drift"))       # lower-scope override drift alerts if any
 print(res.retrieval_meta.get("prefix_stability"))       # stable_prefix_hash, stable_chars, volatile_chars
 for item in res.memories:
-    print(item.metadata.get("serve_status_marker"), item.text)
+    print(item.metadata.get("serve_status_marker"), item.metadata.get("correction_provenance"), item.text)
 
 # 7. Embedded backup/migration with non-resurrecting 2-pass tombstones (cml.embedded_utils)
 # from cml.embedded_utils import export_memories_async, import_memories_async

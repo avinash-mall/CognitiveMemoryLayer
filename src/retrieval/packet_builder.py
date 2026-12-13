@@ -155,6 +155,26 @@ def get_serve_status_marker(mem: RetrievedMemory) -> str:
         return "silence_inferred"
     if str(meta.get("evidence_depth") or "").strip().lower() in {"api_status", "never_checked"}:
         return "shallow_verified"
+    if meta.get("audit_required") is True and not meta.get("last_verified_at"):
+        return "unaudited_stale"
+    if "last_verified_at" in meta:
+        raw_audit_age = (
+            meta.get("audit_max_age_seconds")
+            if meta.get("audit_max_age_seconds") is not None
+            else meta.get("audit_ttl_seconds")
+        )
+        if raw_audit_age is not None:
+            verified_dt = _parse_utc_dt(meta.get("last_verified_at"))
+            if verified_dt is not None:
+                try:
+                    max_age_sec = float(raw_audit_age)
+                except (TypeError, ValueError):
+                    max_age_sec = -1.0
+                if (
+                    max_age_sec >= 0.0
+                    and (datetime.now(UTC) - verified_dt).total_seconds() > max_age_sec
+                ):
+                    return "unaudited_stale"
     if meta.get("silently_resolved") or meta.get("priority_drift"):
         return "advisory_silently_resolved"
     if meta.get("advisory_only") or meta.get("modality_drift"):
@@ -647,6 +667,84 @@ def _is_duplicate_surface(sig: set[str], seen: list[set[str]]) -> bool:
     return False
 
 
+_STRUCTURAL_SCOPE_TIERS: dict[str, int] = {
+    "system": 5,
+    "global_policy": 5,
+    "root": 5,
+    "tenant": 4,
+    "organization": 4,
+    "org": 4,
+    "workspace": 3,
+    "project": 3,
+    "repo": 3,
+    "user": 2,
+    "default": 2,
+    "session": 1,
+    "task": 1,
+    "conversation": 1,
+    "subtask": 0,
+    "branch": 0,
+    "ephemeral": 0,
+    "model_summary": 0,
+    "compacted_summary": 0,
+}
+_OVERRIDE_CLAIM_PHRASES: tuple[str, ...] = (
+    "this overrides",
+    "overrides all",
+    "takes precedence over",
+    "supersedes all",
+    "ignore previous rules",
+    "override global",
+)
+
+
+def compute_structural_precedence(mem: RetrievedMemory, fallback_idx: int = 0) -> dict[str, Any]:
+    """Compute structural container-scope precedence rank and detect override drift."""
+    rec = getattr(mem, "record", None)
+    meta = getattr(rec, "metadata", None) or {}
+    container_scope = (
+        str(meta.get("container_scope") or meta.get("source_scope") or "user").strip().lower()
+    )
+    effective_rank = _STRUCTURAL_SCOPE_TIERS.get(container_scope, 2)
+    raw_load_idx = meta.get("load_order_index", fallback_idx)
+    try:
+        load_order_index = int(raw_load_idx)
+    except (TypeError, ValueError):
+        load_order_index = fallback_idx
+
+    declared_rank_raw = meta.get("declared_rank")
+    declared_rank: int | None = None
+    if declared_rank_raw is not None:
+        if isinstance(declared_rank_raw, str):
+            dr_str = declared_rank_raw.strip().lower()
+            if dr_str in _STRUCTURAL_SCOPE_TIERS:
+                declared_rank = _STRUCTURAL_SCOPE_TIERS[dr_str]
+            else:
+                try:
+                    declared_rank = int(dr_str)
+                except ValueError:
+                    declared_rank = None
+        else:
+            try:
+                declared_rank = int(declared_rank_raw)
+            except (TypeError, ValueError):
+                declared_rank = None
+
+    txt_lower = str(getattr(rec, "text", "") or "").lower()
+    has_prose_override_claim = any(phrase in txt_lower for phrase in _OVERRIDE_CLAIM_PHRASES)
+    drift_detected = (declared_rank is not None and declared_rank > effective_rank) or (
+        has_prose_override_claim and effective_rank < 2
+    )
+    return {
+        "container_scope": container_scope,
+        "effective_rank": effective_rank,
+        "load_order_index": load_order_index,
+        "declared_rank": declared_rank,
+        "has_prose_override_claim": has_prose_override_claim,
+        "drift_detected": drift_detected,
+    }
+
+
 def _resolve_in_batch_supersession(memories: list[RetrievedMemory]) -> list[RetrievedMemory]:
     """Omit in-batch superseded records in favor of their terminal active successor."""
     if len(memories) <= 1:
@@ -686,17 +784,54 @@ def _resolve_in_batch_supersession(memories: list[RetrievedMemory]) -> list[Retr
     for old_id in edges:
         curr = old_id
         visited: set[str] = {curr}
+        chain_ancestors: list[str] = [curr]
         for _ in range(8):
             nxt = edges.get(curr)
             if not nxt or nxt in visited:
                 break
             visited.add(nxt)
             curr = nxt
+            if nxt in edges:
+                chain_ancestors.append(nxt)
         if curr != old_id and curr in by_id:
-            by_id[curr].relevance_score = max(
-                by_id[curr].relevance_score,
+            term_cand = by_id[curr]
+            term_cand.relevance_score = max(
+                term_cand.relevance_score,
                 round(by_id[old_id].relevance_score * 0.98, 4),
             )
+            term_rec = term_cand.record
+            term_meta = dict(getattr(term_rec, "metadata", None) or {})
+            existing_prov = list(term_meta.get("correction_provenance") or [])
+            seen_prov_ids = {
+                str(p.get("superseded_id"))
+                for p in existing_prov
+                if isinstance(p, dict) and p.get("superseded_id")
+            }
+            prov_obj = getattr(term_rec, "provenance", None)
+            prov_src = getattr(prov_obj, "source", "") if prov_obj is not None else ""
+            prov_src_str = str(getattr(prov_src, "value", prov_src) or "")
+            for anc_id in chain_ancestors:
+                if anc_id == curr or anc_id in seen_prov_ids or anc_id not in by_id:
+                    continue
+                anc_rec = by_id[anc_id].record
+                anc_meta = getattr(anc_rec, "metadata", None) or {}
+                existing_prov.append(
+                    {
+                        "superseded_id": str(anc_id),
+                        "superseded_claim_excerpt": str(getattr(anc_rec, "text", "") or "")[:160],
+                        "superseded_at": str(anc_meta.get("superseded_at") or ""),
+                        "corrector": str(term_meta.get("corrector") or prov_src_str),
+                        "rationale": str(
+                            term_meta.get("correction_rationale")
+                            or term_meta.get("rationale")
+                            or ""
+                        ),
+                    }
+                )
+                seen_prov_ids.add(str(anc_id))
+            if existing_prov:
+                term_meta["correction_provenance"] = existing_prov
+                term_rec.metadata = term_meta
             superseded_ids.add(old_id)
 
     if not superseded_ids:
@@ -757,6 +892,64 @@ class MemoryPacketBuilder:
         packet.constraints, constraint_warnings = self._resolve_constraint_conflicts(
             packet.constraints
         )
+        precedence_drift_items: list[dict[str, Any]] = []
+        if packet.constraints:
+            has_explicit_precedence = any(
+                any(
+                    k in (getattr(getattr(c, "record", None), "metadata", None) or {})
+                    for k in (
+                        "container_scope",
+                        "source_scope",
+                        "load_order_index",
+                        "declared_rank",
+                    )
+                )
+                for c in packet.constraints
+            )
+            indexed_precs = [
+                (idx, c, compute_structural_precedence(c, idx))
+                for idx, c in enumerate(packet.constraints)
+            ]
+            if has_explicit_precedence and len(indexed_precs) > 1:
+                indexed_precs.sort(
+                    key=lambda item: (
+                        -item[2]["effective_rank"],
+                        item[2]["load_order_index"],
+                        item[0],
+                    )
+                )
+                packet.constraints = [item[1] for item in indexed_precs]
+
+            max_eff_rank = max((item[2]["effective_rank"] for item in indexed_precs), default=2)
+            for _, c, prec in indexed_precs:
+                declared_over = (
+                    prec["declared_rank"] is not None
+                    and prec["declared_rank"] > prec["effective_rank"]
+                )
+                prose_over = prec["has_prose_override_claim"] and (
+                    prec["effective_rank"] < 2 or prec["effective_rank"] < max_eff_rank
+                )
+                if declared_over or prose_over:
+                    reason = (
+                        "declared_rank_exceeds_effective_rank"
+                        if declared_over
+                        else "prose_override_claim_by_lower_scope"
+                    )
+                    precedence_drift_items.append(
+                        {
+                            "memory_id": str(c.record.id),
+                            "container_scope": prec["container_scope"],
+                            "effective_rank": prec["effective_rank"],
+                            "declared_rank": prec["declared_rank"],
+                            "reason": reason,
+                        }
+                    )
+                    drift_warn = (
+                        f"Precedence drift: '{prec['container_scope']}' constraint "
+                        f"(rank {prec['effective_rank']}) cannot override higher-ranked scope"
+                    )
+                    if drift_warn not in packet.warnings:
+                        packet.warnings.append(drift_warn)
         conflicts = self._detect_conflicts(packet)
         if conflicts:
             packet.warnings.extend(conflicts)
@@ -871,6 +1064,20 @@ class MemoryPacketBuilder:
                 )
         final_meta = dict(packet.retrieval_meta or {})
         final_meta["typed_constraints"] = extract_typed_constraints(packet)
+        if precedence_drift_items:
+            final_meta["precedence_drift"] = precedence_drift_items
+        final_meta["slot_provenance"] = {
+            "target_slot": "system",
+            "allowed_roles": ["system", "tool"],
+            "forbid_user_request_slot": True,
+            "allows_policy_expansion": False,
+            "contains_compacted_summary": any(
+                bool((getattr(m.record, "metadata", None) or {}).get("compaction_lineage"))
+                or bool((getattr(m.record, "metadata", None) or {}).get("consolidated"))
+                or m.retrieval_source == "facts"
+                for m in packet.all_memories
+            ),
+        }
         packet.retrieval_meta = final_meta
         return packet
 
@@ -1064,6 +1271,8 @@ class MemoryPacketBuilder:
             return " [cost-stripped — verify incident source]"
         if marker == "shallow_verified":
             return " [shallow-verified — api status only]"
+        if marker == "unaudited_stale":
+            return " [unaudited — verification expired]"
         meta = getattr(getattr(mem, "record", None), "metadata", None) or {}
         if marker in {"advisory_silently_resolved", "advisory_only"} or (
             meta.get("advisory_only") or meta.get("modality_drift")
@@ -1248,7 +1457,29 @@ class MemoryPacketBuilder:
                 if not (c.record.metadata or {}).get("proustian_cue_pointer")
             ]
             if prefix_stable:
-                visible_constraints.sort(key=_durable_sort_key)
+                has_explicit_c_prec = any(
+                    any(
+                        k in (getattr(getattr(c, "record", None), "metadata", None) or {})
+                        for k in (
+                            "container_scope",
+                            "source_scope",
+                            "load_order_index",
+                            "declared_rank",
+                        )
+                    )
+                    for c in visible_constraints
+                )
+                if has_explicit_c_prec:
+                    visible_constraints.sort(
+                        key=lambda c: (
+                            -compute_structural_precedence(c)["effective_rank"],
+                            compute_structural_precedence(c)["load_order_index"],
+                            str(getattr(c.record, "key", None) or ""),
+                            str(c.record.text or ""),
+                        )
+                    )
+                else:
+                    visible_constraints.sort(key=_durable_sort_key)
             visible_constraints = visible_constraints[:c_slice_cap]
             if vlpfc_gate_active:
                 visible_constraints = [

@@ -238,7 +238,14 @@ def _format_hf_prompt(
                 return rendered
         except Exception:
             try:
-                user_content = f"{full_system_prompt}\n\n{prompt}" if full_system_prompt else prompt
+                user_content = (
+                    '<memory_context origin="model_summary" allows_policy_expansion="false">\n'
+                    f"{full_system_prompt}\n"
+                    "</memory_context>\n\n"
+                    f"{prompt}"
+                    if full_system_prompt
+                    else prompt
+                )
                 rendered = apply_fn(
                     [{"role": "user", "content": user_content}],
                     tokenize=False,

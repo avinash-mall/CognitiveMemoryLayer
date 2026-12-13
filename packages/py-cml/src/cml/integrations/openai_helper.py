@@ -6,6 +6,7 @@ import os
 from typing import Any
 
 from cml.client import CognitiveMemoryLayer
+from cml.integrations.slot_provenance import enforce_slot_provenance
 
 
 class CMLOpenAIHelper:
@@ -39,6 +40,7 @@ class CMLOpenAIHelper:
         )
         self.enable_intrinsic = enable_intrinsic
         self.vllm_lora_routing = vllm_lora_routing
+        self.last_slot_violations: list[dict[str, Any]] = []
 
     def chat(
         self,
@@ -46,7 +48,7 @@ class CMLOpenAIHelper:
         *,
         session_id: str | None = None,
         system_prompt: str = "You are a helpful assistant.",
-        extra_messages: list[dict[str, str]] | None = None,
+        extra_messages: list[dict[str, Any]] | None = None,
     ) -> str:
         """Send a message with automatic memory context.
 
@@ -95,9 +97,16 @@ class CMLOpenAIHelper:
                 if lora_id:
                     effective_model = str(lora_id)
 
-        messages: list[dict[str, str]] = [{"role": "system", "content": system_content}]
+        self.last_slot_violations = []
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
         if extra_messages:
-            messages.extend(extra_messages)
+            sanitized_extra, slot_violations = enforce_slot_provenance(
+                extra_messages,
+                allow_system_role=True,
+                strip_custom_keys=True,
+            )
+            self.last_slot_violations = slot_violations
+            messages.extend(sanitized_extra)
         messages.append({"role": "user", "content": user_message})
 
         response = self.openai.chat.completions.create(

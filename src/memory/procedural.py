@@ -22,6 +22,173 @@ _NEGATIVE_RPE_RE = re.compile(
     r"\b(?:gotcha|fail(?:ure|ed)?|error|readonly|read-only|disabled|blocked|forbidden)\b",
     re.IGNORECASE,
 )
+_NEG_POLARITY_TOKENS: frozenset[str] = frozenset(
+    {
+        "never",
+        "not",
+        "dont",
+        "do_not",
+        "avoid",
+        "forbid",
+        "forbids",
+        "forbidden",
+        "prohibit",
+        "prohibits",
+        "prohibited",
+        "disable",
+        "disabled",
+        "off",
+        "skip",
+        "no",
+    }
+)
+_STEP_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "to",
+        "of",
+        "in",
+        "on",
+        "for",
+        "with",
+        "and",
+        "or",
+        "then",
+        "if",
+        "when",
+        "once",
+        "always",
+        "do",
+        "is",
+        "are",
+        "be",
+        "that",
+        "this",
+        "it",
+        "by",
+        "from",
+        "as",
+        "at",
+        "only",
+    }
+)
+_CORE_ACTION_VERBS: frozenset[str] = frozenset(
+    {
+        "retry",
+        "retries",
+        "retrying",
+        "cache",
+        "caches",
+        "cached",
+        "caching",
+        "fallback",
+        "batch",
+        "lock",
+        "locks",
+        "migrate",
+        "deploy",
+        "delete",
+        "overwrite",
+        "ignore",
+        "silence",
+        "suppress",
+        "trust",
+        "promote",
+        "merge",
+        "skip",
+        "abort",
+        "mark",
+        "log",
+        "fail",
+    }
+)
+_CONTRA_PAIR_PREFIX = "[contra_pair:"
+_EVENT_REF_PREFIX = "[event_ref:"
+
+
+def _tokenize_prescription(clause: str) -> tuple[bool, frozenset[str]]:
+    norm = (
+        (clause or "")
+        .lower()
+        .replace("don't", "dont")
+        .replace("don\u2019t", "dont")
+        .replace("do not", "do_not")
+    )
+    toks = word_set(norm)
+    has_neg = bool(toks & _NEG_POLARITY_TOKENS)
+    content = toks - _NEG_POLARITY_TOKENS - _STEP_STOPWORDS
+    return has_neg, content
+
+
+def _detect_prescription_conflict(
+    existing_steps: list[str],
+    existing_pitfalls: list[str],
+    incoming_steps: list[str],
+    incoming_pitfalls: list[str],
+) -> str | None:
+    """Detect opposing prescriptions or step-vs-pitfall collisions linearly."""
+    ex_step_toks = [_tokenize_prescription(s) for s in existing_steps if s]
+    in_step_toks = [_tokenize_prescription(s) for s in incoming_steps if s]
+    ex_pf_toks = [_tokenize_prescription(p) for p in existing_pitfalls if p]
+    in_pf_toks = [_tokenize_prescription(p) for p in incoming_pitfalls if p]
+
+    for in_neg, in_c in in_step_toks:
+        if not in_c:
+            continue
+        for ex_neg, ex_c in ex_step_toks:
+            if in_neg != ex_neg:
+                shared = in_c & ex_c
+                if (shared & _CORE_ACTION_VERBS) or len(shared) >= 2:
+                    return f"opposing_prescription:{','.join(sorted(shared)[:3])}"
+        for _, pf_c in ex_pf_toks:
+            shared = in_c & pf_c
+            if len(shared) >= 2 or ((shared & _CORE_ACTION_VERBS) and len(shared) >= 1):
+                return f"step_vs_pitfall:{','.join(sorted(shared)[:3])}"
+
+    for _, in_pf_c in in_pf_toks:
+        if not in_pf_c:
+            continue
+        for _, ex_c in ex_step_toks:
+            shared = in_pf_c & ex_c
+            if len(shared) >= 2 or ((shared & _CORE_ACTION_VERBS) and len(shared) >= 1):
+                return f"step_vs_pitfall:{','.join(sorted(shared)[:3])}"
+    return None
+
+
+def _encode_pitfalls_for_storage(
+    pitfalls: list[str],
+    contradiction_pair_key: str | None,
+    event_ref: str | None,
+) -> list[str]:
+    out = [
+        p
+        for p in pitfalls
+        if p and not p.startswith(_CONTRA_PAIR_PREFIX) and not p.startswith(_EVENT_REF_PREFIX)
+    ]
+    if contradiction_pair_key:
+        out.append(f"{_CONTRA_PAIR_PREFIX}{contradiction_pair_key}]")
+    if event_ref:
+        out.append(f"{_EVENT_REF_PREFIX}{event_ref}]")
+    return out
+
+
+def _decode_pitfalls_from_storage(
+    raw_pitfalls: list[str] | None,
+) -> tuple[list[str], str | None, str | None]:
+    clean: list[str] = []
+    pair_key: str | None = None
+    ev_ref: str | None = None
+    for p in raw_pitfalls or []:
+        s = str(p or "")
+        if s.startswith(_CONTRA_PAIR_PREFIX) and s.endswith("]"):
+            pair_key = s[len(_CONTRA_PAIR_PREFIX) : -1] or None
+        elif s.startswith(_EVENT_REF_PREFIX) and s.endswith("]"):
+            ev_ref = s[len(_EVENT_REF_PREFIX) : -1] or None
+        elif s:
+            clean.append(s)
+    return clean, pair_key, ev_ref
 
 
 @dataclass
@@ -37,6 +204,8 @@ class ProceduralSkill:
     failure_count: int = 0
     synaptic_weight: float = 1.0
     embedding: list[float] | None = None
+    contradiction_pair_key: str | None = None
+    event_ref: str | None = None
 
     def format_playbook_line(self, max_steps: int = 10, max_pitfalls: int = 5) -> str:
         parts = [f"When: {self.trigger_pattern}"]
@@ -44,6 +213,10 @@ class ProceduralSkill:
             parts.append(f"Do: {'; '.join(self.steps[:max_steps])}")
         if self.pitfalls:
             parts.append(f"Avoid: {'; '.join(self.pitfalls[:max_pitfalls])}")
+        if self.contradiction_pair_key:
+            parts.append(f"ConflictPair: {self.contradiction_pair_key}")
+        if self.event_ref:
+            parts.append(f"EventRef: {self.event_ref}")
         total = max(1, self.success_count + self.failure_count)
         rate = self.success_count / total
         parts.append(f"(weight={self.synaptic_weight:.2f}, reliability={rate:.0%})")
@@ -59,6 +232,8 @@ class ProceduralSkill:
             "failure_count": self.failure_count,
             "synaptic_weight": self.synaptic_weight,
             "embedding": self.embedding,
+            "contradiction_pair_key": self.contradiction_pair_key,
+            "event_ref": self.event_ref,
         }
 
 
@@ -104,16 +279,21 @@ class ProceduralMemoryEngine:
                             .limit(500)
                         )
                         for row in res.scalars().all():
+                            clean_pf, pair_k, ev_ref = _decode_pitfalls_from_storage(
+                                list(row.pitfalls or [])
+                            )
                             bucket[row.skill_key] = ProceduralSkill(
                                 skill_key=row.skill_key,
                                 tenant_id=tenant_id,
                                 trigger_pattern=row.trigger_pattern,
                                 steps=list(row.steps or []),
-                                pitfalls=list(row.pitfalls or []),
+                                pitfalls=clean_pf,
                                 success_count=int(row.success_count or 1),
                                 failure_count=int(row.failure_count or 0),
                                 synaptic_weight=float(row.synaptic_weight or 1.0),
                                 embedding=list(row.embedding_json) if row.embedding_json else None,
+                                contradiction_pair_key=pair_k,
+                                event_ref=ev_ref,
                             )
                 except Exception:
                     pass
@@ -124,16 +304,21 @@ class ProceduralMemoryEngine:
                 try:
                     rows = await self.sqlite_store.load_procedural_skills(tenant_id)
                     for r in rows:
+                        clean_pf, pair_k, ev_ref = _decode_pitfalls_from_storage(
+                            list(r.get("pitfalls") or [])
+                        )
                         bucket[r["skill_key"]] = ProceduralSkill(
                             skill_key=r["skill_key"],
                             tenant_id=tenant_id,
                             trigger_pattern=r["trigger_pattern"],
                             steps=list(r.get("steps") or []),
-                            pitfalls=list(r.get("pitfalls") or []),
+                            pitfalls=clean_pf,
                             success_count=int(r.get("success_count", 1)),
                             failure_count=int(r.get("failure_count", 0)),
                             synaptic_weight=float(r.get("synaptic_weight", 1.0)),
                             embedding=r.get("embedding"),
+                            contradiction_pair_key=r.get("contradiction_pair_key") or pair_k,
+                            event_ref=r.get("event_ref") or ev_ref,
                         )
                 except Exception:
                     pass
@@ -151,30 +336,93 @@ class ProceduralMemoryEngine:
         weight_delta: float = 0.0,
         is_success: bool = True,
         skill_key: str | None = None,
+        event_ref: str | None = None,
     ) -> ProceduralSkill:
         bucket = await self._ensure_hydrated(tenant_id)
         skey = skill_key or self.make_skill_key(trigger_pattern)
         existing = bucket.get(skey)
+        clean_steps = [str(st).strip() for st in (steps or []) if str(st).strip()]
+        clean_pitfalls = [str(pf).strip() for pf in (pitfalls or []) if str(pf).strip()]
 
         if existing is not None:
-            for st in steps or []:
-                if st and st not in existing.steps:
+            conflict = _detect_prescription_conflict(
+                existing.steps,
+                existing.pitfalls,
+                clean_steps,
+                clean_pitfalls,
+            )
+            if conflict:
+                sig_src = "::".join(
+                    sorted(s.lower() for s in (clean_steps or clean_pitfalls or ["contra"]))
+                )
+                pair_hash = hashlib.sha1(sig_src.encode("utf-8")).hexdigest()[:8]
+                pair_key = f"{skey}:contra:{pair_hash}"
+                existing.contradiction_pair_key = pair_key
+                await self._persist_skill(tenant_id, existing)
+
+                pair_existing = bucket.get(pair_key)
+                if pair_existing is not None:
+                    for st in clean_steps:
+                        if st not in pair_existing.steps:
+                            pair_existing.steps.append(st)
+                    for pf in clean_pitfalls:
+                        if pf not in pair_existing.pitfalls:
+                            pair_existing.pitfalls.append(pf)
+                    if is_success:
+                        pair_existing.success_count += 1
+                    else:
+                        pair_existing.failure_count += 1
+                    pair_existing.synaptic_weight = max(
+                        0.2, min(2.5, pair_existing.synaptic_weight + weight_delta)
+                    )
+                    if event_ref:
+                        pair_existing.event_ref = event_ref
+                    pair_skill = pair_existing
+                else:
+                    emb: list[float] | None = existing.embedding
+                    if emb is None and self.embedding_client is not None:
+                        try:
+                            emb_txt = f"{trigger_pattern} {' '.join(clean_steps)} {' '.join(clean_pitfalls)}"
+                            emb = (await self.embedding_client.embed(emb_txt.strip())).embedding
+                        except Exception:
+                            emb = None
+                    pair_skill = ProceduralSkill(
+                        skill_key=pair_key,
+                        tenant_id=tenant_id,
+                        trigger_pattern=trigger_pattern.strip(),
+                        steps=clean_steps,
+                        pitfalls=clean_pitfalls,
+                        success_count=1 if is_success else 0,
+                        failure_count=0 if is_success else 1,
+                        synaptic_weight=max(0.2, min(2.5, 1.0 + weight_delta)),
+                        embedding=emb,
+                        contradiction_pair_key=skey,
+                        event_ref=event_ref,
+                    )
+                    bucket[pair_key] = pair_skill
+                await self._persist_skill(tenant_id, pair_skill)
+                return pair_skill
+
+            for st in clean_steps:
+                if st not in existing.steps:
                     existing.steps.append(st)
-            for pf in pitfalls or []:
-                if pf and pf not in existing.pitfalls:
+            for pf in clean_pitfalls:
+                if pf not in existing.pitfalls:
                     existing.pitfalls.append(pf)
             if is_success:
                 existing.success_count += 1
             else:
                 existing.failure_count += 1
             existing.synaptic_weight = max(0.2, min(2.5, existing.synaptic_weight + weight_delta))
+            if event_ref:
+                existing.event_ref = event_ref
             skill = existing
         else:
-            emb: list[float] | None = None
+            emb = None
             if self.embedding_client is not None:
                 try:
                     emb_txt = (
-                        f"{trigger_pattern} {' '.join(steps or [])} {' '.join(pitfalls or [])}"
+                        f"{trigger_pattern} {' '.join(clean_steps)} {' '.join(clean_pitfalls)}"
                     )
                     emb = (await self.embedding_client.embed(emb_txt.strip())).embedding
                 except Exception:
@@ -183,12 +431,13 @@ class ProceduralMemoryEngine:
                 skill_key=skey,
                 tenant_id=tenant_id,
                 trigger_pattern=trigger_pattern.strip(),
-                steps=list(steps or []),
-                pitfalls=list(pitfalls or []),
+                steps=clean_steps,
+                pitfalls=clean_pitfalls,
                 success_count=1 if is_success else 0,
                 failure_count=0 if is_success else 1,
                 synaptic_weight=max(0.2, min(2.5, 1.0 + weight_delta)),
                 embedding=emb,
+                event_ref=event_ref,
             )
             bucket[skey] = skill
 
@@ -196,6 +445,9 @@ class ProceduralMemoryEngine:
         return skill
 
     async def _persist_skill(self, tenant_id: str, skill: ProceduralSkill) -> None:
+        encoded_pitfalls = _encode_pitfalls_for_storage(
+            skill.pitfalls, skill.contradiction_pair_key, skill.event_ref
+        )
         if self.pg_session_factory is not None:
             try:
                 from sqlalchemy import and_, select
@@ -216,7 +468,7 @@ class ProceduralMemoryEngine:
                     if row is not None:
                         row.trigger_pattern = skill.trigger_pattern
                         row.steps = skill.steps
-                        row.pitfalls = skill.pitfalls
+                        row.pitfalls = encoded_pitfalls
                         row.success_count = skill.success_count
                         row.failure_count = skill.failure_count
                         row.synaptic_weight = skill.synaptic_weight
@@ -229,7 +481,7 @@ class ProceduralMemoryEngine:
                                 skill_key=skill.skill_key,
                                 trigger_pattern=skill.trigger_pattern,
                                 steps=skill.steps,
-                                pitfalls=skill.pitfalls,
+                                pitfalls=encoded_pitfalls,
                                 success_count=skill.success_count,
                                 failure_count=skill.failure_count,
                                 synaptic_weight=skill.synaptic_weight,
@@ -243,7 +495,9 @@ class ProceduralMemoryEngine:
 
         if self.sqlite_store is not None and hasattr(self.sqlite_store, "save_procedural_skill"):
             try:
-                await self.sqlite_store.save_procedural_skill(tenant_id, skill.to_dict())
+                payload = skill.to_dict()
+                payload["pitfalls"] = encoded_pitfalls
+                await self.sqlite_store.save_procedural_skill(tenant_id, payload)
             except Exception:
                 pass
 
@@ -274,7 +528,21 @@ class ProceduralMemoryEngine:
             if rel >= 0.22:
                 scored.append((rel * sk.synaptic_weight, sk))
         scored.sort(key=lambda x: x[0], reverse=True)
-        return [sk for _, sk in scored[:top_k]]
+        top = [sk for _, sk in scored[:top_k]]
+        out: list[ProceduralSkill] = []
+        seen_keys: set[str] = set()
+        pulled_pair = False
+        for sk in top:
+            if sk.skill_key not in seen_keys:
+                out.append(sk)
+                seen_keys.add(sk.skill_key)
+            pair_k = sk.contradiction_pair_key
+            if pair_k and pair_k in bucket and pair_k not in seen_keys:
+                out.append(bucket[pair_k])
+                seen_keys.add(pair_k)
+                pulled_pair = True
+        limit = top_k + 1 if pulled_pair else top_k
+        return out[:limit]
 
     @staticmethod
     def _is_procedural_record(record: Any) -> bool:

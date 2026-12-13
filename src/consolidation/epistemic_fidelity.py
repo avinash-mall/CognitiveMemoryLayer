@@ -323,6 +323,107 @@ _TARGET_FAILURE_CONTEXT_RE = re.compile(
     r"\b(?:failed|aborted|partial|incomplete|unverified\s+trace|non-?zero\s+exit)\b",
     re.IGNORECASE,
 )
+_CONTRA_NEG_TOKENS: frozenset[str] = _NEGATION_TOKENS | frozenset(
+    {"avoid", "forbid", "forbidden", "prohibit", "prohibited", "disable", "disabled"}
+)
+_CONTRA_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "to",
+        "of",
+        "in",
+        "on",
+        "for",
+        "with",
+        "and",
+        "or",
+        "then",
+        "if",
+        "when",
+        "once",
+        "always",
+        "must",
+        "should",
+        "shall",
+        "do",
+        "is",
+        "are",
+        "be",
+        "that",
+        "this",
+        "it",
+        "by",
+        "from",
+        "as",
+        "at",
+        "only",
+        "silently",
+    }
+)
+_CORE_PRESCRIPTION_VERBS: frozenset[str] = frozenset(
+    {
+        "retry",
+        "retries",
+        "retrying",
+        "cache",
+        "cached",
+        "caching",
+        "fallback",
+        "batch",
+        "lock",
+        "migrate",
+        "deploy",
+        "delete",
+        "overwrite",
+        "ignore",
+        "silence",
+        "suppress",
+        "trust",
+        "promote",
+        "merge",
+        "skip",
+        "abort",
+        "enable",
+        "disable",
+    }
+)
+_SCOPE_BOUND_PROSE_CUES: tuple[str, ...] = (
+    "subtask",
+    "branch-local",
+    "for bulk-import",
+    "for migration",
+    "during import",
+    "temporarily override",
+    "override for",
+    "only during",
+    "scoped to",
+    "within branch",
+    "local override",
+)
+_SCOPE_QUALIFYING_TOKENS: frozenset[str] = frozenset(
+    {
+        "subtask",
+        "temporary",
+        "temporarily",
+        "override",
+        "overrides",
+        "overridden",
+        "during",
+        "scoped",
+        "scope",
+        "branch",
+        "local",
+        "migration",
+        "import",
+        "bulk",
+    }
+)
+_DEFAULT_SCOPE_TOKENS: frozenset[str] = frozenset(
+    {"default", "global", "parent", "baseline", "standard", "root", "normal"}
+)
+_EXEMPT_SCOPE_IDS: frozenset[str] = frozenset({"", "global", "root", "default", "tenant", "user"})
 
 
 def _extract_choice_items(clause: str) -> list[str]:
@@ -332,6 +433,26 @@ def _extract_choice_items(clause: str) -> list[str]:
         items = [x.strip(".,;:)\"' ") for x in slash_m.group(1).split("/") if x.strip()]
         if len(items) >= 3:
             return items
+
+    pos = 0
+    while True:
+        open_idx = clause.find("(", pos)
+        if open_idx == -1:
+            break
+        close_idx = clause.find(")", open_idx + 1)
+        if close_idx == -1:
+            break
+        inner = clause[open_idx + 1 : close_idx].strip()
+        if "," in inner:
+            parts = [p.strip(".,;:)\"' ") for p in _CHOICE_SPLIT_RE.split(inner)]
+            items = [p for p in parts if p]
+            if (
+                len(items) >= 3
+                and all(1 <= len(it.split()) <= 3 for it in items)
+                and not any(_tokenize(it) & _CLAUSE_VERB_TOKENS for it in items)
+            ):
+                return items
+        pos = close_idx + 1
 
     for raw_list in (
         *(m.group(1).strip() for m in _CHOICE_COLON_LIST_RE.finditer(clause)),
@@ -878,6 +999,139 @@ def evaluate_compaction_fidelity(
         (src_failed_clauses or meta_failed_trace) and not target_preserves_failure
     )
 
+    # Averaged contradiction pairs (#159)
+    averaged_contradiction_pairs: list[dict[str, Any]] = []
+    contradiction_pair_spans: list[str] = []
+    if len(clean_sources) >= 2:
+        src_prescriptions: list[tuple[int, str, set[str], bool]] = []
+        for s_idx, src in enumerate(clean_sources):
+            for raw_c in _CLAUSE_SPLIT_RE.split(src):
+                cl = raw_c.strip()
+                if not cl:
+                    continue
+                cl_toks = _tokenize(cl)
+                has_neg = bool(cl_toks & _CONTRA_NEG_TOKENS)
+                content_t = cl_toks - _CONTRA_NEG_TOKENS - _CONTRA_STOPWORDS
+                if content_t:
+                    src_prescriptions.append((s_idx, cl, content_t, has_neg))
+
+        tgt_subclauses: list[tuple[bool, set[str]]] = []
+        for raw_tc in _CLAUSE_SPLIT_RE.split(tgt_str):
+            for part in (
+                raw_tc.replace(" versus ", ",")
+                .replace(" vs ", ",")
+                .replace(" but ", ",")
+                .split(",")
+            ):
+                p_str = part.strip()
+                if not p_str:
+                    continue
+                p_toks = _tokenize(p_str)
+                tgt_subclauses.append((bool(p_toks & _CONTRA_NEG_TOKENS), p_toks))
+
+        seen_contra_pairs: set[tuple[str, str]] = set()
+        for i in range(len(src_prescriptions)):
+            idx_a, cl_a, cont_a, neg_a = src_prescriptions[i]
+            for j in range(i + 1, len(src_prescriptions)):
+                idx_b, cl_b, cont_b, neg_b = src_prescriptions[j]
+                if idx_a == idx_b or neg_a == neg_b:
+                    continue
+                shared_toks = cont_a & cont_b
+                if not ((shared_toks & _CORE_PRESCRIPTION_VERBS) or len(shared_toks) >= 2):
+                    continue
+                cl_aff, cont_aff, cl_neg, cont_neg = (
+                    (cl_b, cont_b, cl_a, cont_a) if neg_a else (cl_a, cont_a, cl_b, cont_b)
+                )
+                key_p = (cl_aff.lower(), cl_neg.lower())
+                if key_p in seen_contra_pairs:
+                    continue
+                seen_contra_pairs.add(key_p)
+
+                aff_ok = any(
+                    not t_neg and (len(cont_aff & t_toks) / max(1, len(cont_aff))) >= 0.5
+                    for t_neg, t_toks in tgt_subclauses
+                )
+                neg_ok = any(
+                    t_neg and (len(cont_neg & t_toks) / max(1, len(cont_neg))) >= 0.5
+                    for t_neg, t_toks in tgt_subclauses
+                )
+                if not (aff_ok and neg_ok) and not explicit_resolved:
+                    averaged_contradiction_pairs.append(
+                        {"pair": [cl_aff, cl_neg], "shared_tokens": sorted(shared_toks)}
+                    )
+                    contradiction_pair_spans.extend([cl_aff, cl_neg])
+
+    # Scope-bound override retention (#154)
+    promoted_scoped_overrides: list[dict[str, Any]] = []
+    scoped_override_spans: list[str] = []
+    scoped_override_entries: list[tuple[str, set[str], set[str], set[str], str]] = []
+    parent_default_entries: list[tuple[str, set[str], set[str], bool]] = []
+
+    for s_idx, src in enumerate(clean_sources):
+        sm = (
+            source_metadata[s_idx]
+            if source_metadata
+            and s_idx < len(source_metadata)
+            and isinstance(source_metadata[s_idx], dict)
+            else {}
+        )
+        sm_scope_id = str(sm.get("scope_id") or sm.get("override_scope") or "").strip().lower()
+        sm_scoped = (
+            sm_scope_id not in _EXEMPT_SCOPE_IDS
+            or bool(sm.get("is_scoped_override"))
+            or bool(sm.get("parent_scope_id"))
+        )
+        for raw_c in _CLAUSE_SPLIT_RE.split(src):
+            cl = raw_c.strip()
+            if not cl:
+                continue
+            cl_low = cl.lower()
+            matched_cue = next((cue for cue in _SCOPE_BOUND_PROSE_CUES if cue in cl_low), None)
+            cl_vals = _extract_numeric_literals(cl) | _extract_digit_tokens(cl)
+            cl_toks = _tokenize(cl)
+            topic_toks = {
+                w
+                for w in cl_toks
+                if len(w) >= 4
+                and not any(c.isdigit() for c in w)
+                and w not in _SCOPE_QUALIFYING_TOKENS
+                and w not in _DEFAULT_SCOPE_TOKENS
+            }
+            if (sm_scoped or matched_cue is not None) and cl_vals:
+                qual_toks = cl_toks & _SCOPE_QUALIFYING_TOKENS
+                if sm_scope_id and sm_scope_id not in _EXEMPT_SCOPE_IDS:
+                    qual_toks |= _tokenize(sm_scope_id)
+                scope_label = sm_scope_id or matched_cue or "scoped"
+                scoped_override_entries.append((cl, cl_vals, qual_toks, topic_toks, scope_label))
+            elif cl_vals:
+                is_exp_default = bool(cl_toks & _DEFAULT_SCOPE_TOKENS)
+                if is_exp_default or not sm_scoped:
+                    parent_default_entries.append((cl, cl_vals, topic_toks, is_exp_default))
+
+    tgt_all_nums = tgt_num_literals_all | tgt_digits
+    for ov_clause, ov_vals, ov_qual, ov_topic, ov_scope in scoped_override_entries:
+        if ov_vals & tgt_all_nums:
+            retains_qual = bool(ov_qual & tgt_tokens)
+            matching_parents = [
+                (p_cl, p_vals)
+                for p_cl, p_vals, p_topic, p_exp_def in parent_default_entries
+                if p_exp_def or bool(ov_topic & p_topic)
+            ]
+            dropped_parent = any(
+                bool(p_vals) and not (p_vals & tgt_all_nums) for _p_cl, p_vals in matching_parents
+            )
+            if not retains_qual or dropped_parent:
+                promoted_scoped_overrides.append(
+                    {
+                        "scope": ov_scope,
+                        "override_values": sorted(ov_vals),
+                        "clause": ov_clause,
+                    }
+                )
+                scoped_override_spans.append(ov_clause)
+                for p_cl, _ in matching_parents:
+                    scoped_override_spans.append(p_cl)
+
     advisory_only = (
         dropped_negations > 0
         or dropped_deontic_holds > 0
@@ -897,6 +1151,8 @@ def evaluate_compaction_fidelity(
         or cost_stripped
         or dropped_choice_sets > 0
         or laundered_trace_to_result
+        or bool(averaged_contradiction_pairs)
+        or bool(promoted_scoped_overrides)
     )
 
     max_src = max(source_confidences) if source_confidences else base_target_confidence
@@ -923,7 +1179,9 @@ def evaluate_compaction_fidelity(
         + 0.12 * bool(conflated_parameters)
         + 0.10 * bool(cost_stripped)
         + 0.12 * bool(dropped_choice_sets)
-        + 0.18 * bool(laundered_trace_to_result),
+        + 0.18 * bool(laundered_trace_to_result)
+        + 0.18 * bool(averaged_contradiction_pairs)
+        + 0.18 * bool(promoted_scoped_overrides),
     )
     confidence_ceiling = round(
         max(
@@ -955,6 +1213,16 @@ def evaluate_compaction_fidelity(
             synth_span = f"[failed_trace exit_code={failed_exit_code}] {clean_sources[0].strip()}"
             seen_clauses.add(synth_span.lower())
             candidates.append((0, synth_span, "failed_trace"))
+    for span_txt in contradiction_pair_spans:
+        s_low = span_txt.lower()
+        if s_low not in seen_clauses and s_low not in tgt_lower:
+            seen_clauses.add(s_low)
+            candidates.append((0, span_txt, "contradiction_pair"))
+    for span_txt in scoped_override_spans:
+        s_low = span_txt.lower()
+        if s_low not in seen_clauses and s_low not in tgt_lower:
+            seen_clauses.add(s_low)
+            candidates.append((0, span_txt, "scoped_override"))
     for span_txt in scoped_negative_spans:
         s_low = span_txt.lower()
         if s_low not in seen_clauses and s_low not in tgt_lower:
@@ -1030,13 +1298,13 @@ def evaluate_compaction_fidelity(
     used_words = 0
     over_pinning_capped = False
 
-    for _, clause, mod in candidates:
+    for prio, clause, mod in candidates:
         c_words = len(clause.split())
         if used_words + c_words <= word_budget:
             preserved_decision_spans.append({"verbatim_text": clause, "modality": mod})
             used_words += c_words
-        elif used_words == 0 and len(clean_sources) == 1 and c_words <= 30:
-            # Ensure short 1-sentence episodes still preserve their single critical clause
+        elif used_words == 0 and c_words <= 30 and (len(clean_sources) == 1 or prio == 0):
+            # Ensure critical single-sentence or priority-0 clauses are never dropped by budget
             preserved_decision_spans.append({"verbatim_text": clause, "modality": mod})
             used_words += c_words
         else:
@@ -1077,6 +1345,10 @@ def evaluate_compaction_fidelity(
             drift_polarities.append("RESOLVED_AMBIGUITY")
     if laundered_trace_to_result and "LAUNDERED_TRACE" not in drift_polarities:
         drift_polarities.append("LAUNDERED_TRACE")
+    if averaged_contradiction_pairs and "AVERAGED_CONTRADICTION" not in drift_polarities:
+        drift_polarities.append("AVERAGED_CONTRADICTION")
+    if promoted_scoped_overrides and "SCOPE_PROMOTED" not in drift_polarities:
+        drift_polarities.append("SCOPE_PROMOTED")
 
     loss_profile: dict[str, Any] = {
         "dropped_negations": dropped_negations,
@@ -1098,6 +1370,8 @@ def evaluate_compaction_fidelity(
         "cost_stripped": cost_stripped,
         "dropped_choice_sets": dropped_choice_sets,
         "laundered_trace_to_result": laundered_trace_to_result,
+        "averaged_contradiction_pairs": averaged_contradiction_pairs,
+        "promoted_scoped_overrides": promoted_scoped_overrides,
         "priority_drift": priority_drift,
         "silently_resolved": silently_resolved,
         "drift_polarities": drift_polarities,
@@ -1182,6 +1456,45 @@ def evaluate_compaction_fidelity(
     if is_reconstructed_provenance:
         out["provenance_kind"] = "reconstructed"
     return out
+
+
+def resolve_scoped_binding(
+    bindings: list[dict[str, Any]],
+    setting_key: str,
+    active_scope_chain: list[str] | None = None,
+) -> Any:
+    """Resolve the innermost live binding for *setting_key*, ignoring popped/expired scopes."""
+    target_key = str(setting_key or "").strip().lower()
+    if not target_key or not bindings:
+        return None
+    live_by_scope: dict[str, Any] = {}
+    for binding in bindings:
+        if not isinstance(binding, dict):
+            continue
+        if str(binding.get("setting_key") or "").strip().lower() != target_key:
+            continue
+        if binding.get("popped_at") is not None or binding.get("expired") is True:
+            continue
+        sc = str(binding.get("scope_id") or "global").strip().lower() or "global"
+        live_by_scope[sc] = binding.get("value")
+
+    if not live_by_scope:
+        return None
+
+    chain = [str(s).strip().lower() for s in (active_scope_chain or []) if str(s).strip()]
+    if (
+        len(chain) >= 2
+        and chain[0] in {"global", "root", "default"}
+        and chain[-1] not in {"global", "root", "default"}
+    ):
+        chain = list(reversed(chain))
+    for sc in chain:
+        if sc in live_by_scope:
+            return live_by_scope[sc]
+    for fallback_sc in ("parent", "default", "global", "root"):
+        if fallback_sc in live_by_scope:
+            return live_by_scope[fallback_sc]
+    return next(iter(live_by_scope.values()))
 
 
 def verify_claim_addressability(

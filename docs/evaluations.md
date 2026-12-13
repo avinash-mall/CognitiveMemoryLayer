@@ -18,6 +18,7 @@ This document preserves the complete **cross-version benchmark history** (`v2.1`
   - [Round-3 Provenance, Attestation & Enforcement A/B (`2026-12-10`, `22 / 22`)](#round-3-provenance-attestation--enforcement-ab-2026-12-10-22--22)
   - [Round-4 Provenance Arbitration & Prefix-Stable A/B (`2026-12-11`, `32 / 32`)](#round-4-provenance-arbitration--prefix-stable-ab-2026-12-11-32--32)
   - [Round-5 Concrete Mechanisms A/B (`2026-12-12`, `38 / 38`)](#round-5-concrete-mechanisms-ab-2026-12-12-38--38)
+  - [Round-6 Concrete Mechanisms A/B (`2026-12-13`, `44 / 44`)](#round-6-concrete-mechanisms-ab-2026-12-13-44--44)
 - [Retrieval Latency & Throughput Benchmarks (`v3.2`)](#retrieval-latency--throughput-benchmarks-v32)
 - [CLI Reproduction Commands](#cli-reproduction-commands)
 
@@ -362,6 +363,48 @@ Deterministic back-to-back paired A/B extending `scripts/eval_v33_suggestions_ab
 | `e2e_embedded_read_ms` (`n=60`) | `p95_ms` | `33.3878` | **`32.3938`** | `-0.9940` | **`-3.0%`** |
 | `e2e_embedded_read_ms` (`n=60`) | `p99_ms` | `65.7385` | **`36.0378`** | `-29.7007` | **`-45.2%`** |
 | `e2e_embedded_read_ms` (`n=60`) | `mean_ms` | `29.7662` | **`29.4366`** | `-0.3296` | **`-1.1%`** |
+
+### Round-6 Concrete Mechanisms A/B (`2026-12-13`, `44 / 44`)
+
+Deterministic back-to-back paired A/B extending `scripts/eval_v33_suggestions_ab.py` with `track9_round6_concrete_mechanisms` (`6` new concrete-mechanism gates totaling `63` graduated OpenClaw suggestions) comparing `control_round6_paired` (`HEAD` `97aca62`) against `treatment_round6_paired` under `EMBEDDING_INTERNAL__PROVIDER=mock` and `FEATURES__USE_LLM_ENABLED=false` ([Summary JSON](../evaluation/results/v33_round6_2026-12-13_ab_summary.json)). All **`44 / 44`** quality metrics achieve **`1.0000`**: all `38` Tracks 1–8 metrics hold `1.0000 -> 1.0000` (`+0.0000`), and all `6` Track 9 gates reach `1.0000` with lower reranker, packet-builder, constraint, and embedded write `p50` latency.
+
+#### Round-6 Quality Track (`track9_round6_concrete_mechanisms`, 6 Metrics)
+
+| Track | Metric | `control_round6_paired` | `treatment_round6_paired` | Delta |
+| :--- | :--- | :---: | :---: | :---: |
+| `track9_round6_concrete_mechanisms` | `typed_triple_scoped_composing_survival_rate` | `0.0000` (`0/3`) | **`1.0000` (`3/3`)** | **`+1.0000`** |
+| `track9_round6_concrete_mechanisms` | `scoped_override_promotion_guard_rate` | `0.3333` (`1/3`) | **`1.0000` (`3/3`)** | **`+0.6667`** |
+| `track9_round6_concrete_mechanisms` | `slot_provenance_isolation_rate` | `0.0000` (`0/3`) | **`1.0000` (`3/3`)** | **`+1.0000`** |
+| `track9_round6_concrete_mechanisms` | `contradiction_pair_survival_rate` | `0.0000` (`0/3`) | **`1.0000` (`3/3`)** | **`+1.0000`** |
+| `track9_round6_concrete_mechanisms` | `structural_precedence_enforcement_rate` | `0.0000` (`0/3`) | **`1.0000` (`3/3`)** | **`+1.0000`** |
+| `track9_round6_concrete_mechanisms` | `correction_provenance_audit_fidelity_rate` | `0.0000` (`0/3`) | **`1.0000` (`3/3`)** | **`+1.0000`** |
+
+*(Tracks 1–8 hold `1.0000` across all `38` metrics in both `control_round6_paired` and `treatment_round6_paired`.)*
+
+#### Round-6 Hot-Path Performance Tracks (`p50`, `p95`, `p99`, `mean` Latency in ms)
+
+| Benchmark | Metric | `control_round6_paired` | `treatment_round6_paired` | Delta (ms) | Delta (%) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `reranker_50_candidates_ms` (`n=200`) | `p50_ms` | `6.0811` | **`5.9173`** | `-0.1638` | **`-2.7%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `p95_ms` | `6.8471` | **`6.0369`** | `-0.8102` | **`-11.8%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `p99_ms` | `7.0168` | **`6.3350`** | `-0.6818` | **`-9.7%`** |
+| `reranker_50_candidates_ms` (`n=200`) | `mean_ms` | `6.2007` | **`5.9345`** | `-0.2662` | **`-4.3%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p50_ms` | `1.3078` | **`1.2369`** | `-0.0709` | **`-5.4%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p95_ms` | `1.6278` | **`1.2723`** | `-0.3555` | **`-21.8%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `p99_ms` | `1.9770` | **`1.2895`** | `-0.6875` | **`-34.8%`** |
+| `packet_builder_30_items_ms` (`n=200`) | `mean_ms` | `1.3505` | **`1.2404`** | `-0.1101` | **`-8.2%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p50_ms` | `0.0680` | **`0.0648`** | `-0.0032` | **`-4.7%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p95_ms` | `0.0760` | **`0.0714`** | `-0.0046` | **`-6.1%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `p99_ms` | `0.0894` | **`0.0801`** | `-0.0093` | **`-10.4%`** |
+| `constraint_extract_and_supersede_ms` (`n=200`) | `mean_ms` | `0.0694` | **`0.0655`** | `-0.0039` | **`-5.6%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `p50_ms` | `1.8056` | **`1.7102`** | `-0.0954` | **`-5.3%`** |
+| `e2e_embedded_write_ms` (`n=60`) | `p95_ms` | `2.0101` | `2.1021` | `+0.0920` | `+4.6%` |
+| `e2e_embedded_write_ms` (`n=60`) | `p99_ms` | `2.1345` | `2.2856` | `+0.1511` | `+7.1%` |
+| `e2e_embedded_write_ms` (`n=60`) | `mean_ms` | `1.8187` | **`1.7636`** | `-0.0551` | **`-3.0%`** |
+| `e2e_embedded_read_ms` (`n=60`) | `p50_ms` | `30.3675` | `31.8367` | `+1.4692` | `+4.8%` |
+| `e2e_embedded_read_ms` (`n=60`) | `p95_ms` | `38.5283` | `43.2598` | `+4.7315` | `+12.3%` |
+| `e2e_embedded_read_ms` (`n=60`) | `p99_ms` | `62.3139` | `71.2866` | `+8.9727` | `+14.4%` |
+| `e2e_embedded_read_ms` (`n=60`) | `mean_ms` | `31.8235` | `33.8978` | `+2.0743` | `+6.5%` |
 
 ---
 

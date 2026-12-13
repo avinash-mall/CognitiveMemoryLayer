@@ -33,6 +33,32 @@ def _norm_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
+def _extract_fact_qualifiers(tags: list[str] | None) -> tuple[str | None, str | None, bool]:
+    scope: str | None = None
+    axis: str | None = None
+    explicit_composes = False
+    for raw_tag in tags or []:
+        t_low = str(raw_tag or "").strip().lower()
+        if t_low.startswith("scope:") and scope is None:
+            val = t_low[6:].strip()
+            if val:
+                scope = val
+        elif t_low.startswith("axis:") and axis is None:
+            val = t_low[5:].strip()
+            if val:
+                axis = val
+        elif t_low == "relation:composes":
+            explicit_composes = True
+    return scope, axis, explicit_composes
+
+
+def _append_unique_tag(tags: list[str] | None, tag: str) -> list[str]:
+    out = [str(t) for t in (tags or []) if t]
+    if tag not in out:
+        out.append(tag)
+    return out
+
+
 def _infer_category_subject_predicate(key: str) -> tuple[FactCategory, str, str]:
     parts = [p.strip() for p in (key or "").split(":") if p.strip()]
     subject = parts[0] if parts else "user"
@@ -432,19 +458,36 @@ class SQLiteFactStore:
         already_expired = bool(valid_to is not None and _norm_utc(valid_to) < now_dt)
 
         async with db.execute(
-            "SELECT * FROM semantic_facts WHERE tenant_id = ? AND key = ? AND is_current = 1 LIMIT 1",
+            "SELECT * FROM semantic_facts WHERE tenant_id = ? AND key = ? AND is_current = 1 ORDER BY version DESC, updated_at DESC",
             (tenant_id, key),
         ) as cur:
-            existing = await cur.fetchone()
+            current_rows = [dict(r) for r in await cur.fetchall()]
+
+        in_scope, in_axis, in_composes = _extract_fact_qualifiers(context_tags)
+        ex: dict[str, Any] | None = None
+        for cand in current_rows:
+            ex_tags = json.loads(cand.get("context_tags") or "[]")
+            ex_scope, ex_axis, _ = _extract_fact_qualifiers(ex_tags)
+            if (
+                (not in_composes or in_axis is not None)
+                and (ex_scope, ex_axis) == (in_scope, in_axis)
+            ) or (
+                in_composes
+                and in_axis is None
+                and (ex_scope, ex_axis) == (in_scope, None)
+                and cand.get("value_json") == val_json
+            ):
+                ex = cand
+                break
 
         supersedes_id: str | None = None
         new_ver = 1
         out_is_current = 0 if already_expired else 1
         out_valid_from = valid_from.isoformat() if valid_from else None
         out_valid_to = valid_to.isoformat() if valid_to else None
+        out_tags = list(context_tags or [])
 
-        if existing is not None:
-            ex = dict(existing)
+        if ex is not None:
             prev_ev = json.loads(ex.get("evidence_ids") or "[]")
             merged_ev = list(dict.fromkeys(prev_ev + list(evidence_ids or [])))
             new_ver = int(ex.get("version") or 1) + 1
@@ -468,9 +511,12 @@ class SQLiteFactStore:
                     ),
                 )
                 await db.commit()
-                got = await self.get_fact(tenant_id, key, include_historical=True)
-                assert got is not None
-                return got
+                async with db.execute(
+                    "SELECT * FROM semantic_facts WHERE id = ? LIMIT 1", (ex["id"],)
+                ) as cur:
+                    updated_row = await cur.fetchone()
+                assert updated_row is not None
+                return self._row_to_fact(dict(updated_row))
             ex_vf = _parse_iso_dt(ex.get("valid_from"))
             if (
                 valid_from is not None
@@ -485,13 +531,42 @@ class SQLiteFactStore:
                 new_ver = max(1, int(ex.get("version") or 1))
                 supersedes_id = None
             else:
-                # Value changed (or explicitly expired): archive prior row and create versioned lineage
+                # Chronological progression: distinguish warranted time-expiry vs contradiction
                 supersedes_id = str(ex["id"])
-                end_iso = (valid_from or now_dt).isoformat()
+                eff_dt = valid_from or now_dt
+                end_iso = eff_dt.isoformat()
+                ex_tags_list = json.loads(ex.get("context_tags") or "[]")
+                ex_vt = _parse_iso_dt(ex.get("valid_to"))
+                if ex_vt is not None and _norm_utc(ex_vt) <= _norm_utc(eff_dt):
+                    retired_tags = _append_unique_tag(ex_tags_list, "retirement:time_expired")
+                    out_tags = _append_unique_tag(out_tags, "retirement:time_warranted")
+                    await db.execute(
+                        "UPDATE semantic_facts SET is_current = 0, context_tags = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(retired_tags), now, ex["id"]),
+                    )
+                else:
+                    retired_tags = _append_unique_tag(ex_tags_list, "retirement:contradiction")
+                    await db.execute(
+                        "UPDATE semantic_facts SET is_current = 0, valid_to = ?, context_tags = ?, updated_at = ? WHERE id = ?",
+                        (end_iso, json.dumps(retired_tags), now, ex["id"]),
+                    )
+        elif current_rows:
+            same_scope_sibling = any(
+                _extract_fact_qualifiers(json.loads(sib.get("context_tags") or "[]"))[0] == in_scope
+                for sib in current_rows
+            )
+            rel_tag = (
+                "relation:composes"
+                if (same_scope_sibling or in_composes)
+                else "relation:scoped_parallel"
+            )
+            for sib in current_rows:
+                sib_tags = _append_unique_tag(json.loads(sib.get("context_tags") or "[]"), rel_tag)
                 await db.execute(
-                    "UPDATE semantic_facts SET is_current = 0, valid_to = COALESCE(valid_to, ?), updated_at = ? WHERE id = ?",
-                    (end_iso, now, ex["id"]),
+                    "UPDATE semantic_facts SET context_tags = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(sib_tags), now, sib["id"]),
                 )
+            out_tags = _append_unique_tag(out_tags, rel_tag)
 
         fid = str(uuid4())
         ev_list = list(evidence_ids or [])
@@ -512,7 +587,7 @@ class SQLiteFactStore:
                 predicate,
                 val_json,
                 vtype,
-                json.dumps(context_tags or []),
+                json.dumps(out_tags),
                 confidence,
                 max(1, len(ev_list)),
                 json.dumps(ev_list),
@@ -536,7 +611,14 @@ class SQLiteFactStore:
         tenant_id: str,
         key: str,
         include_historical: bool = False,
+        *,
+        scope: str | None = None,
     ) -> SemanticFact | None:
+        scope_tag: str | None = None
+        if scope is not None and scope.strip():
+            s_low = scope.strip().lower()
+            scope_tag = s_low if s_low.startswith("scope:") else f"scope:{s_low}"
+
         db = await self._db()
         db.row_factory = aiosqlite.Row
         sql = "SELECT * FROM semantic_facts WHERE tenant_id = ? AND key = ?"
@@ -544,10 +626,21 @@ class SQLiteFactStore:
         if not include_historical:
             sql += " AND is_current = 1 AND (valid_to IS NULL OR valid_to >= ?)"
             params.append(datetime.now(UTC).isoformat())
-        sql += " ORDER BY version DESC LIMIT 1"
+        sql += " ORDER BY version DESC, updated_at DESC"
+        if scope_tag is None:
+            sql += " LIMIT 1"
+            async with db.execute(sql, params) as cur:
+                row = await cur.fetchone()
+            return self._row_to_fact(dict(row)) if row else None
+
         async with db.execute(sql, params) as cur:
-            row = await cur.fetchone()
-        return self._row_to_fact(dict(row)) if row else None
+            rows = await cur.fetchall()
+        for row in rows:
+            d = dict(row)
+            row_tags = [str(t).strip().lower() for t in json.loads(d.get("context_tags") or "[]")]
+            if scope_tag in row_tags:
+                return self._row_to_fact(d)
+        return None
 
     async def get_facts_by_category(
         self,
