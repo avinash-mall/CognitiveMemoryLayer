@@ -61,6 +61,9 @@ from src.intrinsic import (
     READ_DOWNGRADE_CONVERTED,
     READ_NATIVE,
     READ_QUARANTINED_INCOMPATIBLE,
+    SLICE_CERTIFIED,
+    SLICE_REGRESSION_BREACHED,
+    SLICE_UNCERTIFIED_LOW_SAMPLE,
     STATUS_COVERED,
     STATUS_LOW_CONFIDENCE_BACKFILL,
     STATUS_PREDICATE_UNMATCHED,
@@ -71,6 +74,8 @@ from src.intrinsic import (
     WRITE_BLOCKED_DOWNLEVEL,
     WRITE_BLOCKED_ONE_WAY,
     CoverageDeclaredProofLedger,
+    DependencySliceKey,
+    DependencySliceLedger,
     FormatVersionFence,
     GuardCheckTelemetry,
     IncompatibleFormatWriteError,
@@ -1925,3 +1930,145 @@ def test_item54_horizon_age_escalation_forces_explicit_fork_or_tombstone_absorpt
     ldg_abs = mgr.get_ledger("tenant-54", "br-old-absorb")
     assert ldg_abs is not None
     assert ldg_abs.state == BRANCH_ESCALATED_ABSORBED_TOMBSTONED
+
+
+# ---------------------------------------------------------------------------
+# Item 55: dependency-slice-ledger-score-memory-capability-per
+# ---------------------------------------------------------------------------
+
+
+def test_item55_high_global_average_never_masks_broken_dependency_slice() -> None:
+    """96% global average still fails authoritative safety gate and surfaces 20% broken slice first."""
+    ledger = DependencySliceLedger(default_regression_floor=0.80, min_certified_trials=10)
+
+    easy_slice = DependencySliceKey(
+        query_intent="single_hop",
+        retrieval_pathway="vector",
+        deontic_modality="factual",
+        dependency_name="postgres_pgvector",
+    )
+    prohibition_slice = DependencySliceKey(
+        query_intent="constraint_check",
+        retrieval_pathway="hypergraph_ppr",
+        deontic_modality="prohibition",
+        dependency_name="neo4j_hypergraph",
+    )
+    ledger.set_slice_regression_floor(prohibition_slice, 0.90)
+
+    for _ in range(95):
+        ledger.record_observation("tenant-55", easy_slice, succeeded=True, recall_score=0.98)
+    for ok in (True, False, False, False, False):
+        ledger.record_observation("tenant-55", prohibition_slice, succeeded=ok)
+
+    report = ledger.evaluate_ledger("tenant-55")
+    assert report.derived_global_mean_view["global_weighted_success_rate"] == pytest.approx(0.96)
+    assert report.derived_global_mean_view["is_authoritative"] is False
+    assert report.derived_global_mean_view["masked_breach_warning"] is True
+
+    assert report.authoritative_all_slices_safe is False
+    assert report.breached_slice_count == 1
+    assert report.worst_slice is not None
+    assert report.worst_slice.slice_key == prohibition_slice
+    assert report.worst_slice.status == SLICE_REGRESSION_BREACHED
+    assert report.worst_slice.empirical_success_rate == pytest.approx(0.20)
+
+
+def test_item55_rule_of_three_zero_failure_upper_bound_blocks_premature_certification() -> None:
+    """Zero-failure slices with small N stay uncertified via 3/N Rule-of-Three upper bound until N suffices."""
+    ledger = DependencySliceLedger(
+        default_regression_floor=0.80,
+        min_certified_trials=12,
+        max_certified_failure_upper_bound=0.25,
+    )
+    s_key = DependencySliceKey("temporal", "facts", "obligation", "sqlite_facts")
+
+    for _ in range(3):
+        st_small = ledger.record_observation("tenant-55", s_key, succeeded=True)
+    assert st_small.empirical_success_rate == pytest.approx(1.0)
+    assert st_small.failure_rate_upper_bound_95 == pytest.approx(1.0)
+    assert st_small.is_certified is False
+    assert st_small.status == SLICE_UNCERTIFIED_LOW_SAMPLE
+
+    # Reach 15/15 trials -> Rule-of-Three upper bound = 3/15 = 0.20 <= 0.25 -> certified!
+    for _ in range(12):
+        st_cert = ledger.record_observation("tenant-55", s_key, succeeded=True)
+    assert st_cert.total_trials == 15
+    assert st_cert.failure_rate_upper_bound_95 == pytest.approx(0.20)
+    assert st_cert.is_certified is True
+    assert st_cert.status == SLICE_CERTIFIED
+
+
+def test_item55_deployment_mix_drift_flags_uncovered_or_breached_traffic_slices() -> None:
+    """check_deployment_mix flags production traffic shifts onto uncertified or breached slices."""
+    ledger = DependencySliceLedger(
+        default_regression_floor=0.80,
+        min_certified_trials=10,
+        max_certified_failure_upper_bound=0.30,
+    )
+    cert_slice = DependencySliceKey("single_hop", "vector", "factual", "core_vector")
+    new_tool_slice = DependencySliceKey("procedural", "sparse_bm25", "permission", "k8s_kubectl")
+
+    for _ in range(15):
+        ledger.record_observation("tenant-55", cert_slice, succeeded=True)
+    # Only 2 trials on new_tool_slice -> uncertified
+    for _ in range(2):
+        ledger.record_observation("tenant-55", new_tool_slice, succeeded=True)
+
+    drifted_mix = ledger.check_deployment_mix(
+        "tenant-55",
+        {cert_slice: 0.70, new_tool_slice: 0.30},
+        max_uncovered_mix_weight=0.05,
+    )
+    assert drifted_mix.deployment_safe is False
+    assert drifted_mix.uncertified_mix_weight == pytest.approx(0.30)
+    assert new_tool_slice.slice_id in drifted_mix.advisory_downgrade_slice_ids
+
+    safe_mix = ledger.check_deployment_mix(
+        "tenant-55",
+        {cert_slice: 0.98, new_tool_slice: 0.02},
+        max_uncovered_mix_weight=0.05,
+    )
+    assert safe_mix.deployment_safe is True
+
+
+def test_item55_annotate_packet_emits_advisory_only_degradation_and_preserves_exclusion_summary() -> (
+    None
+):
+    """annotate_packet stamps slice status + advisory_only onto MemoryPacket without touching exclusion_summary."""
+    ledger = DependencySliceLedger(
+        default_regression_floor=0.80,
+        min_certified_trials=10,
+        max_certified_failure_upper_bound=0.30,
+    )
+    uncovered_key = "multi_hop|hypergraph_ppr|obligation|billing_ledger"
+    rec = _make_record("Invoice approval requires dual sign-off above 50k")
+    original_excl = {
+        "candidates_considered": 4,
+        "quarantined": 0,
+        "injected": 1,
+        "dropped_by_budget_or_rank": 3,
+    }
+    packet = MemoryPacket(
+        query="Can I approve a 75k invoice alone?",
+        constraints=[RetrievedMemory(record=rec, relevance_score=0.93, retrieval_source="facts")],
+        retrieval_meta={"exclusion_summary": dict(original_excl)},
+    )
+
+    ann_uncov = ledger.annotate_packet("tenant-55", packet, uncovered_key)
+    assert ann_uncov["advisory_only"] is True
+    assert ann_uncov["memory_artifacts_used"] == [str(rec.id)]
+    assert packet.retrieval_meta["dependency_slice"]["advisory_only"] is True
+    assert packet.retrieval_meta["exclusion_summary"] == original_excl
+
+    # Certify the slice with 12/12 passing observations -> advisory_only clears to False
+    for _ in range(12):
+        ledger.record_observation(
+            "tenant-55",
+            uncovered_key,
+            succeeded=True,
+            memory_artifacts_used=[str(rec.id)],
+        )
+    ann_cert = ledger.annotate_packet("tenant-55", packet, uncovered_key)
+    assert ann_cert["is_certified"] is True
+    assert ann_cert["advisory_only"] is False
+    assert packet.retrieval_meta["exclusion_summary"] == original_excl
