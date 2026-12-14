@@ -41,6 +41,10 @@ class MigrationResult:
     fenced_voided: int = 0
     cycle_state: str = "committed"
     stale_receipts: list[dict[str, Any]] = field(default_factory=list)
+    exceptions_filed: int = 0
+    promotions_approved: int = 0
+    scoped_exceptions: list[dict[str, Any]] = field(default_factory=list)
+    governance_attestations: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ConsolidationMigrator:
@@ -51,10 +55,12 @@ class ConsolidationMigrator:
         neocortical: NeocorticalStore,
         episodic_store: MemoryStoreBase,
         generation_fence: Any | None = None,
+        recurrence_adjudicator: Any | None = None,
     ):
         self.semantic = neocortical
         self.episodic = episodic_store
         self.generation_fence = generation_fence
+        self.recurrence_adjudicator = recurrence_adjudicator
 
     async def migrate(
         self,
@@ -93,6 +99,41 @@ class ConsolidationMigrator:
                 gist = alignment.gist
 
                 if alignment.can_integrate_rapidly and alignment.integration_key:
+                    if self.recurrence_adjudicator is not None:
+                        existing_fact = await self._fetch_existing_fact(
+                            tenant_id, alignment.integration_key
+                        )
+                        sess_ids = await self._collect_episode_session_ids(
+                            gist.supporting_episode_ids
+                        )
+                        inc_val = gist.value if gist.value is not None else gist.text
+                        outcome = self.recurrence_adjudicator.adjudicate(
+                            tenant_id,
+                            existing_fact=existing_fact,
+                            incoming_value=inc_val,
+                            supporting_episode_ids=gist.supporting_episode_ids,
+                            session_ids=sess_ids,
+                            trigger_source=run_id or "micro_sleep_consolidation",
+                        )
+                        if outcome.decision == "scoped_episodic_exception":
+                            exc_dict = (
+                                outcome.exception_record.to_dict()
+                                if outcome.exception_record is not None
+                                else {}
+                            )
+                            if exc_dict:
+                                result.scoped_exceptions.append(exc_dict)
+                                await self._tag_episodes_as_scoped_exception(
+                                    gist.supporting_episode_ids, exc_dict
+                                )
+                            result.exceptions_filed += 1
+                            result.gists_processed += 1
+                            continue
+                        if outcome.decision == "promote_rule_change":
+                            result.promotions_approved += 1
+                            if outcome.attestation is not None:
+                                result.governance_attestations.append(outcome.attestation.to_dict())
+
                     fact_key = await self._update_existing_fact(tenant_id, alignment)
                     result.facts_updated += 1
                 else:
@@ -214,3 +255,53 @@ class ConsolidationMigrator:
                 )
                 continue
         return marked
+
+    async def _fetch_existing_fact(self, tenant_id: str, key: str) -> Any | None:
+        facts_store = getattr(self.semantic, "facts", None)
+        get_fn = getattr(facts_store, "get_fact", None)
+        if not callable(get_fn):
+            return None
+        try:
+            return await get_fn(tenant_id, key)
+        except Exception:
+            return None
+
+    async def _collect_episode_session_ids(self, episode_ids: list[str]) -> list[str]:
+        session_ids: list[str] = []
+        for ep_id in episode_ids:
+            try:
+                ep = await self.episodic.get_by_id(UUID(ep_id))
+                if ep is None:
+                    continue
+                meta = ep.metadata or {}
+                sid = getattr(ep, "source_session_id", None) or meta.get("source_session_id")
+                if sid:
+                    session_ids.append(str(sid))
+            except Exception:
+                continue
+        return list(dict.fromkeys(session_ids))
+
+    async def _tag_episodes_as_scoped_exception(
+        self,
+        episode_ids: list[str],
+        exception_payload: dict[str, Any],
+    ) -> int:
+        tagged = 0
+        for ep_id in episode_ids:
+            try:
+                ep_uuid = UUID(ep_id)
+                ep = await self.episodic.get_by_id(ep_uuid)
+                if ep is None:
+                    continue
+                merged_meta = {
+                    **(ep.metadata or {}),
+                    "exception_flag": True,
+                    "scoped_episodic_exception": exception_payload,
+                }
+                await self.episodic.update(
+                    ep_uuid, {"metadata": merged_meta}, increment_version=False
+                )
+                tagged += 1
+            except Exception:
+                continue
+        return tagged

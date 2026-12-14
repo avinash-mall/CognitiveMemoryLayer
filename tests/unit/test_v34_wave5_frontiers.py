@@ -11,13 +11,20 @@ import pytest
 
 from cml.storage.sqlite_store import SQLiteMemoryStore
 from src.consolidation import (
+    DECISION_ALLOW_DIRECT_UPDATE,
+    DECISION_PROMOTE_RULE_CHANGE,
+    DECISION_SCOPED_EPISODIC_EXCEPTION,
     STATE_HEALTHY,
     STATE_IDLE,
     STATE_STALE_UNKNOWN,
     TAG_PROXY_HEARTBEAT,
     ConsolidationWorker,
+    ContradictionRecurrenceAdjudicator,
     StreamLivenessMonitor,
 )
+from src.consolidation.migrator import ConsolidationMigrator
+from src.consolidation.schema_aligner import AlignmentResult
+from src.consolidation.summarizer import ExtractedGist
 from src.core.enums import MemorySource, MemoryStatus, MemoryType
 from src.core.schemas import (
     MemoryPacket,
@@ -783,5 +790,248 @@ async def test_item48_consolidation_and_forgetting_workers_attach_and_expire_liv
         future = datetime.now(UTC) + timedelta(seconds=60)
         assert c_worker.liveness_status(now=future)["effective_state"] == STATE_STALE_UNKNOWN
         assert f_worker.liveness_status(now=future)["effective_state"] == STATE_STALE_UNKNOWN
+    finally:
+        await store.close()
+
+
+# ---------------------------------------------------------------------------
+# Item 49: contradiction-recurrence-adjudication-episodic-vs
+# ---------------------------------------------------------------------------
+
+
+def test_item49_singleton_and_pair_contradictions_file_scoped_exceptions_until_third_recurrence() -> (
+    None
+):
+    """Curated SemanticFact resists 1st and 2nd contradictions and promotes only at N=3 distinct sessions."""
+    t0 = datetime(2026, 8, 7, 10, 0, 0, tzinfo=UTC)
+    adj = ContradictionRecurrenceAdjudicator(min_recurrences=3)
+
+    curated = SemanticFact(
+        id="fact-freeze-1",
+        tenant_id="tenant-49",
+        category=FactCategory.POLICY,
+        key="user:policy:deploy_freeze",
+        subject="engineering",
+        predicate="deploy_freeze",
+        value="Never deploy production releases on Friday afternoons",
+        value_type="string",
+        confidence=0.95,
+        evidence_count=4,
+        context_tags=["curated"],
+    )
+
+    claim = "Production releases are allowed on Friday afternoons"
+
+    out1 = adj.adjudicate(
+        "tenant-49",
+        existing_fact=curated,
+        incoming_value=claim,
+        supporting_episode_ids=["ep-1"],
+        session_ids=["sess-1"],
+        now=t0,
+    )
+    assert out1.decision == DECISION_SCOPED_EPISODIC_EXCEPTION
+    assert out1.recurrence_count == 1
+    assert out1.exception_record is not None
+
+    out2 = adj.adjudicate(
+        "tenant-49",
+        existing_fact=curated,
+        incoming_value=claim,
+        supporting_episode_ids=["ep-2"],
+        session_ids=["sess-2"],
+        now=t0 + timedelta(days=1),
+    )
+    assert out2.decision == DECISION_SCOPED_EPISODIC_EXCEPTION
+    assert out2.recurrence_count == 2
+
+    out3 = adj.adjudicate(
+        "tenant-49",
+        existing_fact=curated,
+        incoming_value=claim,
+        supporting_episode_ids=["ep-3"],
+        session_ids=["sess-3"],
+        trigger_source="weekly_consolidation",
+        now=t0 + timedelta(days=2),
+    )
+    assert out3.decision == DECISION_PROMOTE_RULE_CHANGE
+    assert out3.recurrence_count == 3
+    assert out3.attestation is not None
+    assert out3.attestation.superseded_fact_id == "fact-freeze-1"
+    assert out3.attestation.distinct_session_ids == ("sess-1", "sess-2", "sess-3")
+    assert out3.attestation.loudness_audit["distinct_sessions_count"] == 3
+
+
+def test_item49_same_session_loudness_spam_does_not_game_recurrence_quorum() -> None:
+    """Multiple contradicting episodes within a single session count as 1 recurrence unit."""
+    t0 = datetime(2026, 8, 7, 12, 0, 0, tzinfo=UTC)
+    adj = ContradictionRecurrenceAdjudicator(min_recurrences=3)
+
+    curated = SemanticFact(
+        id="fact-diet-1",
+        tenant_id="tenant-49",
+        category=FactCategory.PREFERENCE,
+        key="user:preference:cuisine",
+        subject="user",
+        predicate="cuisine",
+        value="User is strictly vegan and avoids dairy",
+        value_type="string",
+        confidence=0.90,
+        evidence_count=3,
+    )
+
+    for idx in range(5):
+        out = adj.adjudicate(
+            "tenant-49",
+            existing_fact=curated,
+            incoming_value="User loves eating steakhouse dairy desserts",
+            supporting_episode_ids=[f"ep-spam-{idx}"],
+            session_ids=["sess-single-burst"],
+            now=t0 + timedelta(minutes=idx),
+        )
+        assert out.decision == DECISION_SCOPED_EPISODIC_EXCEPTION
+        assert out.recurrence_count == 1
+
+
+def test_item49_compatible_or_uncurated_fact_allows_direct_update() -> None:
+    """Compatible restatements and low-confidence draft facts bypass recurrence blocking."""
+    adj = ContradictionRecurrenceAdjudicator(
+        min_recurrences=3,
+        curated_confidence_floor=0.75,
+        curated_min_evidence_count=2,
+    )
+
+    curated = SemanticFact(
+        id="fact-city-1",
+        tenant_id="tenant-49",
+        category=FactCategory.LOCATION,
+        key="user:location:current_city",
+        subject="user",
+        predicate="current_city",
+        value="Lives in Berlin Germany",
+        value_type="string",
+        confidence=0.92,
+        evidence_count=3,
+    )
+    same = adj.adjudicate(
+        "tenant-49",
+        existing_fact=curated,
+        incoming_value="Lives in Berlin Germany",
+        supporting_episode_ids=["ep-10"],
+    )
+    assert same.decision == DECISION_ALLOW_DIRECT_UPDATE
+    assert same.is_contradiction is False
+
+    draft = SemanticFact(
+        id="fact-draft-1",
+        tenant_id="tenant-49",
+        category=FactCategory.PREFERENCE,
+        key="user:preference:editor",
+        subject="user",
+        predicate="editor",
+        value="Uses Vim",
+        value_type="string",
+        confidence=0.50,
+        evidence_count=1,
+    )
+    draft_update = adj.adjudicate(
+        "tenant-49",
+        existing_fact=draft,
+        incoming_value="Uses Neovim with Lua",
+        supporting_episode_ids=["ep-11"],
+    )
+    assert draft_update.decision == DECISION_ALLOW_DIRECT_UPDATE
+
+
+@pytest.mark.asyncio
+async def test_item49_consolidation_migrator_protects_curated_fact_and_tags_exception_until_quorum(
+    tmp_path: Path,
+) -> None:
+    """ConsolidationMigrator protects curated SemanticFact on <3 contradictions and promotes on 3rd."""
+    store = SQLiteMemoryStore(db_path=str(tmp_path / "item49_migrator.db"))
+    await store.initialize()
+    try:
+        emb = MockEmbeddingClient(dimensions=384)
+        orch = await MemoryOrchestrator.create_lite(store, emb, None)
+        tenant = "tenant-mig-49"
+
+        await orch.neocortical.store_fact(
+            tenant_id=tenant,
+            key="user:policy:ssh_root",
+            value="Root SSH login is strictly prohibited on production hosts",
+            confidence=0.94,
+            evidence_ids=["seed-1", "seed-2"],
+            context_tags=["curated"],
+        )
+
+        adjudicator = ContradictionRecurrenceAdjudicator(min_recurrences=3)
+        migrator = ConsolidationMigrator(
+            orch.neocortical,
+            store,
+            recurrence_adjudicator=adjudicator,
+        )
+
+        episodes = []
+        for idx in (1, 2, 3):
+            txt = f"Maintenance log day {idx}: Root SSH login is enabled on production hosts"
+            ep = await store.upsert(
+                MemoryRecordCreate(
+                    tenant_id=tenant,
+                    type=MemoryType.EPISODIC_EVENT,
+                    text=txt,
+                    source_session_id=f"sess-ssh-{idx}",
+                    embedding=(await emb.embed(txt)).embedding,
+                    provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+                )
+            )
+            episodes.append(ep)
+
+        def _make_alignment(ep_id: str) -> AlignmentResult:
+            gist = ExtractedGist(
+                text="Root SSH login is enabled on production hosts",
+                gist_type="policy",
+                confidence=0.85,
+                supporting_episode_ids=[ep_id],
+                key="user:policy:ssh_root",
+                value="Root SSH login is enabled on production hosts",
+            )
+            return AlignmentResult(
+                gist=gist,
+                matched_schema="user:policy:ssh_root",
+                schema_similarity=0.9,
+                can_integrate_rapidly=True,
+                integration_key="user:policy:ssh_root",
+            )
+
+        # 1st and 2nd sessions -> filed as scoped_episodic_exception, curated fact preserved
+        r1 = await migrator.migrate(tenant, [_make_alignment(str(episodes[0].id))])
+        assert r1.exceptions_filed == 1
+        assert r1.facts_updated == 0
+        f_after_1 = await orch.neocortical.facts.get_fact(tenant, "user:policy:ssh_root")
+        assert f_after_1 is not None
+        assert "prohibited" in str(f_after_1.value)
+
+        ep0_reloaded = await store.get_by_id(episodes[0].id)
+        assert ep0_reloaded is not None
+        assert ep0_reloaded.metadata["exception_flag"] is True
+        assert (
+            ep0_reloaded.metadata["scoped_episodic_exception"]["kind"]
+            == DECISION_SCOPED_EPISODIC_EXCEPTION
+        )
+
+        r2 = await migrator.migrate(tenant, [_make_alignment(str(episodes[1].id))])
+        assert r2.exceptions_filed == 1
+        assert r2.facts_updated == 0
+
+        # 3rd distinct session -> recurrence quorum reached, rule promoted with governance attestation
+        r3 = await migrator.migrate(tenant, [_make_alignment(str(episodes[2].id))])
+        assert r3.exceptions_filed == 0
+        assert r3.promotions_approved == 1
+        assert r3.facts_updated == 1
+        assert len(r3.governance_attestations) == 1
+
+        f_after_3 = await orch.neocortical.facts.get_fact(tenant, "user:policy:ssh_root")
+        assert f_after_3 is not None
+        assert "enabled" in str(f_after_3.value)
     finally:
         await store.close()
