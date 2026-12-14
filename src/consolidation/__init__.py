@@ -4,6 +4,7 @@ __all__ = [
     "CANONICAL_STAGE_ORDER",
     "COMPACTION_SCHEMA_VERSION",
     "AggregateScopeVerdict",
+    "AppendOnlyRawEpisodeLog",
     "AtomicDigestPair",
     "AtomicPairCommitGate",
     "AtomicPairValidationResult",
@@ -23,6 +24,8 @@ __all__ = [
     "ConsolidationRunLease",
     "ConsolidationWorker",
     "ConsolidationWorkerLeaseRegistry",
+    "ContinuityAuditVerdict",
+    "ContinuityFabricationAuditor",
     "CorrectionEventSubstrate",
     "CorrectionEventType",
     "CycleLivenessRecord",
@@ -50,6 +53,8 @@ __all__ = [
     "QuarantinedLeaseWrite",
     "QuarantinedPairBatch",
     "QuorumVoterEvidence",
+    "RawDiscontinuitySeam",
+    "RawEpisodeChainEntry",
     "RecheckDemotionTracker",
     "ReleaseHoldSpec",
     "ScopedAggregateFact",
@@ -426,5 +431,27 @@ def __getattr__(name: str):
             "CorrectionEventType": CorrectionEventType,
             "DisposablePreferenceProfile": DisposablePreferenceProfile,
             "PreferenceCorrectionEvent": PreferenceCorrectionEvent,
+        }[name]
+    if name in {
+        "AppendOnlyRawEpisodeLog",
+        "ContinuityAuditVerdict",
+        "ContinuityFabricationAuditor",
+        "RawDiscontinuitySeam",
+        "RawEpisodeChainEntry",
+    }:
+        from .continuity_sander_audit import (
+            AppendOnlyRawEpisodeLog,
+            ContinuityAuditVerdict,
+            ContinuityFabricationAuditor,
+            RawDiscontinuitySeam,
+            RawEpisodeChainEntry,
+        )
+
+        return {
+            "AppendOnlyRawEpisodeLog": AppendOnlyRawEpisodeLog,
+            "ContinuityAuditVerdict": ContinuityAuditVerdict,
+            "ContinuityFabricationAuditor": ContinuityFabricationAuditor,
+            "RawDiscontinuitySeam": RawDiscontinuitySeam,
+            "RawEpisodeChainEntry": RawEpisodeChainEntry,
         }[name]
     raise AttributeError(name)

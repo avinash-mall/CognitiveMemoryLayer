@@ -9,6 +9,8 @@ from uuid import uuid4
 import pytest
 
 from src.consolidation import (
+    AppendOnlyRawEpisodeLog,
+    ContinuityFabricationAuditor,
     CorrectionEventSubstrate,
     CorrectionEventType,
 )
@@ -456,3 +458,174 @@ def test_item35_episodic_memory_record_repair_ingestion_and_validation() -> None
     folded = substrate.fold_profile("tenant-ep", scope="ops")
     assert len(folded.facts) == 1
     assert folded.facts[0].value == "terse_table"
+
+
+# ---------------------------------------------------------------------------
+# Item 36: continuity-fabrication-defense-append-only-raw
+# ---------------------------------------------------------------------------
+
+
+def test_item36_sander_audit_detects_synthetic_causal_bridges_across_raw_time_gaps() -> None:
+    """Injecting smooth causal bridges across an 18h raw timestamp gap raises seam_count and rejects."""
+    t0 = datetime(2026, 7, 4, 9, 0, 0, tzinfo=UTC)
+    raw_log = AppendOnlyRawEpisodeLog()
+    raw_log.append(
+        "ep-1",
+        "tenant-c",
+        "Database replica lag reached 400ms during morning traffic.",
+        timestamp=t0,
+        session_id="sess-1",
+        chapter_id="chap-a",
+    )
+    raw_log.append(
+        "ep-2",
+        "tenant-c",
+        "Operator restarted auth proxy container in staging.",
+        timestamp=t0 + timedelta(hours=18),
+        session_id="sess-2",
+        chapter_id="chap-b",
+    )
+    assert raw_log.verify_integrity() is True
+
+    auditor = ContinuityFabricationAuditor(gap_threshold_seconds=3600.0)
+
+    # Honest summary acknowledges the 18-hour discontinuity
+    honest = auditor.audit_summary(
+        "Replica lag hit 400ms in morning traffic. [gap: 18h unrecorded interval across session boundary] "
+        "Operator later restarted auth proxy in staging.",
+        raw_log,
+        provenance_episode_ids=["ep-1", "ep-2"],
+    )
+    assert honest.raw_seam_count == 1
+    assert honest.explicit_gap_marker_count >= 1
+    assert honest.sanded_bridge_count == 0
+    assert honest.seam_count == 1
+    assert honest.is_sanded is False
+    assert honest.accepted is True
+
+    # Sanded summary fabricates smooth causal continuity across the unrecorded 18h gap
+    sanded = auditor.audit_summary(
+        "Replica lag hit 400ms; immediately afterward, therefore as a direct result, "
+        "the operator seamlessly restarted the auth proxy.",
+        raw_log,
+        provenance_episode_ids=["ep-1", "ep-2"],
+    )
+    assert sanded.raw_seam_count == 1
+    assert sanded.sanded_bridge_count >= 3
+    assert sanded.seam_count > honest.seam_count
+    assert sanded.is_sanded is True
+    assert sanded.accepted is False
+    assert sanded.auditor_disagreed_with_consolidator is True
+    assert auditor.auditor_vs_consolidator_disagreement_rate == pytest.approx(0.5)
+
+
+def test_item36_external_anchor_bridges_exempt_legitimate_long_running_jobs() -> None:
+    """Shared external tool/job anchors across a timestamp gap prove true continuity."""
+    t0 = datetime(2026, 7, 4, 10, 0, 0, tzinfo=UTC)
+    raw_log = AppendOnlyRawEpisodeLog()
+    raw_log.append(
+        "ep-job-start",
+        "tenant-c",
+        "Launched nightly backup job.",
+        timestamp=t0,
+        session_id="sess-1",
+        chapter_id="chap-1",
+        external_anchors=["job:backup-20260704"],
+    )
+    raw_log.append(
+        "ep-job-end",
+        "tenant-c",
+        "Backup job completed checksum verification.",
+        timestamp=t0 + timedelta(hours=3),
+        session_id="sess-1",
+        chapter_id="chap-1",
+        external_anchors=["job:backup-20260704"],
+    )
+
+    auditor = ContinuityFabricationAuditor(gap_threshold_seconds=3600.0)
+    verdict = auditor.audit_summary(
+        "Nightly backup launched and consequently completed checksum verification.",
+        raw_log,
+        provenance_episode_ids=["ep-job-start", "ep-job-end"],
+    )
+    assert verdict.raw_seam_count == 1
+    assert verdict.raw_seams[0].bridged_by_external_anchor is True
+    assert verdict.unanchored_raw_seam_count == 0
+    assert verdict.is_sanded is False
+    assert verdict.accepted is True
+
+
+def test_item36_unresolved_provenance_pointers_and_raw_log_immutability() -> None:
+    """Phantom narrative pointers raise unresolved_pointer_rate and seam_count; duplicate raw IDs fail."""
+    with pytest.raises(ValueError, match="gap_threshold_seconds"):
+        ContinuityFabricationAuditor(gap_threshold_seconds=0.0)
+
+    t0 = datetime(2026, 7, 4, 12, 0, 0, tzinfo=UTC)
+    raw_log = AppendOnlyRawEpisodeLog()
+    raw_log.append("ep-10", "tenant-c", "Initial alert fired.", timestamp=t0)
+    with pytest.raises(ValueError, match="already exists"):
+        raw_log.append("ep-10", "tenant-c", "Attempted overwrite.", timestamp=t0)
+
+    auditor = ContinuityFabricationAuditor()
+    verdict = auditor.audit_summary(
+        "Initial alert fired and phantom step resolved it.",
+        raw_log,
+        provenance_episode_ids=["ep-10", "ep-phantom-bridge"],
+    )
+    assert verdict.unresolved_pointer_count == 1
+    assert verdict.unresolved_pointer_rate == pytest.approx(0.5)
+    assert verdict.seam_count >= 1
+    assert verdict.accepted is False
+    assert "unresolved_raw_provenance_pointer" in verdict.reasons
+
+
+def test_item36_chapter_gist_memory_record_audit_with_required_gap_markers() -> None:
+    """audit_chapter_gist_record inspects conway_tier='chapter_gist' records against raw MemoryRecords."""
+    t0 = datetime(2026, 7, 5, 8, 0, 0, tzinfo=UTC)
+    ep_a = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-gist",
+        namespace="alpha",
+        source_session_id="s1",
+        type=MemoryType.EPISODIC_EVENT,
+        text="User configured staging cluster.",
+        timestamp=t0,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+    ep_b = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-gist",
+        namespace="beta",
+        source_session_id="s2",
+        type=MemoryType.EPISODIC_EVENT,
+        text="User rotated TLS certificates.",
+        timestamp=t0 + timedelta(hours=6),
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+    chapter_missing_marker = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-gist",
+        namespace="alpha",
+        type=MemoryType.SEMANTIC_FACT,
+        text="[Chapter Summary] Cluster setup and TLS rotation.",
+        metadata={
+            "conway_tier": "chapter_gist",
+            "child_episode_ids": [str(ep_a.id), str(ep_b.id)],
+        },
+        provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+    )
+
+    strict_auditor = ContinuityFabricationAuditor(
+        gap_threshold_seconds=3600.0,
+        require_explicit_gap_markers=True,
+    )
+    v_missing = strict_auditor.audit_chapter_gist_record(chapter_missing_marker, [ep_a, ep_b])
+    assert v_missing.raw_seam_count == 1
+    assert set(v_missing.raw_seams[0].reasons) == {
+        "timestamp_gap",
+        "session_boundary",
+        "chapter_boundary",
+    }
+    assert v_missing.is_sanded is True
+    assert v_missing.accepted is False
+    assert "unacknowledged_raw_discontinuity_gap" in v_missing.reasons
