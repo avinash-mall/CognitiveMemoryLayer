@@ -14,6 +14,9 @@ from src.consolidation import (
     CLAIM_TYPE_COUNT,
     CLAIM_TYPE_OFFSET,
     CLAIM_TYPE_REJECTED_ALTERNATIVE,
+    CONDITION_UNKNOWN,
+    CONDITION_VERIFIED_ABSENT,
+    CONDITION_VERIFIED_PRESENT,
     DRIFT_OPPOSITE_COUNTING,
     DRIFT_PAIRWISE_CONTRADICTION,
     DRIFT_TRANSITIVE_CYCLE,
@@ -24,9 +27,15 @@ from src.consolidation import (
     LIFECYCLE_AGING,
     LIFECYCLE_DEFERRED_NOT_NOW,
     LIFECYCLE_SETTLED_DECLINED,
+    OP_EQ,
+    OP_IN,
     CompactedLogSeekTable,
+    ConditionCarryingGuard,
     ContextBankRotAuditor,
+    CounterfactualTargetScope,
+    EnvironmentalPredicate,
     OmissionLedger,
+    PromotionPortabilityTester,
     RefillCalibrationTrial,
     SeekTableEntry,
     TailSLAConfig,
@@ -846,3 +855,108 @@ def test_61_tail_telemetry_rejects_out_of_range_metrics() -> None:
             epistemic_loss=0.1,
             identifier_drop_rate=-0.05,
         )
+
+
+# ---------------------------------------------------------------------------
+# Item 62: condition-carrying-read-side-guards-and-promotion
+# ---------------------------------------------------------------------------
+
+
+def test_62_condition_guard_preserves_ternary_absent_vs_unknown() -> None:
+    guard = ConditionCarryingGuard()
+    guard.register_correction(
+        rule_id="london-morning",
+        preference="schedule standup at 09:00",
+        source_scope="travel:london",
+        predicates=[EnvironmentalPredicate("city", OP_EQ, "London")],
+        source_words="prefers mornings while in London",
+    )
+
+    present = guard.evaluate_read("london-morning", {"city": "London"})
+    assert present.fires is True
+    assert present.condition_state == CONDITION_VERIFIED_PRESENT
+
+    absent = guard.evaluate_read("london-morning", {"city": "New York"})
+    assert absent.fires is False
+    assert absent.condition_state == CONDITION_VERIFIED_ABSENT
+    assert "while in London" in absent.surfaced_qualified_form
+
+    unknown = guard.evaluate_read("london-morning", {})
+    assert unknown.fires is False
+    assert unknown.condition_state == CONDITION_UNKNOWN
+    assert absent.condition_state != unknown.condition_state
+
+
+def test_62_condition_guard_rejustification_clock_blocks_stale_reuse() -> None:
+    guard = ConditionCarryingGuard()
+    guard.register_correction(
+        rule_id="debug-bypass",
+        preference="allow verbose debug logs",
+        source_scope="incident:sev1",
+        predicates=[EnvironmentalPredicate("incident_sev", OP_IN, ("sev1", "sev2"))],
+        source_words="only during active sev1/sev2",
+        max_unrejustified_reuses=2,
+    )
+
+    r1 = guard.evaluate_read("debug-bypass", {"incident_sev": "sev1"})
+    r2 = guard.evaluate_read("debug-bypass", {"incident_sev": "sev1"})
+    assert r1.fires is True
+    assert r2.fires is True
+
+    # 3rd reuse without fresh evidence is blocked by rejustification clock
+    r3 = guard.evaluate_read("debug-bypass", {"incident_sev": "sev1"})
+    assert r3.fires is False
+    assert r3.rejustification_required is True
+    assert r3.reason == "rejustification_clock_expired"
+
+    # Fresh rejustification restores firing
+    assert guard.rejustify("debug-bypass", {"incident_sev": "sev2"}) is True
+    r4 = guard.evaluate_read("debug-bypass", {"incident_sev": "sev2"})
+    assert r4.fires is True
+
+
+def test_62_promotion_portability_tester_blocks_non_portable_exception() -> None:
+    guard = ConditionCarryingGuard()
+    rule = guard.register_correction(
+        rule_id="london-morning",
+        preference="schedule standup at 09:00",
+        source_scope="travel:london",
+        predicates=[EnvironmentalPredicate("city", OP_EQ, "London")],
+        source_words="prefers mornings while in London",
+    )
+    tester = PromotionPortabilityTester()
+    rejected = tester.test_promotion(
+        rule,
+        target_scopes=[
+            CounterfactualTargetScope("london", {"city": "London"}, rule_should_hold=True),
+            CounterfactualTargetScope("home_sf", {"city": "San Francisco"}, rule_should_hold=True),
+        ],
+    )
+    assert rejected.promoted_to_global is False
+    assert rejected.passing_scope_ids == ("london",)
+    assert rejected.failing_scope_ids == ("home_sf",)
+    assert rejected.rejection_reason == "failed_counterfactual_portability_gate"
+
+    portable_rule = guard.register_correction(
+        rule_id="tls-everywhere",
+        preference="enforce TLS 1.3",
+        source_scope="prod",
+        predicates=[EnvironmentalPredicate("tls_supported", OP_EQ, True)],
+        source_words="always enforce TLS 1.3 when supported",
+    )
+    promoted = tester.test_promotion(
+        portable_rule,
+        target_scopes=[
+            CounterfactualTargetScope("prod", {"tls_supported": True}),
+            CounterfactualTargetScope("staging", {"tls_supported": True}),
+        ],
+    )
+    assert promoted.promoted_to_global is True
+    assert promoted.portability_score == 1.0
+
+
+def test_62_declarative_guard_rejects_unsafe_or_unknown_operators() -> None:
+    with pytest.raises(ValueError, match="Unsupported declarative operator"):
+        EnvironmentalPredicate("x", "eval", "os.system('id')")
+    with pytest.raises(ValueError, match="Unsupported declarative operator"):
+        EnvironmentalPredicate("x", "exec", "1+1")
