@@ -6,8 +6,13 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from ..consolidation.provenance_trust_floor import (
+    classify_fetch_trust_tier,
+    downgrade_only_merge,
+)
 from ..core.enums import MemoryType
 from ..core.schemas import MemoryPacket, RetrievedMemory, source_label
+from .span_verification import is_unanchored_verified_metadata
 
 _QUARANTINED_STATES = frozenset({"pending", "unverified", "quarantined"})
 
@@ -131,9 +136,7 @@ def get_serve_status_marker(mem: RetrievedMemory) -> str:
         mem
     ) == "echo":
         return "echo_verified"
-    from .span_verification import is_unanchored_verified_metadata
-
-    if is_unanchored_verified_metadata(meta):
+    if "epistemic_state" in meta and is_unanchored_verified_metadata(meta):
         return "unanchored_verified"
     if "commit_status" in meta:
         cs_state = evaluate_commit_status(meta)
@@ -1101,6 +1104,7 @@ class MemoryPacketBuilder:
                 if agg_verdict.status in {"aggregate_scope_mismatch", "scope_orphan"}:
                     patched_meta = dict(m_meta)
                     patched_meta["aggregate_scope_status"] = agg_verdict.status
+                    patched_meta["serve_status_marker"] = agg_verdict.status
                     mem.record.metadata = patched_meta
                     warn_msg = (
                         f"Scope-Bound Aggregate Alert ({agg_verdict.status}): "
@@ -1231,15 +1235,9 @@ class MemoryPacketBuilder:
                 for m in packet.all_memories
             ),
         }
-        from ..consolidation.provenance_trust_floor import (
-            downgrade_only_merge,
-            mint_fetch_provenance,
-        )
-
-        minted_tokens = [
-            mint_fetch_provenance(
+        classified_tiers = [
+            classify_fetch_trust_tier(
                 m,
-                query=query,
                 serve_status_marker=str(
                     (getattr(m.record, "metadata", None) or {}).get("serve_status_marker") or ""
                 ),
@@ -1247,15 +1245,13 @@ class MemoryPacketBuilder:
             )
             for m in packet.all_memories
         ]
-        packet_floor = downgrade_only_merge([tok.trust_tier for tok in minted_tokens])
+        packet_floor = downgrade_only_merge([t[2] for t in classified_tiers])
         final_meta["provenance_trust"] = {
             "packet_trust_floor": packet_floor.value,
             "minted_by": "read_path",
             "downgrade_only": True,
-            "self_assertions_clamped": sum(
-                1 for tok in minted_tokens if tok.self_assertion_clamped
-            ),
-            "per_memory_tiers": {tok.memory_id: tok.trust_tier.value for tok in minted_tokens},
+            "self_assertions_clamped": sum(1 for t in classified_tiers if t[3]),
+            "per_memory_tiers": {t[0]: t[2].value for t in classified_tiers},
         }
         packet.retrieval_meta = final_meta
         return packet
@@ -1423,7 +1419,13 @@ class MemoryPacketBuilder:
     @staticmethod
     def _advisory_suffix(mem: RetrievedMemory) -> str:
         """Inline epistemic marker for quarantined, orphaned, or advisory memories."""
-        marker = get_serve_status_marker(mem)
+        cached_meta = getattr(getattr(mem, "record", None), "metadata", None) or {}
+        cached_marker = cached_meta.get("serve_status_marker")
+        marker = (
+            cached_marker
+            if isinstance(cached_marker, str) and cached_marker
+            else get_serve_status_marker(mem)
+        )
         if marker.startswith("quarantined:"):
             return f" [{_get_epistemic_state(mem)} — unverified]"
         if marker == "provenance_orphaned":

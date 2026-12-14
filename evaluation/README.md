@@ -235,6 +235,7 @@ Outputs are written to `evaluation/outputs/locomo_plus/locomo_plus_predictions.j
   - Round-5 Tracks 1–8 (`control_round5_paired` vs `treatment_round5_paired`, **`38/38` quality metrics at `1.0000`** across `57` graduated OpenClaw suggestions, zero latency regression across all 5 hot-path tracks): [`results/v33_round5_2026-12-12_ab_summary.json`](results/v33_round5_2026-12-12_ab_summary.json)
   - Round-6 Tracks 1–9 (`control_round6_paired` vs `treatment_round6_paired`, **`44/44` quality metrics at `1.0000`** across `63` graduated OpenClaw suggestions, `-2.7%` reranker / `-5.4%` packet-builder / `-4.7%` constraint / `-5.3%` embedded write `p50` latency): [`results/v33_round6_2026-12-13_ab_summary.json`](results/v33_round6_2026-12-13_ab_summary.json)
   - Round-7 Tracks 1–10 (`control_round7_paired` vs `treatment_round7_paired`, **`46/46` quality metrics at `1.0000`** across `65` graduated OpenClaw suggestions, `-1.5%` reranker / `-0.3%` embedded write / `-9.5%` embedded read `p50` latency): [`results/v33_round7_2026-12-13_ab_summary.json`](results/v33_round7_2026-12-13_ab_summary.json)
+  - `v3.4+` Frontier Waves 1–6 (`control_v34_paired` at `93610d4` vs `treatment_v34_paired` at `526b498`, **`52/52` quality metrics at `1.0000`** across `131` total graduated OpenClaw proposals [`65` Rounds 1–7 + `66` Frontier Waves 1–6], `-15.8%` embedded write / `-8.2%` embedded read `p50` latency, `-53.5%` embedded read `p99`): [`results/v34_frontiers_2026-12-14_ab_summary.json`](results/v34_frontiers_2026-12-14_ab_summary.json)
 
 ---
 

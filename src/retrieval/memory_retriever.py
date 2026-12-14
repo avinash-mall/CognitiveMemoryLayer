@@ -894,8 +894,9 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
 
             parallel_out = await asyncio.gather(*coros)
             raw_results: list[RetrievedMemory] = parallel_out[0]
+            _floor_mon = getattr(self, "recall_floor_monitor", None)
             initial_raw_results: list[RetrievedMemory] = (
-                list(raw_results) if self.recall_floor_monitor is not None else []
+                list(raw_results) if _floor_mon is not None else []
             )
             facts_raw_count = sum(1 for r in raw_results if r.retrieval_source == "facts")
             vector_raw_count = sum(1 for r in raw_results if r.retrieval_source == "vector")
@@ -1707,8 +1708,9 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     )
 
             retrieval_meta["pathway_diagnostics"] = pathway_diagnostics
-            if self.recall_floor_monitor is not None:
-                matched_canary = self.recall_floor_monitor.match_canary_query(tenant_id, query)
+            _floor_mon = getattr(self, "recall_floor_monitor", None)
+            if _floor_mon is not None:
+                matched_canary = _floor_mon.match_canary_query(tenant_id, query)
                 if matched_canary is not None:
                     raw_route_candidates = {
                         "vector": [
@@ -1718,7 +1720,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                         "bm25": list(bm25_hits),
                         "ppr": list(ppr_hits),
                     }
-                    canary_events = self.recall_floor_monitor.evaluate_probe(
+                    canary_events = _floor_mon.evaluate_probe(
                         matched_canary,
                         served_memories=reranked,
                         raw_route_candidates=raw_route_candidates,
@@ -1760,8 +1762,9 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 },
             )
             retrieval_meta["config_fingerprint"] = cfg_fp
-            if self.recall_drift_ledger is not None:
-                rcpt, drift_ev = self.recall_drift_ledger.record_recall(
+            _drift_ledger = getattr(self, "recall_drift_ledger", None)
+            if _drift_ledger is not None:
+                rcpt, drift_ev = _drift_ledger.record_recall(
                     tenant_id,
                     query=query,
                     memory_ids=[str(m.record.id) for m in reranked if getattr(m, "record", None)],

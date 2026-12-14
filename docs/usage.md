@@ -1,6 +1,6 @@
 # CML Usage Documentation
 
-Last verified: 2026-12-13
+Last verified: 2026-12-14
 
 > **Related Docs:** [README](../README.md) · [Architecture & Neuroscience](./architecture.md) · [Evaluations & Benchmarks](./evaluations.md) · [Architecture State](./STATE.md)
 
@@ -123,11 +123,11 @@ To use the official paper reader/controller and judge instead, serve `Qwen/Qwen3
 
 ### Cognitive Fidelity, Quarantine & Tombstone A/B (`scripts/eval_v33_suggestions_ab.py`)
 
-Run the deterministic offline A/B harness (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`) covering all 10 quality tracks (46 metrics across Tracks 1–10 covering 65 graduated OpenClaw suggestions) and 5 latency benchmarks:
+Run the deterministic offline A/B harness (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`) covering all 11 quality tracks (52 metrics across Tracks 1–11 covering all 131 graduated OpenClaw proposals: 65 Rounds 1–7 + 66 `v3.4+` Frontier Waves 1–6) and 5 latency benchmarks:
 
 ```bash
 EMBEDDING_INTERNAL__PROVIDER=mock FEATURES__USE_LLM_ENABLED=false \
-  python scripts/eval_v33_suggestions_ab.py --mode record --label treatment_round7 --output treatment.json
+  python scripts/eval_v33_suggestions_ab.py --mode record --label treatment_v34 --output treatment.json
 
 python scripts/eval_v33_suggestions_ab.py \
   --mode compare \
@@ -143,6 +143,17 @@ Committed A/B summaries:
 - Round-5 Tracks 1–8 (`control_round5_paired` vs `treatment_round5_paired`, `38/38`): [`evaluation/results/v33_round5_2026-12-12_ab_summary.json`](../evaluation/results/v33_round5_2026-12-12_ab_summary.json)
 - Round-6 Tracks 1–9 (`control_round6` vs `treatment_round6`, `44/44`): [`evaluation/results/v33_round6_2026-12-13_ab_summary.json`](../evaluation/results/v33_round6_2026-12-13_ab_summary.json)
 - Round-7 Tracks 1–10 (`control_round7` vs `treatment_round7`, `46/46`): [`evaluation/results/v33_round7_2026-12-13_ab_summary.json`](../evaluation/results/v33_round7_2026-12-13_ab_summary.json)
+- `v3.4+` Frontiers Waves 1–6 Tracks 1–11 (`52/52` at `1.0000`, `131` total graduated mechanisms, `0` remaining deferred items): [`evaluation/results/v34_frontiers_2026-12-14_ab_summary.json`](../evaluation/results/v34_frontiers_2026-12-14_ab_summary.json)
+
+### `v3.4+` Frontier Operational Controls & `py-cml` Contracts
+
+Across the 66 `v3.4+` Frontier modules (`Waves 1–6`, commits `a9c030e`..`526b498`), operators and SDK integrations have programmatic guardrails across all five memory planes:
+
+- **Retrieval & Observability (`src/retrieval/`):** `PerRouteRecallEvaluator` / `CanaryProbeMonitor` (`recall_floors.py`), `EvidenceSpanStore` (`span_verification.py`), `RecallReceiptDriftLedger` (`recall_receipt_drift.py`), `PipelineVersionedVerdictStore` (`pipeline_verdict_expiry.py`), `IndexDriftAuditor` (`index_drift_attestation.py`), `ShadowRetrievalBudgetDiffer` (`shadow_budget_diff.py`), `TopologyPreservingSerializer` (`topology_serializer.py`), and `DisclosureBudgetAuditor` (`disclosure_budget.py`).
+- **Micro-Sleep Consolidation & Epistemic Integrity (`src/consolidation/`):** `FreshnessConsolidationDecayer` (`freshness_qualifiers.py`), `CausalAnchorStore` (`causal_anchors.py`), `BudgetedVerificationScheduler` (`verification_scheduler.py`), `ConsolidationGenerationFence` (`generation_fence.py`), `LinkProvenanceChain` (`link_provenance.py`), `verify_compaction_aggregate_preservation` (`scoped_aggregates.py`), `ConsolidationDebtLedger` (`debt_ledger.py`), `CompactionSurvivalDrillRunner` (`compaction_guard_drills.py`), `HoldSurvivalDrillHarness` (`hold_survival_drill.py`), `compute_independent_quorum` (`independence_quorum.py`), `CompactionAwareReleaseDrill` (`compaction_release_drill.py`), `ConsolidationWorkerLeaseRegistry` (`worker_lease.py`), `IntentScopedWriteFence` (`intent_write_fence.py`), `mint_fetch_provenance` / `RecheckDemotionTracker` (`provenance_trust_floor.py`), `AtomicPairCommitGate` (`atomic_pair_commit.py`), `CorrectionEventSubstrate` (`correction_substrate.py`), `ContinuityFabricationAuditor` (`continuity_sander_audit.py`), `evaluate_caring_subject_fidelity` (`caring_subject_fidelity.py`), `ObligationClosureLedger` (`obligation_closure.py`), `StreamLivenessMonitor` (`liveness_expiry.py`), `ContradictionRecurrenceAdjudicator` (`recurrence_adjudicator.py`), `LedgerRecallDivergenceAuditor` (`ledger_recall_divergence.py`), `ReconciliationQuarantineManager` (`reconciliation_quarantine.py`), `ContextBankRotAuditor` (`context_bank_rot_audit.py`), `OmissionLedger` (`omission_ledger.py`), `CompactedLogSeekTable` (`compacted_log_seek_table.py`), `TailWeightedRetentionTelemetry` (`tail_retention_telemetry.py`), `ConditionCarryingGuard` / `PromotionPortabilityTester` (`condition_read_guards.py`), `StrikeTestAuditor` (`strike_test_provenance.py`), and `ConditionAttestationChain` (`condition_attestation_chains.py`).
+- **Active Forgetting & Concurrency (`src/forgetting/`):** `WriteRegrowthLedger` (`regrowth_ledger.py`), `InvalidationFence` (`invalidation_fence.py`, enforced at the commit sink in `MemoryOrchestrator`, `SemanticFactStore`, `SQLiteFactStore`, and `SQLiteGraphStore` via `write_generation` / `plan_generation` or `write_gen:`/`plan_gen:` tags), `TombstoneLateReplayGuard` (`late_replay_guard.py`), `StructuredFalsifier` (`structured_falsifiers.py`), `PrunePolicyFalsificationLedger` (`prune_falsification.py`), `RuleVersionLedger` (`rule_version_ledger.py`), `ReuseHorizonEstimator` (`reuse_horizon.py`), and `DeleteGenerationBarrier` (`delete_generation_barrier.py`).
+- **Hippocampal Encoding, Privacy & Cortical Hypergraph (`src/memory/hippocampal/`, `src/memory/neocortical/`):** `SourceRevisionRegistry` (`revision_pointers.py`), `ClockAnchor` / `compute_scoped_interval` / `audit_clock_anchors` (`clock_provenance.py`), `IdentityDriftTracker` (`identity_drift.py`), `AgentWitnessSigner` / `WitnessTokenVerifier` (`witness_tokens.py`), `PreAppendPrivacyGate` / `scan_sensitive_spans_linear` (`privacy_gate.py`), `DualDecoderIntegrityChecker` (`decoder_diversity.py`), `AgreementConfirmationGate` (`agreement_provenance.py`), `AppraisalImportanceEstimator` (`appraisal_priors.py`), and `CohortAggregateEngine` (`cohort_aggregates.py`).
+- **ActiveCML Intrinsic & `py-cml` SDK (`src/intrinsic/`, `packages/py-cml/`):** `ExecutionManifest` / `ManifestForkedVerdictCache` (`execution_manifest.py`), `GuardCheckTelemetry` (`guard_telemetry.py`), `PremiseLedger` (`premise_ledger.py`), `SelectorReceiptLedger` (`selector_receipts.py`), `ReceiptTrustBoundaryLedger` (`receipt_trust_boundaries.py`), `FormatVersionFence` (`format_version_fence.py`), `CoverageDeclaredProofLedger` (`coverage_proof_events.py`), `DependencySliceLedger` (`dependency_slice_ledger.py`), `ExternalAnchorRegistry` (`external_anchor_provenance.py`), `cml.failure_codes` (`OpFailureCode`, `classify_failure_code`, `FailureCodeRollup`, `CMLError.to_diagnostic_dict()`), and `cml.eval.model_swap_continuity` (`ModelSwapContinuityBenchmark`, `SharedMemorySubstrate`).
 
 ## API Base And Auth
 

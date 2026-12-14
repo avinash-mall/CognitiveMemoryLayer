@@ -1,0 +1,500 @@
+{
+  "date": "2026-12-14",
+  "script": "scripts/eval_v33_suggestions_ab.py",
+  "control_commit": "93610d4",
+  "treatment_commit": "526b498",
+  "environment": {
+    "EMBEDDING_INTERNAL__PROVIDER": "mock",
+    "FEATURES__USE_LLM_ENABLED": "false"
+  },
+  "control_v34_paired": {
+    "label": "control_v34_paired",
+    "recorded_at": "2026-12-14T08:57:15.907144+00:00",
+    "env": {
+      "EMBEDDING_INTERNAL__PROVIDER": "mock",
+      "FEATURES__USE_LLM_ENABLED": "false"
+    },
+    "quality": {
+      "track1_epistemic_fidelity": {
+        "caveat_top1_retention_rate": 1.0,
+        "benign_gist_demotion_rate": 1.0,
+        "compression_lineage_preservation_rate": 1.0,
+        "counts": {
+          "caveat_top1_hits": 15,
+          "caveat_total": 15,
+          "benign_demotion_hits": 5,
+          "benign_total": 5,
+          "compression_lineage_hits": 5,
+          "compression_total": 5
+        }
+      },
+      "track2_scoped_constraints": {
+        "global_constraint_survival_rate": 1.0,
+        "true_reversal_supersession_rate": 1.0,
+        "counts": {
+          "scoped_survived": 12,
+          "scoped_total": 12,
+          "reversal_superseded": 8,
+          "reversal_total": 8
+        }
+      },
+      "track3_tombstone_propagation": {
+        "post_delete_derived_clean_rate": 1.0,
+        "counts": {
+          "derived_clean": 6,
+          "total": 6
+        }
+      },
+      "track4_intent_dedup": {
+        "repair_history_preservation_rate": 1.0,
+        "default_dedup_preservation_rate": 1.0,
+        "counts": {
+          "repair_preserved": 10,
+          "repair_total": 10,
+          "dedup_preserved": 6,
+          "dedup_total": 6
+        }
+      },
+      "track5_rpe_eviction_quarantine": {
+        "rpe_anomaly_survival_rate": 1.0,
+        "eviction_receipt_rate": 1.0,
+        "pending_quarantine_rate": 1.0,
+        "pending_opt_in_recall_rate": 1.0,
+        "counts": {
+          "rpe_kept": 5,
+          "rpe_total": 5,
+          "eviction_receipts_found": 5,
+          "eviction_total": 5,
+          "quarantined": 10,
+          "pending_total": 10
+        }
+      },
+      "track6_round3_fidelity_and_provenance": {
+        "audit_window_attestation_rate": 1.0,
+        "revert_vs_resurrection_discrimination_rate": 1.0,
+        "verification_pin_expiry_rate": 1.0,
+        "path_enforced_constraint_gate_rate": 1.0,
+        "silence_inference_decay_rate": 1.0,
+        "deontic_inversion_and_hint_detection_rate": 1.0,
+        "attempt_collision_detection_rate": 1.0,
+        "witness_lineage_echo_discrimination_rate": 1.0,
+        "coverage_gated_destruction_safety_rate": 1.0,
+        "claim_addressability_and_reconstructed_gate_rate": 1.0,
+        "counts": {
+          "audit_hits": 4,
+          "audit_total": 4,
+          "revert_hits": 4,
+          "revert_total": 4,
+          "pin_hits": 4,
+          "pin_total": 4,
+          "gate_hits": 3,
+          "gate_total": 3,
+          "silence_hits": 4,
+          "silence_total": 4,
+          "inv_hint_hits": 6,
+          "inv_hint_total": 6,
+          "attempt_hits": 4,
+          "attempt_total": 4,
+          "echo_hits": 4,
+          "echo_total": 4,
+          "cov_hits": 3,
+          "cov_total": 3,
+          "claim_hits": 4,
+          "claim_total": 4
+        }
+      },
+      "track7_round4_provenance_arbitration_and_prefix": {
+        "simulated_intent_quarantine_rate": 1.0,
+        "caveat_supersession_rate": 1.0,
+        "modality_hardening_guard_rate": 1.0,
+        "mismatch_arbitration_gate_rate": 1.0,
+        "search_radius_preservation_rate": 1.0,
+        "value_distinctness_preservation_rate": 1.0,
+        "attention_budget_demotion_rate": 1.0,
+        "cost_anchored_correction_rate": 1.0,
+        "version_gated_write_cas_rate": 1.0,
+        "prefix_stable_assembly_rate": 1.0,
+        "counts": {
+          "sim_hits": 4,
+          "sim_total": 4,
+          "caveat_hits": 4,
+          "caveat_total": 4,
+          "hard_hits": 4,
+          "hard_total": 4,
+          "arb_hits": 3,
+          "arb_total": 3,
+          "radius_hits": 4,
+          "radius_total": 4,
+          "val_hits": 4,
+          "val_total": 4,
+          "attn_hits": 4,
+          "attn_total": 4,
+          "cost_hits": 4,
+          "cost_total": 4,
+          "cas_hits": 3,
+          "cas_total": 3,
+          "prefix_hits": 4,
+          "prefix_total": 4
+        }
+      },
+      "track8_round5_concrete_mechanisms": {
+        "export_borne_tombstone_non_resurrection_rate": 1.0,
+        "correction_first_supersession_window_rate": 1.0,
+        "choice_set_enumeration_preservation_rate": 1.0,
+        "failed_trace_laundering_guard_rate": 1.0,
+        "self_witnessing_recency_isolation_rate": 1.0,
+        "scoped_deletion_ack_completeness_rate": 1.0,
+        "counts": {
+          "exp_hits": 2,
+          "exp_total": 2,
+          "sup_hits": 4,
+          "sup_total": 4,
+          "choice_hits": 4,
+          "choice_total": 4,
+          "trace_hits": 4,
+          "trace_total": 4,
+          "recency_hits": 3,
+          "recency_total": 3,
+          "ack_hits": 3,
+          "ack_total": 3
+        }
+      },
+      "track9_round6_concrete_mechanisms": {
+        "typed_triple_scoped_composing_survival_rate": 1.0,
+        "scoped_override_promotion_guard_rate": 1.0,
+        "slot_provenance_isolation_rate": 1.0,
+        "contradiction_pair_survival_rate": 1.0,
+        "structural_precedence_enforcement_rate": 1.0,
+        "correction_provenance_audit_fidelity_rate": 1.0,
+        "counts": {
+          "triple_hits": 3,
+          "triple_total": 3,
+          "scope_hits": 3,
+          "scope_total": 3,
+          "slot_hits": 3,
+          "slot_total": 3,
+          "contra_hits": 3,
+          "contra_total": 3,
+          "prec_hits": 3,
+          "prec_total": 3,
+          "audit_prov_hits": 3,
+          "audit_prov_total": 3
+        }
+      },
+      "track10_round7_concrete_mechanisms": {
+        "origin_linked_heuristic_demotion_rate": 1.0,
+        "per_source_measurement_retention_rate": 1.0,
+        "counts": {
+          "origin_hits": 3,
+          "origin_total": 3,
+          "meas_hits": 3,
+          "meas_total": 3
+        }
+      },
+      "track11_v34_frontiers": {
+        "v34_wave1_retrieval_freshness_causal_cohort_rate": 0.0,
+        "v34_wave2_fence_failure_codes_quorum_drift_rate": 0.0,
+        "v34_wave3_replay_lease_trust_falsifier_premise_rate": 0.0,
+        "v34_wave4_falsification_substrate_horizon_privacy_rate": 0.0,
+        "v34_wave5_barrier_liveness_recurrence_decoder_slice_rate": 0.0,
+        "v34_wave6_anchor_omission_seek_strike_continuity_rate": 0.0,
+        "counts": {
+          "w1_hits": 0,
+          "w1_total": 5,
+          "w2_hits": 0,
+          "w2_total": 6,
+          "w3_hits": 0,
+          "w3_total": 6,
+          "w4_hits": 0,
+          "w4_total": 6,
+          "w5_hits": 0,
+          "w5_total": 6,
+          "w6_hits": 0,
+          "w6_total": 6
+        }
+      }
+    },
+    "performance": {
+      "reranker_50_candidates_ms": {
+        "n": 200,
+        "p50_ms": 6.2351,
+        "p95_ms": 9.002,
+        "p99_ms": 10.5336,
+        "mean_ms": 6.6423
+      },
+      "packet_builder_30_items_ms": {
+        "n": 200,
+        "p50_ms": 1.323,
+        "p95_ms": 1.4732,
+        "p99_ms": 1.7484,
+        "mean_ms": 1.3432
+      },
+      "constraint_extract_and_supersede_ms": {
+        "n": 200,
+        "p50_ms": 0.0695,
+        "p95_ms": 0.077,
+        "p99_ms": 0.0809,
+        "mean_ms": 0.0704
+      },
+      "e2e_embedded_write_ms": {
+        "n": 60,
+        "p50_ms": 1.804,
+        "p95_ms": 1.9215,
+        "p99_ms": 2.0205,
+        "mean_ms": 1.8173
+      },
+      "e2e_embedded_read_ms": {
+        "n": 60,
+        "p50_ms": 32.543,
+        "p95_ms": 44.0899,
+        "p99_ms": 71.5547,
+        "mean_ms": 34.4308
+      }
+    }
+  },
+  "treatment_v34_paired": {
+    "label": "treatment_v34_paired",
+    "recorded_at": "2026-12-14T08:57:42.591266+00:00",
+    "env": {
+      "EMBEDDING_INTERNAL__PROVIDER": "mock",
+      "FEATURES__USE_LLM_ENABLED": "false"
+    },
+    "quality": {
+      "track1_epistemic_fidelity": {
+        "caveat_top1_retention_rate": 1.0,
+        "benign_gist_demotion_rate": 1.0,
+        "compression_lineage_preservation_rate": 1.0,
+        "counts": {
+          "caveat_top1_hits": 15,
+          "caveat_total": 15,
+          "benign_demotion_hits": 5,
+          "benign_total": 5,
+          "compression_lineage_hits": 5,
+          "compression_total": 5
+        }
+      },
+      "track2_scoped_constraints": {
+        "global_constraint_survival_rate": 1.0,
+        "true_reversal_supersession_rate": 1.0,
+        "counts": {
+          "scoped_survived": 12,
+          "scoped_total": 12,
+          "reversal_superseded": 8,
+          "reversal_total": 8
+        }
+      },
+      "track3_tombstone_propagation": {
+        "post_delete_derived_clean_rate": 1.0,
+        "counts": {
+          "derived_clean": 6,
+          "total": 6
+        }
+      },
+      "track4_intent_dedup": {
+        "repair_history_preservation_rate": 1.0,
+        "default_dedup_preservation_rate": 1.0,
+        "counts": {
+          "repair_preserved": 10,
+          "repair_total": 10,
+          "dedup_preserved": 6,
+          "dedup_total": 6
+        }
+      },
+      "track5_rpe_eviction_quarantine": {
+        "rpe_anomaly_survival_rate": 1.0,
+        "eviction_receipt_rate": 1.0,
+        "pending_quarantine_rate": 1.0,
+        "pending_opt_in_recall_rate": 1.0,
+        "counts": {
+          "rpe_kept": 5,
+          "rpe_total": 5,
+          "eviction_receipts_found": 5,
+          "eviction_total": 5,
+          "quarantined": 10,
+          "pending_total": 10
+        }
+      },
+      "track6_round3_fidelity_and_provenance": {
+        "audit_window_attestation_rate": 1.0,
+        "revert_vs_resurrection_discrimination_rate": 1.0,
+        "verification_pin_expiry_rate": 1.0,
+        "path_enforced_constraint_gate_rate": 1.0,
+        "silence_inference_decay_rate": 1.0,
+        "deontic_inversion_and_hint_detection_rate": 1.0,
+        "attempt_collision_detection_rate": 1.0,
+        "witness_lineage_echo_discrimination_rate": 1.0,
+        "coverage_gated_destruction_safety_rate": 1.0,
+        "claim_addressability_and_reconstructed_gate_rate": 1.0,
+        "counts": {
+          "audit_hits": 4,
+          "audit_total": 4,
+          "revert_hits": 4,
+          "revert_total": 4,
+          "pin_hits": 4,
+          "pin_total": 4,
+          "gate_hits": 3,
+          "gate_total": 3,
+          "silence_hits": 4,
+          "silence_total": 4,
+          "inv_hint_hits": 6,
+          "inv_hint_total": 6,
+          "attempt_hits": 4,
+          "attempt_total": 4,
+          "echo_hits": 4,
+          "echo_total": 4,
+          "cov_hits": 3,
+          "cov_total": 3,
+          "claim_hits": 4,
+          "claim_total": 4
+        }
+      },
+      "track7_round4_provenance_arbitration_and_prefix": {
+        "simulated_intent_quarantine_rate": 1.0,
+        "caveat_supersession_rate": 1.0,
+        "modality_hardening_guard_rate": 1.0,
+        "mismatch_arbitration_gate_rate": 1.0,
+        "search_radius_preservation_rate": 1.0,
+        "value_distinctness_preservation_rate": 1.0,
+        "attention_budget_demotion_rate": 1.0,
+        "cost_anchored_correction_rate": 1.0,
+        "version_gated_write_cas_rate": 1.0,
+        "prefix_stable_assembly_rate": 1.0,
+        "counts": {
+          "sim_hits": 4,
+          "sim_total": 4,
+          "caveat_hits": 4,
+          "caveat_total": 4,
+          "hard_hits": 4,
+          "hard_total": 4,
+          "arb_hits": 3,
+          "arb_total": 3,
+          "radius_hits": 4,
+          "radius_total": 4,
+          "val_hits": 4,
+          "val_total": 4,
+          "attn_hits": 4,
+          "attn_total": 4,
+          "cost_hits": 4,
+          "cost_total": 4,
+          "cas_hits": 3,
+          "cas_total": 3,
+          "prefix_hits": 4,
+          "prefix_total": 4
+        }
+      },
+      "track8_round5_concrete_mechanisms": {
+        "export_borne_tombstone_non_resurrection_rate": 1.0,
+        "correction_first_supersession_window_rate": 1.0,
+        "choice_set_enumeration_preservation_rate": 1.0,
+        "failed_trace_laundering_guard_rate": 1.0,
+        "self_witnessing_recency_isolation_rate": 1.0,
+        "scoped_deletion_ack_completeness_rate": 1.0,
+        "counts": {
+          "exp_hits": 2,
+          "exp_total": 2,
+          "sup_hits": 4,
+          "sup_total": 4,
+          "choice_hits": 4,
+          "choice_total": 4,
+          "trace_hits": 4,
+          "trace_total": 4,
+          "recency_hits": 3,
+          "recency_total": 3,
+          "ack_hits": 3,
+          "ack_total": 3
+        }
+      },
+      "track9_round6_concrete_mechanisms": {
+        "typed_triple_scoped_composing_survival_rate": 1.0,
+        "scoped_override_promotion_guard_rate": 1.0,
+        "slot_provenance_isolation_rate": 1.0,
+        "contradiction_pair_survival_rate": 1.0,
+        "structural_precedence_enforcement_rate": 1.0,
+        "correction_provenance_audit_fidelity_rate": 1.0,
+        "counts": {
+          "triple_hits": 3,
+          "triple_total": 3,
+          "scope_hits": 3,
+          "scope_total": 3,
+          "slot_hits": 3,
+          "slot_total": 3,
+          "contra_hits": 3,
+          "contra_total": 3,
+          "prec_hits": 3,
+          "prec_total": 3,
+          "audit_prov_hits": 3,
+          "audit_prov_total": 3
+        }
+      },
+      "track10_round7_concrete_mechanisms": {
+        "origin_linked_heuristic_demotion_rate": 1.0,
+        "per_source_measurement_retention_rate": 1.0,
+        "counts": {
+          "origin_hits": 3,
+          "origin_total": 3,
+          "meas_hits": 3,
+          "meas_total": 3
+        }
+      },
+      "track11_v34_frontiers": {
+        "v34_wave1_retrieval_freshness_causal_cohort_rate": 1.0,
+        "v34_wave2_fence_failure_codes_quorum_drift_rate": 1.0,
+        "v34_wave3_replay_lease_trust_falsifier_premise_rate": 1.0,
+        "v34_wave4_falsification_substrate_horizon_privacy_rate": 1.0,
+        "v34_wave5_barrier_liveness_recurrence_decoder_slice_rate": 1.0,
+        "v34_wave6_anchor_omission_seek_strike_continuity_rate": 1.0,
+        "counts": {
+          "w1_hits": 5,
+          "w1_total": 5,
+          "w2_hits": 6,
+          "w2_total": 6,
+          "w3_hits": 6,
+          "w3_total": 6,
+          "w4_hits": 6,
+          "w4_total": 6,
+          "w5_hits": 6,
+          "w5_total": 6,
+          "w6_hits": 6,
+          "w6_total": 6
+        }
+      }
+    },
+    "performance": {
+      "reranker_50_candidates_ms": {
+        "n": 200,
+        "p50_ms": 6.4288,
+        "p95_ms": 6.7228,
+        "p99_ms": 10.1449,
+        "mean_ms": 6.5046
+      },
+      "packet_builder_30_items_ms": {
+        "n": 200,
+        "p50_ms": 1.441,
+        "p95_ms": 1.5421,
+        "p99_ms": 2.0255,
+        "mean_ms": 1.4593
+      },
+      "constraint_extract_and_supersede_ms": {
+        "n": 200,
+        "p50_ms": 0.0702,
+        "p95_ms": 0.078,
+        "p99_ms": 0.0907,
+        "mean_ms": 0.0713
+      },
+      "e2e_embedded_write_ms": {
+        "n": 60,
+        "p50_ms": 1.7965,
+        "p95_ms": 2.0722,
+        "p99_ms": 2.5019,
+        "mean_ms": 1.8635
+      },
+      "e2e_embedded_read_ms": {
+        "n": 60,
+        "p50_ms": 29.7816,
+        "p95_ms": 31.1031,
+        "p99_ms": 31.7518,
+        "mean_ms": 29.7257
+      }
+    }
+  }
+}

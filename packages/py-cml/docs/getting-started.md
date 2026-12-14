@@ -5,7 +5,7 @@
 - Python 3.11+
 - A running CML server (for client mode), or use embedded mode to run without a server
 
-The CML server (v3.4.0) supports read filters (`memory_types`, `since`, `until`), low-latency `fast_mode=True` reads, `include_pending=True` pre-resolution quarantine opt-in, response formats (`packet`, `list`, `llm_context`), write `metadata` (`write_intent`, `epistemic_state`, `source_trust`, `anomaly_flag`) and optional `memory_type`, `namespace` isolation, Whole-Brain operations (`write_batch`, `consolidate_windowed`, `simulate`, `feedback`), Continuous Subconscious Associative Recall (`generate`, `generate_stream`, `calibrate_intrinsic` with `subconscious=True` by default), full dashboard/workbench endpoints, session-scoped routes (`/session/{session_id}/write`, `/session/{session_id}/read`), session-scoped context via `get_session_context(session_id)`, and `delete_all` (admin API key).
+The CML server (v3.4+, incorporating all **131 graduated safety, provenance, and continuity mechanisms** verified at `52 / 52` across `Tracks 1–11`) supports read filters (`memory_types`, `since`, `until`), low-latency `fast_mode=True` reads, `include_pending=True` pre-resolution quarantine opt-in, response formats (`packet`, `list`, `llm_context`), write `metadata` (`write_intent`, `epistemic_state`, `source_trust`, `anomaly_flag`) and optional `memory_type`, `namespace` isolation, Whole-Brain operations (`write_batch`, `consolidate_windowed`, `simulate`, `feedback`), Continuous Subconscious Associative Recall (`generate`, `generate_stream`, `calibrate_intrinsic` with `subconscious=True` by default), structured `OpFailureCode` error diagnostics (`cml.failure_codes`), full dashboard/workbench endpoints, session-scoped routes (`/session/{session_id}/write`, `/session/{session_id}/read`), session-scoped context via `get_session_context(session_id)`, and `delete_all` (admin API key).
 
 ## Installation
 
@@ -211,6 +211,23 @@ for item in res.memories:
 # from cml.embedded_utils import export_memories_async, import_memories_async
 # await export_memories_async(embedded_src, "snapshot.jsonl")  # includes _record_kind="tombstone"
 # await import_memories_async(embedded_dst, "snapshot.jsonl")  # 2-pass purge before active import
+```
+
+### Structured Error Handling (`OpFailureCode` & `FailureCodeRollup`)
+
+All `CMLError` exceptions include a machine-parsable `OpFailureCode` and diagnostic dict for automated triage and cron clustering without scraping error strings:
+
+```python
+from cml import CMLError, CognitiveMemoryLayer, FailureCodeRollup
+
+rollup = FailureCodeRollup()
+with CognitiveMemoryLayer(api_key="...", base_url="http://localhost:8000") as memory:
+    try:
+        memory.write("Important deployment constraint")
+    except CMLError as exc:
+        code = rollup.record(exc, operation="write")
+        diag = exc.to_diagnostic_dict()
+        print(code.value, diag["failure_cluster"], diag["retry_advisory"])
 ```
 
 ### Continuous Subconscious Associative Recall (v3.4.0)

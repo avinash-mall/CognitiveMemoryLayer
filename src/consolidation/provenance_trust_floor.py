@@ -219,21 +219,17 @@ class RecheckDemotionTracker:
         return out
 
 
-def mint_fetch_provenance(
+def classify_fetch_trust_tier(
     memory: Any,
     *,
-    query: str = "",
     serve_status_marker: str = "",
     demotion_tracker: RecheckDemotionTracker | None = None,
-    fetched_at: datetime | None = None,
-) -> FetchProvenanceToken:
-    """Mint a read-path provenance token and initial `TrustTier` for a retrieved memory."""
-    ts = fetched_at or datetime.now(UTC)
+) -> tuple[str, str, TrustTier, bool]:
+    """Zero-hash fast path returning `(memory_id, origin_class, trust_tier, self_assertion_clamped)`."""
     rec = getattr(memory, "record", memory)
     mem_id = str(getattr(rec, "id", "unknown"))
     meta: dict[str, Any] = getattr(rec, "metadata", None) or {}
     conf = float(getattr(rec, "confidence", 0.5) or 0.0)
-    retrieval_source = str(getattr(memory, "retrieval_source", "") or "episodic").strip().lower()
 
     prov = getattr(rec, "provenance", None)
     raw_src = getattr(prov, "source", "") if prov is not None else ""
@@ -302,6 +298,25 @@ def mint_fetch_provenance(
 
     if demotion_tracker is not None:
         tier = demotion_tracker.apply_measured_demotion(origin_class, tier)
+    return mem_id, origin_class, tier, self_assertion_clamped
+
+
+def mint_fetch_provenance(
+    memory: Any,
+    *,
+    query: str = "",
+    serve_status_marker: str = "",
+    demotion_tracker: RecheckDemotionTracker | None = None,
+    fetched_at: datetime | None = None,
+) -> FetchProvenanceToken:
+    """Mint a read-path provenance token and initial `TrustTier` for a retrieved memory."""
+    ts = fetched_at or datetime.now(UTC)
+    mem_id, origin_class, tier, self_assertion_clamped = classify_fetch_trust_tier(
+        memory,
+        serve_status_marker=serve_status_marker,
+        demotion_tracker=demotion_tracker,
+    )
+    retrieval_source = str(getattr(memory, "retrieval_source", "") or "episodic").strip().lower()
 
     ctx_digest = hashlib.sha256(
         json.dumps(

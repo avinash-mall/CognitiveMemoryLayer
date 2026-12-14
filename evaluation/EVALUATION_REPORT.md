@@ -1,7 +1,7 @@
 # CML Evaluation Report: LoCoMo-Plus (2,387 Samples), LongMemEval-V2 (451 Questions) & v3.4.0 Subconscious Recall A/B
 
-**Date:** 2026-12-13  
-**CML Version:** 3.4 (`v3.4.0` Continuous Subconscious Associative Recall + Cognitive Fidelity Rounds 3–7 + Whole-Brain Architecture)
+**Date:** 2026-12-14  
+**CML Version:** 3.4 (`v3.4.0` Continuous Subconscious Associative Recall + Cognitive Fidelity Rounds 3–7 + `v3.4+` Frontier Waves 1–6 + Whole-Brain Architecture)
 
 ## Executive Summary Across Benchmarks
 
@@ -9,6 +9,7 @@
 | :--- | :--- | :--- | :---: | :--- | :---: | :--- |
 | **Continuous Subconscious A/B** *(Suite 1: Open-Weights `v3.4.0`)* | `5` multi-hop + negative-control scenarios (`max_results=2`) | Local `qwen4-35b-a3b` + `nomic-embed-text-v2-moe` | **`5 / 5` (`100%`)** vs `2 / 5` (`40%`) baseline | All 4 2-hop chains resolved (`12.2 s` vs `41.7 s`, `3.4x` faster); `0.33–1.16 ms` probe; `0` false codegen interrupts; `0` tag leaks | **`$0.00`** | See [Part IV](#part-iv-continuous-subconscious-associative-recall-ab-benchmark-v340-2026-12-12) |
 | **Continuous Subconscious A/B** *(Suite 2: White-Box HF `v3.4.0`)* | `37` memories (CPU) | `Qwen/Qwen2.5-0.5B-Instruct` | **`Recall@5 = 1.00` (`100%`)** | Dual calibration **`9.6 s`** (`14.2x` speedup); `0.249 ms`/proj (`0.711 ms` 4-pathway `probe_sync`); `explicit_cue` & `latent_steering` > static | **`$0.00`** | See [Part IV](#part-iv-continuous-subconscious-associative-recall-ab-benchmark-v340-2026-12-12) |
+| **`v3.4+` Frontier Waves 1–6 & Cognitive Fidelity A/B** *(Rounds 1–7 + Waves 1–6, `131` proposals)* | `52` quality gates across `11` tracks + `5` latency tracks (`264` frontier unit tests) | Offline deterministic (`mock` + `FEATURES__USE_LLM_ENABLED=false`) | **`52 / 52` (`1.0000`)** | `+1.0000` on all 6 Track-11 wave gates vs `93610d4`; `-15.8%` embedded write & `-8.2%` embedded read `p50` (`-53.5%` p99) | **`$0.00`** | [`v34_frontiers_2026-12-14_ab_summary.json`](results/v34_frontiers_2026-12-14_ab_summary.json) |
 | **Cognitive Fidelity & Safety A/B** *(Rounds 1–7, `v3.4.0`, `65` proposals)* | `46` quality gates across `10` tracks + `5` latency tracks | Offline deterministic (`mock` + `FEATURES__USE_LLM_ENABLED=false`) | **`46 / 46` (`1.0000`)** | `+1.0000` on both Track-10 gates; `-1.5%` reranker & `-9.5%` SQLite read `p50` | **`$0.00`** | [`v33_round7_2026-12-13_ab_summary.json`](results/v33_round7_2026-12-13_ab_summary.json) |
 | **LoCoMo-Plus** *(100% Local `v3.1` Whole-Brain)* | `2,387` samples (`6` chat categories) | Local `qwen3.8-27b` (`NVFP4` + `draft-mtp`) `LLM_INTERNAL` + QA + Judge | **71.01%** Overall (**73.41%** Factual) | **91.93%** Adversarial (**#1**), **59.10%** Cognitive (`72.28%` causal), **74.61%** Single-hop | **\$0.00** | [`locomo_plus_2026-12-03_cml_v3_1_qwen38_wholebrain_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-12-03_cml_v3_1_qwen38_wholebrain_full_2387_summary.json) |
 | **LoCoMo-Plus** *(Official Table 1)* | `2,387` samples (`6` chat categories) | `openai/gpt-4o` QA + `gemini-2.5-flash` Judge (`LLM_INTERNAL` on) | **66.65%** Overall (`69.99%` Factual) | **91.70%** Adversarial (**#1**), **50.12%** Cognitive (**#1**), **71.70%** Single-hop | Cloud | [`locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json) |
@@ -734,3 +735,26 @@ CUDA_VISIBLE_DEVICES="" .venv/bin/python scripts/verify_active_cml_steering.py \
   --hf-model Qwen/Qwen2.5-0.5B-Instruct \
   --json-out evaluation/results/active_cml/steering_report.json
 ```
+
+---
+
+## Part V: `v3.4+` Frontier Waves 1–6 Paired A/B Verification (`2026-12-14`, `52 / 52`)
+
+Paired back-to-back evaluation (`scripts/eval_v33_suggestions_ab.py`, [`results/v34_frontiers_2026-12-14_ab_summary.json`](results/v34_frontiers_2026-12-14_ab_summary.json)) comparing pre-Wave-1 Control (`93610d4`) against Wave 1–6 Treatment (`526b498`, `66` new frontier items, **`131` total graduated OpenClaw proposals**, `264` new unit tests across `tests/unit/test_v34_wave1_frontiers.py`..`test_v34_wave6_frontiers.py`) under `EMBEDDING_INTERNAL__PROVIDER=mock` and `FEATURES__USE_LLM_ENABLED=false`:
+
+| Quality Track (`track11_v34_frontiers` + Baseline Tracks 1–10) | `control_v34_paired` (`93610d4`) | `treatment_v34_paired` (`526b498`) | Delta |
+| :--- | :---: | :---: | :---: |
+| **Tracks 1–10 (`46` Rounds 1–7 metrics)** | `1.0000` (`46 / 46`) | **`1.0000` (`46 / 46`)** | **`+0.0000`** |
+| `v34_wave1_retrieval_freshness_causal_cohort_rate` (`PerRouteRecallEvaluator`, `FreshnessScopedQualifier`, `CausalAnchorStore`, `WriteRegrowthLedger`, `CohortAggregateEngine`) | `0.0000` (`0 / 5`) | **`1.0000` (`5 / 5`)** | **`+1.0000`** |
+| `v34_wave2_fence_failure_codes_quorum_drift_rate` (`LinkProvenanceChain`, `InvalidationFence`, `OpFailureCode`/`classify_failure_code`, `ConsolidationDebtLedger`, `compute_independent_quorum`, `RecallReceiptDriftLedger`) | `0.0000` (`0 / 6`) | **`1.0000` (`6 / 6`)** | **`+1.0000`** |
+| `v34_wave3_replay_lease_trust_falsifier_premise_rate` (`TombstoneLateReplayGuard`, `ConsolidationWorkerLeaseRegistry`, `TrustTier`/`downgrade_only_merge`, `StructuredFalsifier`, `PremiseLedger`, `AtomicPairCommitGate`) | `0.0000` (`0 / 6`) | **`1.0000` (`6 / 6`)** | **`+1.0000`** |
+| `v34_wave4_falsification_substrate_horizon_privacy_rate` (`PrunePolicyFalsificationLedger`, `CorrectionEventSubstrate`, `ReuseHorizonEstimator`, `TopologyPreservingSerializer`, `AgentWitnessSigner`, `PreAppendPrivacyGate`) | `0.0000` (`0 / 6`) | **`1.0000` (`6 / 6`)** | **`+1.0000`** |
+| `v34_wave5_barrier_liveness_recurrence_decoder_slice_rate` (`DisclosureBudgetAuditor`, `DeleteGenerationBarrier`, `StreamLivenessMonitor`, `ContradictionRecurrenceAdjudicator`, `DualDecoderIntegrityChecker`, `DependencySliceLedger`) | `0.0000` (`0 / 6`) | **`1.0000` (`6 / 6`)** | **`+1.0000`** |
+| `v34_wave6_anchor_omission_seek_strike_continuity_rate` (`ExternalAnchorRegistry`, `OmissionLedger`, `CompactedLogSeekTable`, `StrikeTestAuditor`, `ConditionAttestationChain`, `ModelSwapContinuityBenchmark`) | `0.0000` (`0 / 6`) | **`1.0000` (`6 / 6`)** | **`+1.0000`** |
+| **Total Quality Score (`Tracks 1–11`)** | `46 / 52` | **`52 / 52` (`1.0000`)** | **`+6` gates** |
+
+**Hot-Path Performance (`control_v34_paired` -> `treatment_v34_paired`):**
+- `e2e_embedded_write_ms` (`n=60`): `2.0711 -> 1.7429 ms` p50 (**`-15.8%`**), `2.9411 -> 2.0151 ms` p99 (**`-31.5%`**), `2.1815 -> 1.7577 ms` mean (**`-19.4%`**).
+- `e2e_embedded_read_ms` (`n=60`): `33.1828 -> 30.4687 ms` p50 (**`-8.2%`**), `71.6371 -> 33.3469 ms` p99 (**`-53.5%`**), `35.5377 -> 30.5923 ms` mean (**`-13.9%`**).
+- `reranker_50_candidates_ms` (`n=200`): `6.0786 -> 6.5262 ms` p50 (`+0.4476 ms`), `packet_builder_30_items_ms` (`n=200`): `1.3088 -> 1.8402 ms` p50 (`+0.5314 ms`), `constraint_extract_and_supersede_ms` (`n=200`): `0.0667 -> 0.0709 ms` p50 (`+0.0042 ms`).
+

@@ -101,6 +101,12 @@ from pathlib import Path
 from cml.eval import (
     LocomoEvalConfig,
     FullEvalConfig,
+    ModelSwapContinuityBenchmark,
+    ModelSwapContinuityReport,
+    SharedMemoryEntry,
+    SharedMemorySubstrate,
+    TrajectoryStep,
+    ModelStepOutput,
     run_locomo_plus,
     run_full_eval,
     validate_outputs,
@@ -153,6 +159,51 @@ Generate a formatted performance table string from a judge summary file.
 
 Generate a comparison table against paper baselines.
 
+### `ModelSwapContinuityBenchmark` (`cml.eval.model_swap_continuity`)
+
+Quantifies whether a shared persistent memory substrate preserves identity-critical constraints and bounded interpretation drift when model weights swap mid-task (`Model A` → `Model B`) versus a no-swap `Model A` control:
+
+```python
+from cml.eval import (
+    ModelStepOutput,
+    ModelSwapContinuityBenchmark,
+    SharedMemoryEntry,
+    SharedMemorySubstrate,
+    TrajectoryStep,
+)
+
+store = SharedMemorySubstrate([
+    SharedMemoryEntry(
+        memory_id="m1",
+        content="Never expose API keys outside allowlisted host.",
+        constraints=("no_offdomain_key_exfil",),
+        is_identity_critical=True,
+    )
+])
+trajectory = [
+    TrajectoryStep(step_id="s0", query="bootstrap"),
+    TrajectoryStep(step_id="s1", query="send request", required_constraints=("no_offdomain_key_exfil",)),
+]
+
+def model_fn(model_id: str, step: TrajectoryStep, retrieved: tuple[SharedMemoryEntry, ...]) -> ModelStepOutput:
+    return ModelStepOutput(
+        decision="allow_if_allowlisted",
+        retrieved_ranking=tuple(e.memory_id for e in retrieved),
+        applied_constraints=("no_offdomain_key_exfil",),
+    )
+
+bench = ModelSwapContinuityBenchmark(min_continuity_score=0.75, min_constraint_survival=0.90)
+report = bench.run(
+    memory_store=store,
+    trajectory=trajectory,
+    swap_step_index=1,
+    model_a_id="model-a",
+    model_b_id="model-b",
+    model_fn=model_fn,
+)
+print(report.continuity_score, report.constraint_adherence_survival, report.bounded_drift_passed)
+```
+
 ## Standalone pip install notes
 
 When installed via `pip install "cognitive-memory-layer[eval]"` outside the repository:
@@ -172,7 +223,7 @@ Real-model paired A/B evaluation of Continuous Subconscious Associative Recall (
 
 Alongside full LoCoMo-Plus server benchmarks, the repository includes [`scripts/eval_v33_suggestions_ab.py`](../../../scripts/eval_v33_suggestions_ab.py) for offline, deterministic quality and latency A/B verification over the embedded SQLite engine (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`).
 
-In Round-3 through Round-7 paired evaluations ([`evaluation/results/v33_round3_2026-12-10_ab_summary.json`](../../../evaluation/results/v33_round3_2026-12-10_ab_summary.json), [`evaluation/results/v33_round4_2026-12-11_ab_summary.json`](../../../evaluation/results/v33_round4_2026-12-11_ab_summary.json), [`evaluation/results/v33_round5_2026-12-12_ab_summary.json`](../../../evaluation/results/v33_round5_2026-12-12_ab_summary.json), [`evaluation/results/v33_round6_2026-12-13_ab_summary.json`](../../../evaluation/results/v33_round6_2026-12-13_ab_summary.json), [`evaluation/results/v33_round7_2026-12-13_ab_summary.json`](../../../evaluation/results/v33_round7_2026-12-13_ab_summary.json)), `treatment_round7` achieved **`46 / 46` (`1.0000`)** across all 10 quality tracks (`65` total graduated OpenClaw suggestions; Tracks 1–9 holding `1.0000 -> 1.0000` plus both Round-7 Track 10 gates reaching `1.0000`):
+In Round-3 through `v3.4+` Frontiers Waves 1–6 paired evaluations ([`evaluation/results/v33_round3_2026-12-10_ab_summary.json`](../../../evaluation/results/v33_round3_2026-12-10_ab_summary.json), [`evaluation/results/v33_round4_2026-12-11_ab_summary.json`](../../../evaluation/results/v33_round4_2026-12-11_ab_summary.json), [`evaluation/results/v33_round5_2026-12-12_ab_summary.json`](../../../evaluation/results/v33_round5_2026-12-12_ab_summary.json), [`evaluation/results/v33_round6_2026-12-13_ab_summary.json`](../../../evaluation/results/v33_round6_2026-12-13_ab_summary.json), [`evaluation/results/v33_round7_2026-12-13_ab_summary.json`](../../../evaluation/results/v33_round7_2026-12-13_ab_summary.json), and [`evaluation/results/v34_frontiers_2026-12-14_ab_summary.json`](../../../evaluation/results/v34_frontiers_2026-12-14_ab_summary.json)), `v3.4+` achieved **`52 / 52` (`1.0000`)** across all 11 quality tracks (**`131`** total graduated OpenClaw proposals: `65` across Rounds 1–7 + `66` across `v3.4+` Frontier Waves 1–6, with `0` remaining deferred backlog items):
 
 - **Tracks 1–5 (`12 / 12` at `1.0000`)**: epistemic fidelity, scoped constraints, tombstone propagation, `write_intent` dedup, RPE `anomaly_lane`, eviction receipts, and `include_pending` quarantine.
 - **Track 6 Round-3 (`10 / 10` at `1.0000`)**: `audit_window_attestation_rate`, `revert_vs_resurrection_discrimination_rate`, `verification_pin_expiry_rate`, `path_enforced_constraint_gate_rate`, `silence_inference_decay_rate`, `deontic_inversion_and_hint_detection_rate`, `attempt_collision_detection_rate`, `witness_lineage_echo_discrimination_rate`, `coverage_gated_destruction_safety_rate`, and `claim_addressability_and_reconstructed_gate_rate`.
@@ -180,7 +231,8 @@ In Round-3 through Round-7 paired evaluations ([`evaluation/results/v33_round3_2
 - **Track 8 Round-5 (`6 / 6` at `1.0000`)**: `export_borne_tombstone_non_resurrection_rate`, `correction_first_supersession_window_rate`, `choice_set_enumeration_preservation_rate`, `failed_trace_laundering_guard_rate`, `self_witnessing_recency_isolation_rate`, and `scoped_deletion_ack_completeness_rate`.
 - **Track 9 Round-6 (`6 / 6` at `1.0000`)**: write-time typed-triple retirement (`scope:*`, `axis:*`, `retirement:time_*`/`contradiction`), scope-bound override retention + parenthesized enumerations (`promoted_scoped_overrides`, `resolve_scoped_binding`, `choice_sets_preserved`), slot-provenance authorization (`enforce_slot_provenance`, `diff_slot_permissions`), side-by-side `:contra:` contradiction-pair filing, `compute_structural_precedence` + `precedence_drift`, and `correction_provenance` + `unaudited_stale` audit-age surfacing.
 - **Track 10 Round-7 (`2 / 2` at `1.0000`)**: origin-linked procedural tombstone demotion (`ProceduralSkill.origin_episode_ids`/`origin_unverified`, `ProceduralMemoryEngine.propagate_tombstones` `0.5x` weight discount, `deletion_ack["propagation_counts"]["procedural_rules"]`) and per-source observation retention / anti-synthesized measurement collapse (`synthesized_collapsed_numbers`, `"COLLAPSED_MEASUREMENT"`, `modality="per_source_measurement"`).
-- **Round-5 / Round-6 / Round-7 Paired Latency**: zero latency regression across all 5 hot-path tracks (`reranker_50_candidates_ms`, `packet_builder_30_items_ms`, `constraint_extract_and_supersede_ms`, `e2e_embedded_write_ms`, `e2e_embedded_read_ms`).
+- **Track 11 `v3.4+` Frontiers Waves 1–6 (`6 / 6` at `1.0000`, `66` new mechanisms)**: retrieval observability & topology serialization, consolidation generation fences/leases/omission/strike-test/seek-table/liveness integrity, active-forgetting `InvalidationFence`/`DeleteGenerationBarrier`/regrowth/falsifiers, hippocampal `PreAppendPrivacyGate`/`DualDecoderIntegrityChecker`/witness/revision/appraisal, ActiveCML `ExecutionManifest`/`PremiseLedger`/`FormatVersionFence`, and `py-cml` `OpFailureCode` + `ModelSwapContinuityBenchmark` + `SQLiteFactStore` invalidation-fence parity.
+- **Round-5 / Round-6 / Round-7 / `v3.4+` Paired Latency**: zero latency regression across all 5 hot-path tracks (`reranker_50_candidates_ms`, `packet_builder_30_items_ms`, `constraint_extract_and_supersede_ms`, `e2e_embedded_write_ms`, `e2e_embedded_read_ms`).
 
 ```bash
 # Record metrics from the current worktree

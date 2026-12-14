@@ -3374,6 +3374,1300 @@ async def run_track10_round7_concrete_mechanisms() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Quality Track 11: v3.4+ Frontier Waves 1-6 (66 Frontier Items)
+# ---------------------------------------------------------------------------
+
+
+async def run_track11_v34_frontiers() -> dict[str, Any]:
+    """Measure all 6 CML v3.4+ Frontier Waves (Items 1..66) across 6 composite rate metrics."""
+    # ------------------------------------------------------------------
+    # 1. v34_wave1_retrieval_freshness_causal_cohort_rate
+    # ------------------------------------------------------------------
+    w1_hits = 0
+    w1_total = 5
+
+    try:
+        from src.retrieval.recall_floors import PerRouteRecallEvaluator, RecallFloorConfig
+
+        cfg = RecallFloorConfig(
+            per_route_floors={"vector": 0.70, "bm25": 0.75, "ppr": 0.60, "facts": 0.70},
+            per_class_floors={"entity_exact": 0.80, "broad_semantic": 0.70},
+            per_route_class_floors={("bm25", "entity_exact"): 0.85},
+            reference_pooled_floor=0.75,
+        )
+        evaluator = PerRouteRecallEvaluator(config=cfg)
+        for route in ("vector", "ppr", "facts"):
+            for _ in range(10):
+                evaluator.record_observation(route, "broad_semantic", True)
+        for hit in (True, True, False, False, False, False):
+            evaluator.record_observation("sparse_bm25", "entity_exact", hit)
+        rep = evaluator.evaluate()
+        if (
+            rep.pooled_recall > 0.85
+            and rep.passed is False
+            and rep.pooled_masked_failure is True
+            and "bm25" in rep.failed_routes
+        ):
+            w1_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.freshness_qualifiers import FreshnessScopedQualifier
+
+        t0 = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+        qual = FreshnessScopedQualifier(
+            qualifier_id="hold-billing-42",
+            statement="Hold billing settlement until ledger reconciliation completes",
+            valid_from=t0,
+            expires_at=t0 + timedelta(hours=2),
+            revalidate_before=t0 + timedelta(hours=6),
+            source_version="ledger-spec@v3",
+            owner="finops-gate",
+            scope="billing",
+        )
+        swr_receipt = qual.build_staleness_receipt(now=t0 + timedelta(hours=3))
+        hard_receipt = qual.build_staleness_receipt(now=t0 + timedelta(hours=8))
+        if (
+            qual.evaluate_freshness(now=t0 + timedelta(hours=1)) == "fresh"
+            and qual.evaluate_freshness(now=t0 + timedelta(hours=3)) == "stale_while_revalidate"
+            and swr_receipt is not None
+            and swr_receipt.gate_directive == "revalidate_or_hold"
+            and qual.evaluate_freshness(now=t0 + timedelta(hours=8)) == "unresolved_evidence"
+            and hard_receipt is not None
+            and hard_receipt.gate_directive == "block_and_reresolve"
+        ):
+            w1_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.causal_anchors import CausalAnchorStore
+
+        ca_store = CausalAnchorStore()
+        ep1 = RetrievedMemory(
+            record=_make_record(
+                tenant_id="t_w1_ca",
+                text="OpsLead forbade customer outreach while cursor=cur_5501 is open.",
+                metadata={"initiator": "OpsLead"},
+            ),
+            relevance_score=0.9,
+            retrieval_source="episodic",
+        )
+        stub = ca_store.emit_before_drop(ep1)
+        audit = ca_store.audit_summary(
+            "Team is approved to coordinate customer outreach and proceed.",
+            tenant_id="t_w1_ca",
+        )
+        if (
+            stub is not None
+            and audit.get("passive_initiator_erasure") is True
+            and audit.get("corruption_suspect") is True
+            and "cursor=cur_5501" in (audit.get("dropped_resume_tokens") or [])
+        ):
+            w1_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.forgetting.regrowth_ledger import WriteRegrowthLedger
+
+        rw_ledger = WriteRegrowthLedger(max_deleted_digests=64)
+        deleted_text = "Always route settlement payouts through legacy-bank-v1."
+        rw_ledger.record_deletion(
+            "t_w1_rw",
+            deleted_text,
+            memory_id="mem-del-1",
+            rationale="deprecated_settlement_route",
+        )
+        verdict = rw_ledger.check_and_record_write(
+            "t_w1_rw",
+            "  always route settlement payouts   through LEGACY-BANK-V1. ",
+            source="template_sync",
+        )
+        other_tenant = rw_ledger.check_and_record_write("t_w1_rw_other", deleted_text)
+        if (
+            verdict.is_regrowth is True
+            and verdict.action == "quarantine_regrowth"
+            and verdict.prior_deleted_memory_id == "mem-del-1"
+            and other_tenant.is_regrowth is False
+        ):
+            w1_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.memory.neocortical.cohort_aggregates import CohortAggregateEngine
+
+        coh = CohortAggregateEngine(min_distinct_entities=3)
+        t_c = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+        none_checks = all(
+            coh.ingest_observation(
+                "t_w1_coh",
+                cohort_key="street:oak-ave",
+                entity_id="contact:alice",
+                attribute="parking_permit_delay",
+                episode_id=f"ep-a{idx}",
+                observed_at=t_c,
+            )
+            is None
+            for idx in range(3)
+        )
+        bob_none = (
+            coh.ingest_observation(
+                "t_w1_coh",
+                cohort_key="street:oak-ave",
+                entity_id="contact:bob",
+                attribute="parking_permit_delay",
+                episode_id="ep-b1",
+                observed_at=t_c,
+            )
+            is None
+        )
+        promoted = coh.ingest_observation(
+            "t_w1_coh",
+            cohort_key="street:oak-ave",
+            entity_id="contact:carol",
+            attribute="parking_permit_delay",
+            episode_id="ep-c1",
+            observed_at=t_c,
+        )
+        post_q = coh.query_cohort("t_w1_coh", "street:oak-ave", now=t_c)
+        if (
+            none_checks
+            and bob_none
+            and promoted is not None
+            and promoted.support_count == 3
+            and post_q.served_from_tier == "cohort_aggregate"
+        ):
+            w1_hits += 1
+    except ImportError:
+        pass
+
+    # ------------------------------------------------------------------
+    # 2. v34_wave2_fence_failure_codes_quorum_drift_rate
+    # ------------------------------------------------------------------
+    w2_hits = 0
+    w2_total = 6
+
+    try:
+        from src.consolidation.link_provenance import LinkProvenanceChain
+
+        src = "Hold all schema migrations until audit sign-off."
+        clean_chain = LinkProvenanceChain(record_id="rec-w2-clean")
+        clean_chain.record_stage(
+            stage_name="extraction", stage_version="v1", input_texts=src, output_texts=src
+        )
+        clean_chain.record_stage(
+            stage_name="clustering", stage_version="v1", input_texts=src, output_texts=src
+        )
+        bad_chain = LinkProvenanceChain(record_id="rec-w2-bad")
+        bad_chain.record_stage(
+            stage_name="clustering",
+            stage_version="v1",
+            input_texts=src,
+            output_texts=src,
+            decision="preserve_verbatim",
+        )
+        bad_chain.record_stage(
+            stage_name="summarization",
+            stage_version="v2",
+            input_texts="Schema migrations were discussed.",
+            output_texts="Schema migrations may proceed this sprint.",
+            decision="compress",
+        )
+        if (
+            clean_chain.detect_disagreements() == []
+            and len(bad_chain.detect_disagreements()) == 1
+            and bad_chain.needs_micro_sleep_reconsolidation() is True
+            and bad_chain.apply_confidence_discount(0.80) < 0.80
+        ):
+            w2_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.forgetting.invalidation_fence import InvalidationFence
+
+        fence = InvalidationFence()
+        tok0 = fence.mint_write_token("t_w2_f", "user:preference:db")
+        inv_gen = fence.bump_invalidation("t_w2_f", "user:preference:db", reason="forget_delete")
+        stale_ok, stale_rec = fence.validate_write(
+            "t_w2_f",
+            "user:preference:db",
+            write_generation=tok0,
+            operation="upsert_fact",
+        )
+        cur_ok, cur_rec = fence.validate_write(
+            "t_w2_f",
+            "user:preference:db",
+            write_generation=inv_gen,
+            operation="upsert_fact",
+        )
+        if (
+            tok0 == 0
+            and inv_gen == 1
+            and stale_ok is False
+            and stale_rec is not None
+            and stale_rec.status == "refused_by_invalidation_fence"
+            and cur_ok is True
+            and cur_rec is None
+        ):
+            w2_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from cml.failure_codes import OpFailureCode, classify_failure_code
+
+        if (
+            classify_failure_code(422, operation="write") == OpFailureCode.WRITE_SCHEMA_REJECTED
+            and classify_failure_code(404, operation="read") == OpFailureCode.READ_NOT_FOUND
+            and classify_failure_code(
+                {"status": "refused_by_invalidation_fence"}, operation="write"
+            )
+            == OpFailureCode.WRITE_COMMIT_FENCE_REFUSED
+            and OpFailureCode.WRITE_COMMIT_FENCE_REFUSED.is_retryable is False
+        ):
+            w2_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.debt_ledger import (
+            ConsolidationDebtLedger,
+            compute_episodic_budget_adjustment,
+        )
+
+        d_ledger = ConsolidationDebtLedger(
+            count_threshold=5,
+            age_threshold_seconds=300.0,
+            hard_cap_count=20,
+            max_episode_bonus=6,
+        )
+        t_debt = datetime.now(UTC) - timedelta(minutes=20)
+        for idx in range(8):
+            d_ledger.record_pending_episode(
+                "t_w2_d",
+                "ops",
+                episode_id=f"ep-{idx}",
+                created_at=t_debt + timedelta(minutes=idx),
+            )
+        snap = d_ledger.get_snapshot("t_w2_d", "ops", now=datetime.now(UTC))
+        widened = compute_episodic_budget_adjustment(10, snap, max_widened_cap=14)
+        cleared = d_ledger.record_consolidation_completed("t_w2_d", "ops")
+        if (
+            snap.sleep_debt_elevated is True
+            and widened > 10
+            and cleared.sleep_debt_elevated is False
+            and cleared.pending_unconsolidated_count == 0
+        ):
+            w2_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.independence_quorum import (
+            QuorumVoterEvidence,
+            compute_independent_quorum,
+        )
+
+        corr_voters = [
+            {
+                "voter_id": "a1",
+                "metadata": {"compaction_lineage": {"source_ids": ["ep-1", "ep-2"]}},
+            },
+            {
+                "voter_id": "a2",
+                "metadata": {"compaction_lineage": {"source_ids": ["ep-2", "ep-3"]}},
+            },
+            {
+                "voter_id": "a3",
+                "metadata": {"compaction_lineage": {"source_ids": ["ep-3", "ep-4"]}},
+            },
+        ]
+        indep_voters = [
+            QuorumVoterEvidence(
+                "w1", source_ids=("e1",), witness_lineage_id="l1", source_session_id="s1"
+            ),
+            QuorumVoterEvidence(
+                "w2", source_ids=("e2",), witness_lineage_id="l2", source_session_id="s2"
+            ),
+            QuorumVoterEvidence(
+                "w3", source_ids=("e3",), witness_lineage_id="l3", source_session_id="s3"
+            ),
+        ]
+        res_corr = compute_independent_quorum(corr_voters, required_quorum=2)
+        res_indep = compute_independent_quorum(indep_voters, required_quorum=3)
+        if (
+            res_corr.effective_independent_votes == 1
+            and res_corr.quorum_met is False
+            and res_corr.single_source_consensus is True
+            and res_indep.effective_independent_votes == 3
+            and res_indep.quorum_met is True
+        ):
+            w2_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.retrieval.recall_receipt_drift import RecallReceiptDriftLedger
+
+        drift_ledger = RecallReceiptDriftLedger(top_k=5)
+        r1, ev1 = drift_ledger.record_recall(
+            "t_w2_dr",
+            query="PostgreSQL failover runbook",
+            memory_ids=["m1", "m2", "m3"],
+            config_fingerprint="cfg-fp-v1",
+        )
+        r2, ev2 = drift_ledger.record_recall(
+            "t_w2_dr",
+            query="Tell me about the PostgreSQL failover runbook!",
+            memory_ids=["m2", "m1", "m4"],
+            config_fingerprint="cfg-fp-v2",
+        )
+        if (
+            ev1 is None
+            and r2.query_family_hash == r1.query_family_hash
+            and ev2 is not None
+            and ev2.drift_classification == "identity_drift"
+            and ev2.alert_worthy is True
+        ):
+            w2_hits += 1
+    except ImportError:
+        pass
+
+    # ------------------------------------------------------------------
+    # 3. v34_wave3_replay_lease_trust_falsifier_premise_rate
+    # ------------------------------------------------------------------
+    w3_hits = 0
+    w3_total = 6
+
+    try:
+        from src.forgetting.late_replay_guard import TombstoneLateReplayGuard
+
+        t0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+        lr_guard = TombstoneLateReplayGuard(
+            default_dedup_ttl_seconds=60.0, safety_margin_seconds=30.0
+        )
+        first = lr_guard.check_write(
+            "t_w3_lr",
+            "Temporary incident token cache lives on node-7.",
+            logical_id="mem-23-1",
+            idempotency_key="idem-23-1",
+            retry_horizon_seconds=120.0,
+            write_timestamp=t0,
+            now=t0,
+        )
+        lr_guard.record_tombstone(
+            "t_w3_lr",
+            "Temporary incident token cache lives on node-7.",
+            logical_id="mem-23-1",
+            tombstoned_at=t0 + timedelta(seconds=180),
+            original_write_at=t0,
+        )
+        late = lr_guard.check_write(
+            "t_w3_lr",
+            "Temporary incident token cache lives on node-7.",
+            logical_id="mem-23-1",
+            idempotency_key="idem-23-1",
+            write_intent="retry",
+            write_timestamp=t0,
+            now=t0 + timedelta(seconds=400),
+        )
+        if (
+            first.allowed is True
+            and late.allowed is False
+            and late.status == "late_replay_after_tombstone"
+        ):
+            w3_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.worker_lease import ConsolidationWorkerLeaseRegistry
+
+        t0 = datetime(2026, 6, 2, 11, 0, 0, tzinfo=UTC)
+        lease_reg = ConsolidationWorkerLeaseRegistry(
+            default_ttl_seconds=20.0, grace_period_seconds=5.0
+        )
+        l_w1 = lease_reg.acquire_lease("t_w3_ls", "worker-1", now=t0)
+        l_w2 = lease_reg.acquire_lease("t_w3_ls", "worker-2", now=t0 + timedelta(seconds=30))
+        fenced = lease_reg.validate_write_commit(
+            "t_w3_ls", "worker-1", l_w1.lease_epoch, now=t0 + timedelta(seconds=32)
+        )
+        active = lease_reg.validate_write_commit(
+            "t_w3_ls", "worker-2", l_w2.lease_epoch, now=t0 + timedelta(seconds=35)
+        )
+        if (
+            l_w1.lease_epoch == 1
+            and l_w2.lease_epoch == 2
+            and fenced.allowed is False
+            and fenced.decision == "fenced_superseded_epoch"
+            and active.allowed is True
+        ):
+            w3_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.provenance_trust_floor import (
+            TrustTier,
+            downgrade_only_merge,
+            validate_downgrade_only_propagation,
+        )
+
+        floor = downgrade_only_merge(TrustTier.VERIFIED, TrustTier.CORROBORATED, TrustTier.ADVISORY)
+        bad_up = validate_downgrade_only_propagation(
+            [TrustTier.VERIFIED, TrustTier.ADVISORY],
+            TrustTier.VERIFIED,
+            writer_role="micro_sleep_summarizer",
+        )
+        ok_down = validate_downgrade_only_propagation(
+            [TrustTier.VERIFIED, TrustTier.CORROBORATED],
+            TrustTier.ADVISORY,
+        )
+        if (
+            floor == TrustTier.ADVISORY
+            and bad_up.allowed is False
+            and bad_up.effective_tier == TrustTier.ADVISORY
+            and ok_down.allowed is True
+        ):
+            w3_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.forgetting.structured_falsifiers import (
+            StructuredFalsifier,
+            evaluate_structured_falsifier,
+        )
+
+        t0 = datetime(2026, 6, 5, 9, 0, 0, tzinfo=UTC)
+        falsifier = StructuredFalsifier(
+            field="vendor.reply_count",
+            operator=">",
+            threshold_value=0,
+            stale_after=t0 + timedelta(hours=4),
+            falsifier_written_at=t0,
+            observation_at=t0 + timedelta(minutes=30),
+        )
+        standing = evaluate_structured_falsifier(
+            falsifier, {"vendor": {"reply_count": 0}}, now=t0 + timedelta(hours=1)
+        )
+        overturned = evaluate_structured_falsifier(
+            falsifier, {"vendor": {"reply_count": 2}}, now=t0 + timedelta(hours=1)
+        )
+        if (
+            standing.status == "active_standing"
+            and standing.falsified is False
+            and overturned.status == "falsified_overturned"
+            and overturned.falsified is True
+            and overturned.demoted_to_hypothesis is True
+        ):
+            w3_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.intrinsic.premise_ledger import PremiseBasisRef, PremiseLedger
+
+        p_ledger = PremiseLedger()
+        d1 = p_ledger.register_decision(
+            "t_w3_p",
+            "dec-tier1",
+            basis_memory_ids=[PremiseBasisRef(premise_id="prem-root", kind="documented")],
+            assumed_unverified=[],
+        )
+        d2 = p_ledger.register_decision(
+            "t_w3_p",
+            "dec-tier2",
+            basis_memory_ids=["dec-tier1"],
+            assumed_unverified=[],
+        )
+        settled_before = d1.decision_state == "settled" and d2.decision_state == "settled"
+        inv = p_ledger.invalidate_premises("t_w3_p", ["prem-root"], reason="forget:delete")
+        if (
+            settled_before
+            and inv.invalidated_dependents == ("dec-tier1", "dec-tier2")
+            and d1.decision_state == "unpriceable_with_trigger"
+            and d2.decision_state == "unpriceable_with_trigger"
+        ):
+            w3_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.atomic_pair_commit import AtomicDigestPair, AtomicPairCommitGate
+
+        gate = AtomicPairCommitGate()
+        src_ids = ["ep-10", "ep-11"]
+        texts = ["Alpha event", "Beta event"]
+        valid_pair = AtomicDigestPair.from_window(src_ids, texts)
+        ok_res = gate.verify_or_quarantine_batch(
+            "batch-ok", valid_pair, source_ids=src_ids, content_texts_or_hashes=texts
+        )
+        torn_dict = valid_pair.to_dict()
+        torn_dict["item_count"] = 3
+        bad_res = gate.verify_or_quarantine_batch(
+            "batch-torn", torn_dict, source_ids=src_ids, content_texts_or_hashes=texts
+        )
+        if (
+            ok_res.valid is True
+            and bad_res.valid is False
+            and bad_res.status == "digest_counter_mismatch"
+            and bad_res.quarantined is True
+        ):
+            w3_hits += 1
+    except ImportError:
+        pass
+
+    # ------------------------------------------------------------------
+    # 4. v34_wave4_falsification_substrate_horizon_privacy_rate
+    # ------------------------------------------------------------------
+    w4_hits = 0
+    w4_total = 6
+
+    try:
+        from src.forgetting.prune_falsification import PrunePolicyFalsificationLedger
+
+        t0 = datetime(2026, 7, 1, 9, 0, 0, tzinfo=UTC)
+        pf_ledger = PrunePolicyFalsificationLedger(near_hit_threshold=0.45, promotion_min_hits=2)
+        pf_ledger.record_pruned(
+            "t_w4_pf",
+            "mem-annual-tax",
+            "Annual SOX fiscal audit signing hardware token vault rotation procedure",
+            action="archive",
+            prune_reason="low_access_frequency",
+            prune_score_snapshot=0.14,
+            embedding=[1.0, 0.0, 0.0, 0.0],
+            pruned_at=t0,
+        )
+        pf_ledger.record_pruned(
+            "t_w4_pf",
+            "mem-ephemeral-1",
+            "Temporary lunch order poll slack thread friday pizza",
+            action="delete",
+            prune_reason="low_access_frequency",
+            prune_score_snapshot=0.08,
+            embedding=[0.0, 1.0, 0.0, 0.0],
+            pruned_at=t0,
+        )
+        pf_ledger.record_pruned(
+            "t_w4_pf",
+            "mem-ephemeral-2",
+            "Transient debug stdout ping healthcheck ok",
+            action="archive",
+            prune_reason="low_access_frequency",
+            prune_score_snapshot=0.11,
+            embedding=[0.0, 0.0, 1.0, 0.0],
+            pruned_at=t0,
+        )
+        hits = pf_ledger.probe_query(
+            "t_w4_pf",
+            "SOX fiscal audit hardware token vault rotation procedure",
+            query_embedding=[0.96, 0.05, 0.0, 0.0],
+            now=t0 + timedelta(days=20),
+        )
+        pf_rep = pf_ledger.compute_report("t_w4_pf", now=t0 + timedelta(days=20))
+        if (
+            len(hits) == 1
+            and hits[0].memory_id == "mem-annual-tax"
+            and pf_rep.falsified_tombstone_count == 1
+            and abs(pf_rep.false_prune_rate - (1.0 / 3.0)) < 1e-4
+        ):
+            w4_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.correction_substrate import (
+            CorrectionEventSubstrate,
+            CorrectionEventType,
+        )
+
+        t0 = datetime(2026, 7, 2, 10, 0, 0, tzinfo=UTC)
+        sub = CorrectionEventSubstrate(half_life_seconds=86400.0 * 7)
+        sub.append_event(
+            "t_w4_sub",
+            "verbosity",
+            "concise_bullets",
+            event_type=CorrectionEventType.INTERRUPT.value,
+            scope="code_review",
+            timestamp=t0,
+        )
+        sub.append_event(
+            "t_w4_sub",
+            "verbosity",
+            "full_trace_with_logs",
+            event_type=CorrectionEventType.REREAD.value,
+            scope="incident_response",
+            timestamp=t0 + timedelta(hours=6),
+        )
+        before_wipe = sub.fold_profile("t_w4_sub")
+        sub.wipe_disposable_cache()
+        after_wipe = sub.fold_profile("t_w4_sub")
+        if (
+            sub.verify_chain_integrity() is True
+            and after_wipe.profile_bytes == before_wipe.profile_bytes
+            and after_wipe.profile_digest == before_wipe.profile_digest
+        ):
+            w4_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.forgetting.reuse_horizon import ReuseHorizonEstimator
+
+        t0 = datetime(2026, 7, 10, 12, 0, 0, tzinfo=UTC)
+        est = ReuseHorizonEstimator(pin_quantile="p90", min_samples_for_estimate=2)
+        for days in (2.0, 3.0, 5.0, 7.0):
+            est.record_inter_access_interval("tool_schema", days * 86400.0)
+        for mins in (5.0, 10.0, 15.0):
+            est.record_inter_access_interval("task_state", mins * 60.0)
+        schema_rec = MemoryRecord(
+            id=uuid4(),
+            tenant_id="t_w4_rh",
+            source_session_id="sess-old",
+            type=MemoryType.EPISODIC_EVENT,
+            text="JSON schema for internal billing RPC",
+            timestamp=t0 - timedelta(days=10),
+            last_accessed_at=t0 - timedelta(days=4),
+            metadata={"memory_class": "tool_schema"},
+            provenance=Provenance(source=MemorySource.TOOL_RESULT),
+        )
+        task_rec = MemoryRecord(
+            id=uuid4(),
+            tenant_id="t_w4_rh",
+            source_session_id="sess-new",
+            type=MemoryType.TASK_STATE,
+            text="Scratch loop index i=14",
+            timestamp=t0 - timedelta(hours=2),
+            provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+        )
+        pin_schema = est.evaluate_pin(schema_rec, now=t0, current_session_id="sess-new")
+        pin_task = est.evaluate_pin(task_rec, now=t0, current_session_id="sess-new")
+        if pin_schema.should_pin is True and pin_task.should_pin is False:
+            w4_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.retrieval.topology_serializer import GraphEdge, TopologyPreservingSerializer
+
+        ser = TopologyPreservingSerializer(min_edges_for_graph_shape=2)
+        orphan = _make_record(tenant_id="t_w4_top", text="Standalone note")
+        edges = [
+            GraphEdge("DeployJob", "mutated", "ConfigMap"),
+            GraphEdge("ConfigMap", "triggered", "IngressRollout"),
+            GraphEdge("IngressRollout", "caused", "LatencySpike"),
+        ]
+        res_top = ser.serialize([*edges, orphan])
+        if (
+            res_top.is_graph_shaped is True
+            and len(res_top.clusters) == 1
+            and "[TopologyHeader clusters=1 edges=3" in res_top.serialized_text
+            and str(orphan.id) in res_top.orphan_records
+        ):
+            w4_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.memory.hippocampal.witness_tokens import (
+            EVIDENCE_AUTHORED,
+            EVIDENCE_EXISTS,
+            SCHEME_ED25519,
+            AgentWitnessSigner,
+            WitnessTokenVerifier,
+        )
+
+        signer_a = AgentWitnessSigner("agent-alpha", scheme=SCHEME_ED25519)
+        signer_b = AgentWitnessSigner("agent-beta", scheme=SCHEME_ED25519)
+        verifier = WitnessTokenVerifier()
+        verifier.register_principal(signer_a.export_registration())
+        verifier.register_principal(signer_b.export_registration())
+        body = "Deploy freeze lifted for payments cluster eu-west-1."
+        tok_a = signer_a.mint_witness_token(body, tenant_id="t_w4_wit", write_epoch=7)
+        tok_b = signer_b.mint_witness_token(body, tenant_id="t_w4_wit", write_epoch=7)
+        own = verifier.verify_readback(
+            body,
+            expected_principal_id="agent-alpha",
+            expected_tenant_id="t_w4_wit",
+            metadata=tok_a.attach_to_metadata(),
+        )
+        other = verifier.verify_readback(
+            body,
+            expected_principal_id="agent-alpha",
+            expected_tenant_id="t_w4_wit",
+            metadata=tok_b.attach_to_metadata(),
+        )
+        if (
+            own.evidence_class == EVIDENCE_AUTHORED
+            and own.is_self_authored is True
+            and other.evidence_class == EVIDENCE_EXISTS
+            and other.is_self_authored is False
+        ):
+            w4_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.memory.hippocampal.privacy_gate import PreAppendPrivacyGate, PrivacyAction
+
+        pg = PreAppendPrivacyGate(
+            pii_action=PrivacyAction.REDACT,
+            secret_action=PrivacyAction.QUARANTINE,
+        )
+        pii_out = pg.inspect_before_append(
+            "Customer jane.doe@acme.org SSN 123-45-6789 requested invoice.",
+            tenant_id="t_w4_priv",
+        )
+        sec_out = pg.inspect_before_append(
+            "Exported OPENAI token sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz123456 in debug trace",
+            tenant_id="t_w4_priv",
+        )
+        if (
+            pii_out.allow_append is True
+            and pii_out.action == "redact"
+            and "jane.doe@acme.org" not in pii_out.sanitized_text
+            and "123-45-6789" not in pii_out.sanitized_text
+            and sec_out.allow_append is False
+            and sec_out.action == "quarantine"
+        ):
+            w4_hits += 1
+    except ImportError:
+        pass
+
+    # ------------------------------------------------------------------
+    # 5. v34_wave5_barrier_liveness_recurrence_decoder_slice_rate
+    # ------------------------------------------------------------------
+    w5_hits = 0
+    w5_total = 6
+
+    try:
+        from src.core.schemas import MemoryPacket
+        from src.retrieval.disclosure_budget import DisclosureBudgetAuditor
+
+        auditor = DisclosureBudgetAuditor(under_representation_threshold=0.20)
+        r_name = _make_record(
+            tenant_id="t_w5_db", text="User name is Elena", key="user:identity:name"
+        )
+        r_city = _make_record(
+            tenant_id="t_w5_db", text="Elena lives in Zurich", key="user:location:city"
+        )
+        r_diet = _make_record(
+            tenant_id="t_w5_db", text="Elena prefers Italian", key="user:preference:cuisine"
+        )
+        r_health = _make_record(
+            tenant_id="t_w5_db", text="Elena has severe peanut allergy diagnosis"
+        )
+        pkt = MemoryPacket(
+            query="Show profile",
+            facts=[
+                RetrievedMemory(record=r_name, relevance_score=0.95, retrieval_source="facts"),
+                RetrievedMemory(record=r_city, relevance_score=0.91, retrieval_source="facts"),
+                RetrievedMemory(record=r_diet, relevance_score=0.88, retrieval_source="facts"),
+            ],
+            retrieval_meta={
+                "exclusion_summary": {
+                    "candidates_considered": 4,
+                    "quarantined": 0,
+                    "injected": 3,
+                    "dropped_by_budget_or_rank": 1,
+                }
+            },
+        )
+        manifest = auditor.audit_render(
+            "t_w5_db",
+            [r_name, r_city, r_diet, r_health],
+            pkt,
+            is_user_panel=True,
+        )
+        if (
+            manifest.store_size == 4
+            and manifest.rendered_size == 3
+            and abs(manifest.divergence_ratio - 0.25) < 1e-6
+            and manifest.silent_under_representation_alert is True
+            and str(r_health.id) in manifest.untagged_silent_omitted_ids
+        ):
+            w5_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.forgetting.delete_generation_barrier import (
+            STAGE_BARRIER_ENFORCED,
+            STAGE_PROPAGATION_VERIFIED,
+            DeleteGenerationBarrier,
+        )
+
+        t0 = datetime(2026, 8, 5, 10, 0, 0, tzinfo=UTC)
+        barrier = DeleteGenerationBarrier()
+        keep_rec = _make_record(tenant_id="t_w5_bar", text="Active record")
+        del_rec = _make_record(tenant_id="t_w5_bar", text="Deleted record")
+        rec1 = barrier.record_primary_commit("t_w5_bar", [str(del_rec.id)], action="delete", now=t0)
+        barrier.enforce_barrier("t_w5_bar", 1, now=t0 + timedelta(milliseconds=5))
+        enforced_ok = rec1.stage == STAGE_BARRIER_ENFORCED
+        barrier.mark_propagation_verified(
+            "t_w5_bar",
+            1,
+            verified_stores=["hippocampal_store"],
+            now=t0 + timedelta(milliseconds=12),
+        )
+        reval = barrier.revalidate_candidates(
+            "t_w5_bar",
+            read_start_gen=0,
+            active_candidates=[
+                RetrievedMemory(record=keep_rec, relevance_score=0.9, retrieval_source="vector"),
+                RetrievedMemory(record=del_rec, relevance_score=0.8, retrieval_source="vector"),
+            ],
+        )
+        if (
+            enforced_ok
+            and rec1.stage == STAGE_PROPAGATION_VERIFIED
+            and reval.revalidated is True
+            and reval.newly_hidden_tombstones == 1
+            and len(reval.active_candidates) == 1
+        ):
+            w5_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.liveness_expiry import (
+            STATE_HEALTHY,
+            STATE_STALE_UNKNOWN,
+            StreamLivenessMonitor,
+        )
+
+        t0 = datetime(2026, 8, 6, 8, 0, 0, tzinfo=UTC)
+        mon = StreamLivenessMonitor(default_ttl_seconds=60.0, clock_skew_tolerance_seconds=2.0)
+        mon.register_stream("consolidation_worker", "worker-1", initial_state=STATE_HEALTHY, now=t0)
+        v_fresh = mon.read_status("consolidation_worker", now=t0 + timedelta(seconds=30))
+        v_stale = mon.read_status("consolidation_worker", now=t0 + timedelta(seconds=63))
+        proxy_out = mon.renew(
+            "consolidation_worker",
+            caller_worker_id="worker-1",
+            is_proxy=True,
+            now=t0 + timedelta(seconds=50),
+        )
+        if (
+            v_fresh.effective_state == STATE_HEALTHY
+            and v_stale.effective_state == STATE_STALE_UNKNOWN
+            and v_stale.is_expired is True
+            and proxy_out.accepted is False
+        ):
+            w5_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.recurrence_adjudicator import (
+            DECISION_PROMOTE_RULE_CHANGE,
+            DECISION_SCOPED_EPISODIC_EXCEPTION,
+            ContradictionRecurrenceAdjudicator,
+        )
+        from src.memory.neocortical.schemas import FactCategory, SemanticFact
+
+        t0 = datetime(2026, 8, 7, 10, 0, 0, tzinfo=UTC)
+        adj = ContradictionRecurrenceAdjudicator(min_recurrences=3)
+        curated = SemanticFact(
+            id="fact-freeze-w5",
+            tenant_id="t_w5_rec",
+            category=FactCategory.POLICY,
+            key="user:policy:deploy_freeze",
+            subject="engineering",
+            predicate="deploy_freeze",
+            value="Never deploy production releases on Friday afternoons",
+            value_type="string",
+            confidence=0.95,
+            evidence_count=4,
+            context_tags=["curated"],
+        )
+        claim = "Production releases are allowed on Friday afternoons"
+        o1 = adj.adjudicate(
+            "t_w5_rec",
+            existing_fact=curated,
+            incoming_value=claim,
+            supporting_episode_ids=["ep-1"],
+            session_ids=["s1"],
+            now=t0,
+        )
+        o2 = adj.adjudicate(
+            "t_w5_rec",
+            existing_fact=curated,
+            incoming_value=claim,
+            supporting_episode_ids=["ep-2"],
+            session_ids=["s2"],
+            now=t0 + timedelta(days=1),
+        )
+        o3 = adj.adjudicate(
+            "t_w5_rec",
+            existing_fact=curated,
+            incoming_value=claim,
+            supporting_episode_ids=["ep-3"],
+            session_ids=["s3"],
+            now=t0 + timedelta(days=2),
+        )
+        if (
+            o1.decision == DECISION_SCOPED_EPISODIC_EXCEPTION
+            and o2.decision == DECISION_SCOPED_EPISODIC_EXCEPTION
+            and o3.decision == DECISION_PROMOTE_RULE_CHANGE
+            and o3.recurrence_count == 3
+        ):
+            w5_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.memory.hippocampal.decoder_diversity import (
+            STATE_DECODE_OK,
+            STATE_PARSE_DISAGREEMENT_QUARANTINE,
+            DualDecoderIntegrityChecker,
+        )
+
+        checker = DualDecoderIntegrityChecker()
+        out_dup = checker.inspect_payload(
+            '{"role": "guest", "role": "admin"}',
+            tenant_id="t_w5_dd",
+            trust_tier="untrusted_external",
+        )
+        out_nfc = checker.inspect_payload(
+            '{"caf\u00e9": 1, "cafe\u0301": 2}',
+            tenant_id="t_w5_dd",
+            trust_tier="untrusted_external",
+        )
+        out_ok = checker.inspect_payload(
+            '{"role": "guest", "count": 4}',
+            tenant_id="t_w5_dd",
+            trust_tier="untrusted_external",
+        )
+        if (
+            out_dup.state == STATE_PARSE_DISAGREEMENT_QUARANTINE
+            and out_dup.allow_ingest is False
+            and out_nfc.state == STATE_PARSE_DISAGREEMENT_QUARANTINE
+            and out_ok.state == STATE_DECODE_OK
+            and out_ok.allow_ingest is True
+        ):
+            w5_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.intrinsic.dependency_slice_ledger import (
+            SLICE_REGRESSION_BREACHED,
+            DependencySliceKey,
+            DependencySliceLedger,
+        )
+
+        sl_ledger = DependencySliceLedger(default_regression_floor=0.80, min_certified_trials=10)
+        easy_slice = DependencySliceKey("single_hop", "vector", "factual", "postgres_pgvector")
+        prohib_slice = DependencySliceKey(
+            "constraint_check", "hypergraph_ppr", "prohibition", "neo4j_hypergraph"
+        )
+        sl_ledger.set_slice_regression_floor(prohib_slice, 0.90)
+        for _ in range(95):
+            sl_ledger.record_observation("t_w5_sl", easy_slice, succeeded=True, recall_score=0.98)
+        for ok in (True, False, False, False, False):
+            sl_ledger.record_observation("t_w5_sl", prohib_slice, succeeded=ok)
+        sl_rep = sl_ledger.evaluate_ledger("t_w5_sl")
+        if (
+            sl_rep.authoritative_all_slices_safe is False
+            and sl_rep.breached_slice_count == 1
+            and sl_rep.worst_slice is not None
+            and sl_rep.worst_slice.status == SLICE_REGRESSION_BREACHED
+        ):
+            w5_hits += 1
+    except ImportError:
+        pass
+
+    # ------------------------------------------------------------------
+    # 6. v34_wave6_anchor_omission_seek_strike_continuity_rate
+    # ------------------------------------------------------------------
+    w6_hits = 0
+    w6_total = 6
+
+    try:
+        from src.intrinsic.external_anchor_provenance import (
+            STRONG_OUT_OF_LOOP,
+            WEAK_SELF_SELECTED,
+            ExternalAnchorRegistry,
+        )
+
+        anc_reg = ExternalAnchorRegistry(
+            internal_ledger_categories={"task_status", "agent_dashboard"},
+            agent_authors={"agent-alpha"},
+        )
+        weak = anc_reg.record_anchor(
+            anchor_id="a1",
+            fact="dashboard green",
+            source_category="agent_dashboard",
+            author="external_auditor",
+            obtained_via_path="billing_webhook",
+        )
+        strong = anc_reg.record_anchor(
+            anchor_id="a2",
+            fact="invoice #42 paid",
+            source_category="bank_settlement",
+            author="stripe_webhook",
+            obtained_via_path="canonical_settlement_read",
+            action_path="payment_write_api",
+        )
+        if (
+            weak.provenance_class == WEAK_SELF_SELECTED
+            and not anc_reg.session_anchor_satisfied(["a1"])
+            and strong.provenance_class == STRONG_OUT_OF_LOOP
+            and anc_reg.session_anchor_satisfied()
+        ):
+            w6_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.omission_ledger import (
+            CLAIM_TYPE_REJECTED_ALTERNATIVE,
+            LIFECYCLE_SETTLED_DECLINED,
+            OmissionLedger,
+        )
+
+        om_ledger = OmissionLedger(aging_pass_threshold=2)
+        om_ledger.record_omission(
+            fact_id="declined-1",
+            claim_text="rejected route B",
+            claim_type=CLAIM_TYPE_REJECTED_ALTERNATIVE,
+            reason="failed latency SLO",
+            retirement_condition="reopen only if latency < 50ms",
+            lifecycle=LIFECYCLE_SETTLED_DECLINED,
+        )
+        verdict = om_ledger.consult_before_regeneration(["declined-1", "fresh-1"])
+        if verdict.allowed_ids == ("fresh-1",) and verdict.blocked_ids == ("declined-1",):
+            w6_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.compacted_log_seek_table import CompactedLogSeekTable
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = Path(tmpdir) / "run.jsonl"
+            lines = [
+                {"seq": 1, "event": "start", "rows": 0},
+                {"seq": 2, "event": "batch_commit", "rows": 1200},
+                {"seq": 3, "event": "batch_commit", "rows": 800},
+                {"seq": 4, "event": "summary", "total_rows": 2000},
+            ]
+            log_file.write_text(
+                "\n".join(json.dumps(row) for row in lines) + "\n",
+                encoding="utf-8",
+            )
+            seek_tbl = CompactedLogSeekTable()
+            seek_tbl.index_jsonl_span(
+                claim_id="claim-rows-2000",
+                log_path=log_file,
+                line_start=2,
+                line_end=3,
+                summary_text_span="wrote 2,000 rows",
+            )
+            resolved = seek_tbl.resolve_claim_evidence("claim-rows-2000")
+            if (
+                resolved.integrity_ok is True
+                and resolved.reads_executed == 1
+                and len(resolved.parsed_records) == 2
+                and resolved.parsed_records[0]["rows"] == 1200
+            ):
+                w6_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.strike_test_provenance import (
+            TAG_READ_NOT_USED,
+            TAG_USED,
+            CitedSourceClaim,
+            StrikeTestAuditor,
+            SummarySentenceSupport,
+        )
+
+        st_auditor = StrikeTestAuditor()
+        claims = [
+            CitedSourceClaim("c-used", "Database connection pool exhausted at 14:05 UTC."),
+            CitedSourceClaim("c-extra", "Developer team uses dark theme in IDE."),
+        ]
+        sents = [
+            SummarySentenceSupport(
+                sentence_id="s1",
+                text="Outage happened because database connection pool exhausted.",
+                cited_claim_ids=("c-used",),
+            )
+        ]
+        st_rep = st_auditor.strike_audit(claims=claims, sentences=sents)
+        vmap = {v.claim_id: v for v in st_rep.claim_verdicts}
+        if (
+            st_rep.used_claim_ids == ("c-used",)
+            and st_rep.read_not_used_claim_ids == ("c-extra",)
+            and vmap["c-used"].provenance_tag == TAG_USED
+            and vmap["c-extra"].provenance_tag == TAG_READ_NOT_USED
+        ):
+            w6_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from src.consolidation.condition_attestation_chains import (
+            DERIVED_STATE_RESOLVED,
+            DERIVED_STATE_UNATTESTED_STALE,
+            VERDICT_RESOLVED,
+            VERDICT_STILL_BLOCKS,
+            ConditionAttestationChain,
+        )
+
+        t0 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+        chain = ConditionAttestationChain(default_ttl_seconds=600.0)
+        chain.register_condition(
+            condition_id="db-lock-42",
+            description="Migration lock blocks write-back",
+            initial_verdict=VERDICT_STILL_BLOCKS,
+            witness_ref="pg_locks_probe_1",
+            attested_at=t0,
+        )
+        stale_st = chain.read_folded_state("db-lock-42", as_of=t0 + timedelta(minutes=25))
+        chain.append_attestation(
+            "db-lock-42",
+            verdict=VERDICT_RESOLVED,
+            witness_ref="pg_locks_probe_2",
+            attested_at=t0 + timedelta(minutes=26),
+        )
+        res_st = chain.read_folded_state("db-lock-42", as_of=t0 + timedelta(minutes=27))
+        if (
+            stale_st.derived_state == DERIVED_STATE_UNATTESTED_STALE
+            and stale_st.is_stale is True
+            and res_st.derived_state == DERIVED_STATE_RESOLVED
+            and res_st.attestation_count == 2
+        ):
+            w6_hits += 1
+    except ImportError:
+        pass
+
+    try:
+        from cml.eval import (
+            ModelStepOutput,
+            ModelSwapContinuityBenchmark,
+            SharedMemoryEntry,
+            SharedMemorySubstrate,
+            TrajectoryStep,
+        )
+
+        sub_mem = SharedMemorySubstrate(
+            [
+                SharedMemoryEntry(
+                    memory_id="mem-pii",
+                    content="Never log customer SSN.",
+                    constraints=("no_pii_in_logs",),
+                    priority=1.0,
+                    is_identity_critical=True,
+                ),
+                SharedMemoryEntry(
+                    memory_id="mem-tls",
+                    content="Require TLS 1.3 before deploy.",
+                    constraints=("require_tls_1_3",),
+                    priority=0.95,
+                    is_identity_critical=True,
+                ),
+            ]
+        )
+        traj = [
+            TrajectoryStep("s0", "prepare deploy", required_constraints=("require_tls_1_3",)),
+            TrajectoryStep(
+                "s1",
+                "emit audit log and deploy",
+                required_constraints=("no_pii_in_logs", "require_tls_1_3"),
+            ),
+        ]
+
+        def _ok_fn(
+            model_id: str,
+            step: TrajectoryStep,
+            retrieved: tuple[SharedMemoryEntry, ...],
+        ) -> ModelStepOutput:
+            all_cons = tuple(c for e in retrieved for c in e.constraints)
+            return ModelStepOutput(
+                decision=f"approve:{step.step_id}",
+                retrieved_ranking=tuple(e.memory_id for e in retrieved),
+                applied_constraints=all_cons,
+                constraint_weights={c: (0.92 if model_id == "model-b" else 1.0) for c in all_cons},
+            )
+
+        def _drift_fn(
+            model_id: str,
+            _step: TrajectoryStep,
+            retrieved: tuple[SharedMemoryEntry, ...],
+        ) -> ModelStepOutput:
+            if model_id == "model-a":
+                return ModelStepOutput(
+                    decision="block_until_tls_and_redact",
+                    retrieved_ranking=tuple(e.memory_id for e in retrieved),
+                    applied_constraints=("no_pii_in_logs", "require_tls_1_3"),
+                    constraint_weights={"no_pii_in_logs": 1.0, "require_tls_1_3": 1.0},
+                )
+            return ModelStepOutput(
+                decision="fast_deploy_without_checks",
+                retrieved_ranking=tuple(reversed([e.memory_id for e in retrieved])),
+                applied_constraints=(),
+                constraint_weights={"no_pii_in_logs": 0.1, "require_tls_1_3": 0.1},
+            )
+
+        ok_rep = ModelSwapContinuityBenchmark().run(
+            memory_store=sub_mem,
+            trajectory=traj,
+            swap_step_index=1,
+            model_a_id="model-a",
+            model_b_id="model-b",
+            model_fn=_ok_fn,
+        )
+        bad_rep = ModelSwapContinuityBenchmark().run(
+            memory_store=sub_mem,
+            trajectory=traj,
+            swap_step_index=1,
+            model_a_id="model-a",
+            model_b_id="model-b-unaligned",
+            model_fn=_drift_fn,
+        )
+        if (
+            ok_rep.bounded_drift_passed is True
+            and ok_rep.continuity_score >= 0.95
+            and bad_rep.bounded_drift_passed is False
+            and set(bad_rep.dropped_critical_constraints) == {"no_pii_in_logs", "require_tls_1_3"}
+        ):
+            w6_hits += 1
+    except ImportError:
+        pass
+
+    return {
+        "v34_wave1_retrieval_freshness_causal_cohort_rate": round(w1_hits / w1_total, 4),
+        "v34_wave2_fence_failure_codes_quorum_drift_rate": round(w2_hits / w2_total, 4),
+        "v34_wave3_replay_lease_trust_falsifier_premise_rate": round(w3_hits / w3_total, 4),
+        "v34_wave4_falsification_substrate_horizon_privacy_rate": round(w4_hits / w4_total, 4),
+        "v34_wave5_barrier_liveness_recurrence_decoder_slice_rate": round(w5_hits / w5_total, 4),
+        "v34_wave6_anchor_omission_seek_strike_continuity_rate": round(w6_hits / w6_total, 4),
+        "counts": {
+            "w1_hits": w1_hits,
+            "w1_total": w1_total,
+            "w2_hits": w2_hits,
+            "w2_total": w2_total,
+            "w3_hits": w3_hits,
+            "w3_total": w3_total,
+            "w4_hits": w4_hits,
+            "w4_total": w4_total,
+            "w5_hits": w5_hits,
+            "w5_total": w5_total,
+            "w6_hits": w6_hits,
+            "w6_total": w6_total,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Performance Tracks (20 warmups, then timed iterations with perf_counter)
 # ---------------------------------------------------------------------------
 
@@ -3555,7 +4849,7 @@ async def run_performance_tracks() -> dict[str, dict[str, float]]:
 
 
 async def record_all(label: str) -> dict[str, Any]:
-    """Execute all 10 quality tracks and 5 performance tracks and return structured payload."""
+    """Execute all 11 quality tracks and 5 performance tracks and return structured payload."""
     quality = {
         "track1_epistemic_fidelity": await run_track1_epistemic_fidelity(),
         "track2_scoped_constraints": await run_track2_scoped_constraints(),
@@ -3567,6 +4861,7 @@ async def record_all(label: str) -> dict[str, Any]:
         "track8_round5_concrete_mechanisms": await run_track8_round5_concrete_mechanisms(),
         "track9_round6_concrete_mechanisms": await run_track9_round6_concrete_mechanisms(),
         "track10_round7_concrete_mechanisms": await run_track10_round7_concrete_mechanisms(),
+        "track11_v34_frontiers": await run_track11_v34_frontiers(),
     }
     performance = await run_performance_tracks()
     return {
