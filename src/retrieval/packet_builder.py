@@ -1471,6 +1471,21 @@ class MemoryPacketBuilder:
         except Exception:
             pass
 
+        # Sleep-debt-aware recall: widen episodic budget and label semantic summaries
+        # provisional ONLY when micro-sleep consolidation backlog exceeds threshold.
+        debt_meta = (getattr(packet, "retrieval_meta", None) or {}).get("consolidation_debt")
+        sleep_debt_elevated = bool(
+            isinstance(debt_meta, dict) and debt_meta.get("sleep_debt_elevated")
+        )
+        if sleep_debt_elevated and isinstance(debt_meta, dict):
+            from ..consolidation.debt_ledger import compute_episodic_budget_adjustment
+
+            effective_episode_limit = compute_episodic_budget_adjustment(
+                effective_episode_limit,
+                debt_meta,
+            )
+            effective_threshold = max(0.0, effective_threshold - 0.05)
+
         # Include verbatim conversational turns typed CONSTRAINT at write time into relevant_episodes
         seen_ep_ids = {str(e.record.id) for e in packet.recent_episodes}
         verbatim_constraint_eps = [
@@ -1664,7 +1679,11 @@ class MemoryPacketBuilder:
             nonlocal used, remaining
             if not (packet.facts and remaining > 100):
                 return
-            header = "## Known Facts\n"
+            header = (
+                "## Known Facts [provisional (consolidation debt)]\n"
+                if sleep_debt_elevated
+                else "## Known Facts\n"
+            )
             fact_lines: list[str] = []
             if not prefix_stable and relevant_episodes:
                 note = "(Consolidated gists — defer to verbatim dated events for exact phrasing, speakers, and relative dates)\n"
@@ -1928,10 +1947,9 @@ class MemoryPacketBuilder:
         _render_working_memory_section()
 
         episodes_first = (
-            routing_intent in ("temporal", "single_hop", "multi_hop")
-            and not is_cognitive_cue
-            and bool(relevant_episodes)
-        )
+            sleep_debt_elevated
+            or (routing_intent in ("temporal", "single_hop", "multi_hop") and not is_cognitive_cue)
+        ) and bool(relevant_episodes)
         promote_procedures = routing_intent == "procedural" or bool(packet.procedures)
         procedures_rendered = False
 

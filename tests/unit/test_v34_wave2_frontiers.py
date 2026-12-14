@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -24,9 +24,11 @@ from cml.storage.sqlite_neocortical import SQLiteFactStore
 from cml.storage.sqlite_store import SQLiteMemoryStore
 from src.consolidation import (
     CANONICAL_STAGE_ORDER,
+    ConsolidationDebtLedger,
     LinkProvenanceChain,
     ScopedAggregateFact,
     StageLink,
+    compute_episodic_budget_adjustment,
     compute_stage_payload_hash,
     evaluate_aggregate_scope_match,
     verify_compaction_aggregate_preservation,
@@ -596,3 +598,144 @@ def test_item15_failure_code_rollup_clusters_retry_storms_into_root_causes() -> 
     assert summary["by_code"]["CML-WRITE-004"]["retries"] == 2
     assert "CML-WRITE-004" in summary["root_cause_candidates"]
     assert "CML-READ-002" not in summary["root_cause_candidates"]
+
+
+# ---------------------------------------------------------------------------
+# Item 16: consolidation-debt-ledger-sleep-debt-aware-recall
+# ---------------------------------------------------------------------------
+
+
+def test_item16_zero_debt_hot_path_keeps_episodic_budget_unchanged() -> None:
+    """Zero or sub-threshold backlog keeps sleep_debt_elevated=False and episodic budget unchanged."""
+    ledger = ConsolidationDebtLedger(count_threshold=10, age_threshold_seconds=600.0)
+    snap0 = ledger.get_snapshot("tenant-1", "default")
+    assert snap0.pending_unconsolidated_count == 0
+    assert snap0.sleep_debt_elevated is False
+    assert snap0.episodic_budget_bonus == 0
+    assert compute_episodic_budget_adjustment(12, snap0) == 12
+    assert compute_episodic_budget_adjustment(12, None) == 12
+
+    now = datetime.now(UTC)
+    ledger.record_pending_episode("tenant-1", "default", episode_id="ep-1", created_at=now)
+    snap1 = ledger.get_snapshot("tenant-1", "default", now=now + timedelta(seconds=30))
+    assert snap1.pending_unconsolidated_count == 1
+    assert snap1.sleep_debt_elevated is False
+    assert compute_episodic_budget_adjustment(12, snap1) == 12
+
+
+def test_item16_elevated_backlog_count_and_age_widen_episodic_budget_and_clear_on_completion() -> (
+    None
+):
+    """High unconsolidated count/age widens episodic budget boundedly and clears after micro-sleep."""
+    ledger = ConsolidationDebtLedger(
+        count_threshold=5,
+        age_threshold_seconds=300.0,
+        hard_cap_count=20,
+        max_episode_bonus=6,
+    )
+    t0 = datetime.now(UTC) - timedelta(minutes=20)
+    for idx in range(8):
+        ledger.record_pending_episode(
+            "tenant-1",
+            "ops",
+            episode_id=f"ep-{idx}",
+            created_at=t0 + timedelta(minutes=idx),
+        )
+
+    snap = ledger.get_snapshot("tenant-1", "ops", now=datetime.now(UTC))
+    assert snap.pending_unconsolidated_count == 8
+    assert snap.oldest_unconsolidated_age_seconds >= 1100.0
+    assert snap.sleep_debt_elevated is True
+    assert 1 <= snap.episodic_budget_bonus <= 6
+    assert snap.semantic_summary_label == "provisional (consolidation debt)"
+    assert compute_episodic_budget_adjustment(10, snap, max_widened_cap=14) > 10
+
+    # Above hard cap -> fenced against rushed consolidation
+    ledger.record_pending_episode("tenant-1", "ops", count=15, created_at=datetime.now(UTC))
+    capped = ledger.get_snapshot("tenant-1", "ops")
+    assert capped.hard_cap_fenced is True
+
+    # Completing consolidation clears debt back to zero
+    cleared = ledger.record_consolidation_completed("tenant-1", "ops")
+    assert cleared.pending_unconsolidated_count == 0
+    assert cleared.sleep_debt_elevated is False
+    assert cleared.episodic_budget_bonus == 0
+
+
+def test_item16_prioritized_backlog_orders_starved_namespaces_ahead_of_fifo() -> None:
+    """prioritized_backlog orders starved old/skipped domains ahead of newer FIFO entries."""
+    ledger = ConsolidationDebtLedger(count_threshold=10, age_threshold_seconds=300.0)
+    now = datetime.now(UTC)
+    # FIFO first: recent small backlog
+    ledger.record_pending_episode(
+        "tenant-1", "fresh_ns", count=3, created_at=now - timedelta(seconds=20)
+    )
+    # Starved namespace: older + skipped window
+    ledger.record_pending_episode(
+        "tenant-1", "starved_ns", count=4, created_at=now - timedelta(minutes=25)
+    )
+    ledger.record_skipped_window("tenant-1", "starved_ns", now=now)
+
+    ordered = ledger.prioritized_backlog(tenant_id="tenant-1", now=now)
+    assert [s.namespace for s in ordered] == ["starved_ns", "fresh_ns"]
+
+
+def test_item16_packet_builder_labels_facts_provisional_and_widens_episodes_under_sleep_debt() -> (
+    None
+):
+    """MemoryPacketBuilder keeps zero-debt output unchanged and marks facts provisional under sleep debt."""
+    fact_rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-1",
+        context_tags=[],
+        type=MemoryType.SEMANTIC_FACT,
+        text="Service deploy cadence is weekly on Tuesdays",
+        confidence=0.9,
+        importance=0.7,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        timestamp=datetime.now(UTC),
+        metadata={},
+    )
+    ep_rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-1",
+        context_tags=[],
+        type=MemoryType.EPISODIC_EVENT,
+        text="Emergency freeze announced 3 minutes ago for Tuesday deploy",
+        confidence=0.9,
+        importance=0.8,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        timestamp=datetime.now(UTC),
+        metadata={},
+    )
+    builder = MemoryPacketBuilder()
+    packet_clean = builder.build(
+        [
+            RetrievedMemory(record=fact_rec, relevance_score=0.9, retrieval_source="facts"),
+            RetrievedMemory(record=ep_rec, relevance_score=0.85, retrieval_source="vector"),
+        ],
+        query="Can we deploy Tuesday?",
+    )
+    ctx_clean = builder.to_llm_context(packet_clean, max_tokens=1500)
+    assert "## Known Facts\n" in ctx_clean
+    assert "provisional (consolidation debt)" not in ctx_clean
+
+    ledger = ConsolidationDebtLedger(count_threshold=4, age_threshold_seconds=120.0)
+    ledger.record_pending_episode(
+        "tenant-1",
+        "default",
+        count=8,
+        created_at=datetime.now(UTC) - timedelta(minutes=10),
+    )
+    snap = ledger.get_snapshot("tenant-1", "default")
+    packet_debt = builder.build(
+        [
+            RetrievedMemory(record=fact_rec, relevance_score=0.9, retrieval_source="facts"),
+            RetrievedMemory(record=ep_rec, relevance_score=0.85, retrieval_source="vector"),
+        ],
+        query="Can we deploy Tuesday?",
+    )
+    packet_debt.retrieval_meta = dict(packet_debt.retrieval_meta or {})
+    packet_debt.retrieval_meta["consolidation_debt"] = snap.to_dict()
+    ctx_debt = builder.to_llm_context(packet_debt, max_tokens=1500)
+    assert "## Known Facts [provisional (consolidation debt)]\n" in ctx_debt

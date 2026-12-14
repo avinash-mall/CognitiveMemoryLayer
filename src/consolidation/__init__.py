@@ -6,6 +6,8 @@ __all__ = [
     "BudgetedVerificationScheduler",
     "CausalAnchorRecord",
     "CausalAnchorStore",
+    "ConsolidationDebtLedger",
+    "ConsolidationDebtSnapshot",
     "ConsolidationGenerationFence",
     "ConsolidationReport",
     "ConsolidationRunLease",
@@ -23,6 +25,7 @@ __all__ = [
     "VerificationCandidate",
     "VerificationReceipt",
     "VerificationSchedulePlan",
+    "compute_episodic_budget_adjustment",
     "compute_stage_payload_hash",
     "evaluate_aggregate_scope_match",
     "extract_causal_anchor",
@@ -156,5 +159,21 @@ def __getattr__(name: str):
             "ScopedAggregateFact": ScopedAggregateFact,
             "evaluate_aggregate_scope_match": evaluate_aggregate_scope_match,
             "verify_compaction_aggregate_preservation": verify_compaction_aggregate_preservation,
+        }[name]
+    if name in {
+        "ConsolidationDebtLedger",
+        "ConsolidationDebtSnapshot",
+        "compute_episodic_budget_adjustment",
+    }:
+        from .debt_ledger import (
+            ConsolidationDebtLedger,
+            ConsolidationDebtSnapshot,
+            compute_episodic_budget_adjustment,
+        )
+
+        return {
+            "ConsolidationDebtLedger": ConsolidationDebtLedger,
+            "ConsolidationDebtSnapshot": ConsolidationDebtSnapshot,
+            "compute_episodic_budget_adjustment": compute_episodic_budget_adjustment,
         }[name]
     raise AttributeError(name)
