@@ -53,15 +53,24 @@ from src.intrinsic import (
     READ_DOWNGRADE_CONVERTED,
     READ_NATIVE,
     READ_QUARANTINED_INCOMPATIBLE,
+    STATUS_COVERED,
+    STATUS_LOW_CONFIDENCE_BACKFILL,
+    STATUS_PREDICATE_UNMATCHED,
+    STATUS_STALE_SPAN_HASH,
+    STATUS_UNCOVERED_NEWER_UNRELATED,
+    STATUS_VACUOUS_SILENT_GREEN,
     WRITE_ALLOWED_DUAL_WRITE,
     WRITE_BLOCKED_DOWNLEVEL,
     WRITE_BLOCKED_ONE_WAY,
+    CoverageDeclaredProofLedger,
     FormatVersionFence,
+    GuardCheckTelemetry,
     IncompatibleFormatWriteError,
     ReceiptTrustBoundary,
     ReceiptTrustBoundaryLedger,
     TieredIntrinsicStore,
     VersionedStateEnvelope,
+    compute_proof_span_hash,
     summarize_receipt_trust_boundaries,
 )
 from src.memory.hippocampal import (
@@ -1510,3 +1519,164 @@ def test_item52_audit_store_records_auto_pairs_consolidated_episodes_gists_and_f
     assert report.substance_divergence_rate == pytest.approx(0.0)
     assert report.policy_classification == POLICY_SUBSTANCE_PRESERVING
     assert report.health_alert_triggered is False
+
+
+# ---------------------------------------------------------------------------
+# Item 53: coverage-declared-proof-events-lineage-predicate
+# ---------------------------------------------------------------------------
+
+
+def test_item53_newer_unrelated_proof_never_refreshes_uncovered_edit() -> None:
+    """A newer proof event on an unrelated memory never satisfies completion for an uncovered edit."""
+    t0 = datetime(2026, 8, 10, 9, 0, 0, tzinfo=UTC)
+    ledger = CoverageDeclaredProofLedger()
+
+    ledger.record_mutation("tenant-53", "mem-cfg-timeout", "rpc_timeout_ms = 5000", mutated_at=t0)
+    ledger.record_mutation("tenant-53", "mem-ui-theme", "theme = dark_high_contrast", mutated_at=t0)
+
+    # Newer proof runs 15 minutes AFTER mem-cfg-timeout edit, but only covers mem-ui-theme
+    ledger.record_proof_event(
+        "tenant-53",
+        covers_memory_ids=["mem-ui-theme"],
+        proof_predicate="config_smoke_test",
+        proof_id="prf-ui-1",
+        emitted_at=t0 + timedelta(minutes=15),
+    )
+
+    verdict_cfg = ledger.evaluate_coverage("tenant-53", "mem-cfg-timeout")
+    assert verdict_cfg.is_covered is False
+    assert verdict_cfg.status == STATUS_UNCOVERED_NEWER_UNRELATED
+    assert verdict_cfg.newer_unrelated_proof_ids == ("prf-ui-1",)
+
+    gate = ledger.evaluate_completion_gate(
+        "tenant-53",
+        [
+            ("mem-cfg-timeout", "rpc_timeout_ms = 5000"),
+            ("mem-ui-theme", "theme = dark_high_contrast"),
+        ],
+    )
+    assert gate.completion_allowed is False
+    assert gate.covered_ids == ("mem-ui-theme",)
+    assert gate.uncovered_ids == ("mem-cfg-timeout",)
+    assert gate.uncovered_completion_rate == pytest.approx(0.5)
+
+
+def test_item53_unchanged_content_hash_stays_covered_without_spurious_expiry_until_mutated() -> (
+    None
+):
+    """Verified unchanged content hashes remain covered across no-op touches and expire on real content edits."""
+    t0 = datetime(2026, 8, 10, 10, 0, 0, tzinfo=UTC)
+    ledger = CoverageDeclaredProofLedger()
+
+    content_v1 = "tls_minimum_version = TLSv1.3"
+    mut1 = ledger.record_mutation("tenant-53", "mem-tls", content_v1, mutated_at=t0)
+    assert mut1.span_hash == compute_proof_span_hash(content_v1)
+
+    ledger.record_proof_event(
+        "tenant-53",
+        covers_memory_ids=["mem-tls"],
+        proof_predicate="security_policy_invariant",
+        proof_id="prf-tls-v1",
+        emitted_at=t0 + timedelta(minutes=1),
+    )
+
+    # 90 days later: no-op re-index with identical content preserves coverage without spurious expiry
+    mut_same = ledger.record_mutation(
+        "tenant-53", "mem-tls", content_v1, mutated_at=t0 + timedelta(days=90)
+    )
+    assert mut_same.mutation_seq == mut1.mutation_seq
+    v_still_ok = ledger.evaluate_coverage(
+        "tenant-53",
+        "mem-tls",
+        required_predicate="security_policy_invariant",
+    )
+    assert v_still_ok.is_covered is True
+    assert v_still_ok.status == STATUS_COVERED
+    assert v_still_ok.covering_proof_id == "prf-tls-v1"
+
+    # Real content edit changes span_hash -> immediately invalidates prior proof
+    content_v2 = "tls_minimum_version = TLSv1.2"
+    ledger.record_mutation("tenant-53", "mem-tls", content_v2, mutated_at=t0 + timedelta(days=91))
+    v_stale = ledger.evaluate_coverage(
+        "tenant-53",
+        "mem-tls",
+        required_predicate="security_policy_invariant",
+    )
+    assert v_stale.is_covered is False
+    assert v_stale.status == STATUS_STALE_SPAN_HASH
+    assert v_stale.advisory_reverify_required is True
+
+
+def test_item53_vacuous_silent_green_and_predicate_mismatch_rejected() -> None:
+    """Proofs claiming un-exercised spans or wrong predicates fail coverage evaluation."""
+    ledger = CoverageDeclaredProofLedger()
+    txt_a = "rate_limit_rps = 250"
+    txt_b = "circuit_breaker_error_pct = 15"
+    ledger.record_mutation("tenant-53", "mem-a", txt_a)
+    ledger.record_mutation("tenant-53", "mem-b", txt_b)
+
+    # Proof claims both mem-a and mem-b, but execution trace only exercised mem-a's span
+    ledger.record_proof_event(
+        "tenant-53",
+        covers_memory_ids=["mem-a", "mem-b"],
+        covered_contents_or_hashes={"mem-a": txt_a, "mem-b": txt_b},
+        exercised_contents_or_hashes=[txt_a],
+        proof_predicate="runtime_config_exercise",
+        proof_id="prf-partial-exercise",
+    )
+
+    assert ledger.silent_green_count == 1
+    assert (
+        ledger.evaluate_coverage(
+            "tenant-53", "mem-a", required_predicate="runtime_config_exercise"
+        ).status
+        == STATUS_COVERED
+    )
+    v_vacuous = ledger.evaluate_coverage(
+        "tenant-53", "mem-b", required_predicate="runtime_config_exercise"
+    )
+    assert v_vacuous.is_covered is False
+    assert v_vacuous.status == STATUS_VACUOUS_SILENT_GREEN
+
+    # Wrong predicate check on mem-a
+    v_pred = ledger.evaluate_coverage(
+        "tenant-53", "mem-a", required_predicate="formal_safety_proof"
+    )
+    assert v_pred.is_covered is False
+    assert v_pred.status == STATUS_PREDICATE_UNMATCHED
+
+
+def test_item53_backfill_confidence_gating_and_guard_telemetry_integration() -> None:
+    """Low-confidence legacy backfills require re-verification and report verdicts to GuardCheckTelemetry."""
+    telemetry = GuardCheckTelemetry()
+    ledger = CoverageDeclaredProofLedger(min_backfill_confidence=0.65, guard_telemetry=telemetry)
+
+    high_txt = "postgres connection pool max_overflow saturation check"
+    low_txt = "postgres shard rebalance migration"
+    ledger.record_mutation("tenant-53", "mem-high", high_txt)
+    ledger.record_mutation("tenant-53", "mem-low", low_txt)
+
+    ledger.backfill_legacy_proof(
+        "tenant-53",
+        proof_description="verified postgres connection pool max_overflow saturation check",
+        proof_predicate="legacy_suite",
+        candidate_memories=[("mem-high", high_txt)],
+    )
+    ledger.backfill_legacy_proof(
+        "tenant-53",
+        proof_description="ran postgres latency smoke benchmark",
+        proof_predicate="legacy_suite",
+        candidate_memories=[("mem-low", low_txt)],
+    )
+
+    assert ledger.evaluate_coverage("tenant-53", "mem-high").is_covered is True
+    v_low = ledger.evaluate_coverage("tenant-53", "mem-low")
+    assert v_low.is_covered is False
+    assert v_low.status == STATUS_LOW_CONFIDENCE_BACKFILL
+    assert v_low.advisory_reverify_required is True
+
+    health = telemetry.evaluate_health(
+        "coverage_declared_proof_gate", config_fingerprint="pred:default"
+    )
+    assert health.pass_count == 1
+    assert health.reject_count == 1
