@@ -15,6 +15,7 @@ __all__ = [
     "DECISION_ALLOW_DIRECT_UPDATE",
     "DECISION_PROMOTE_RULE_CHANGE",
     "DECISION_SCOPED_EPISODIC_EXCEPTION",
+    "DEFAULT_LOSS_BUCKETS",
     "DRIFT_OPPOSITE_COUNTING",
     "DRIFT_PAIRWISE_CONTRADICTION",
     "DRIFT_TRANSITIVE_CYCLE",
@@ -131,6 +132,7 @@ __all__ = [
     "RegenerationConsultationVerdict",
     "RejectionReasonStub",
     "ReleaseHoldSpec",
+    "RetentionSample",
     "ScopedAggregateFact",
     "ScopedEpisodicExceptionRecord",
     "SeekResolutionResult",
@@ -143,6 +145,11 @@ __all__ = [
     "StreamLivenessMonitor",
     "SubstanceAnchor",
     "SyntheticHoldSpec",
+    "TailDistributionStats",
+    "TailSLABreachAlert",
+    "TailSLAConfig",
+    "TailWeightedRetentionTelemetry",
+    "TenantTailReport",
     "TransitiveCycleFinding",
     "TrustPropagationVerdict",
     "TrustTier",
@@ -884,5 +891,33 @@ def __getattr__(name: str):
             "CompactedLogSeekTable": CompactedLogSeekTable,
             "SeekResolutionResult": SeekResolutionResult,
             "SeekTableEntry": SeekTableEntry,
+        }[name]
+    if name in {
+        "DEFAULT_LOSS_BUCKETS",
+        "RetentionSample",
+        "TailDistributionStats",
+        "TailSLABreachAlert",
+        "TailSLAConfig",
+        "TailWeightedRetentionTelemetry",
+        "TenantTailReport",
+    }:
+        from .tail_retention_telemetry import (
+            DEFAULT_LOSS_BUCKETS,
+            RetentionSample,
+            TailDistributionStats,
+            TailSLABreachAlert,
+            TailSLAConfig,
+            TailWeightedRetentionTelemetry,
+            TenantTailReport,
+        )
+
+        return {
+            "DEFAULT_LOSS_BUCKETS": DEFAULT_LOSS_BUCKETS,
+            "RetentionSample": RetentionSample,
+            "TailDistributionStats": TailDistributionStats,
+            "TailSLABreachAlert": TailSLABreachAlert,
+            "TailSLAConfig": TailSLAConfig,
+            "TailWeightedRetentionTelemetry": TailWeightedRetentionTelemetry,
+            "TenantTailReport": TenantTailReport,
         }[name]
     raise AttributeError(name)

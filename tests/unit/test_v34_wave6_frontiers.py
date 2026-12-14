@@ -29,6 +29,8 @@ from src.consolidation import (
     OmissionLedger,
     RefillCalibrationTrial,
     SeekTableEntry,
+    TailSLAConfig,
+    TailWeightedRetentionTelemetry,
 )
 from src.intrinsic import (
     STRONG_OUT_OF_LOOP,
@@ -746,3 +748,101 @@ def test_60_agreement_principal_override_logs_explicit_audit_event() -> None:
     assert verdict.resolution_event.resolved_by == "alice"
     assert verdict.resolution_event.remembered_claim == "Friday"
     assert verdict.resolution_event.authoritative_claim == "Thursday"
+
+
+# ---------------------------------------------------------------------------
+# Item 61: tail-weighted-retention-telemetry-averages-describe
+# ---------------------------------------------------------------------------
+
+
+def test_61_tail_telemetry_detects_sla_breach_under_healthy_mean() -> None:
+    telemetry = TailWeightedRetentionTelemetry(
+        sla_config=TailSLAConfig(
+            max_p95_epistemic_loss=0.15,
+            max_p99_epistemic_loss=0.25,
+            max_p95_identifier_drop=0.10,
+            max_p99_identifier_drop=0.20,
+        )
+    )
+    # 19 healthy runs + 1 catastrophic tail run => healthy mean (<0.05) but p95/p99 breach!
+    for idx in range(19):
+        telemetry.record_sample(
+            tenant_id="tenant-tail",
+            run_id=f"run-{idx:02d}",
+            epistemic_loss=0.01,
+            identifier_drop_rate=0.0,
+            slice_label="routine",
+            token_cost=100.0,
+        )
+    telemetry.record_sample(
+        tenant_id="tenant-tail",
+        run_id="run-19",
+        epistemic_loss=0.80,
+        identifier_drop_rate=0.60,
+        slice_label="incident_heavy",
+        token_cost=9000.0,
+    )
+
+    report = telemetry.evaluate_tenant("tenant-tail")
+    assert report.epistemic_loss.mean < 0.06
+    assert report.epistemic_loss.p99 > 0.25
+    assert report.sla_healthy is False
+    assert any(a.masked_by_healthy_mean for a in report.breach_alerts)
+    assert report.dominating_slices[0] == "incident_heavy:run-19"
+
+
+def test_61_tail_telemetry_computes_exact_quantiles_and_healthy_tenant() -> None:
+    telemetry = TailWeightedRetentionTelemetry()
+    for idx in range(10):
+        telemetry.record_sample(
+            tenant_id="tenant-ok",
+            run_id=f"r-{idx}",
+            epistemic_loss=0.01 * idx,
+            identifier_drop_rate=0.005 * idx,
+        )
+    report = telemetry.evaluate_tenant("tenant-ok")
+    assert report.sla_healthy is True
+    assert report.epistemic_loss.p50 == pytest.approx(0.045)
+    assert report.epistemic_loss.max_val == pytest.approx(0.09)
+    assert report.breach_alerts == ()
+
+
+def test_61_tail_telemetry_exports_prometheus_openmetrics_lines() -> None:
+    telemetry = TailWeightedRetentionTelemetry()
+    telemetry.record_sample(
+        tenant_id='tenant-"quoted"',
+        run_id="r1",
+        epistemic_loss=0.04,
+        identifier_drop_rate=0.02,
+    )
+    telemetry.record_sample(
+        tenant_id='tenant-"quoted"',
+        run_id="r2",
+        epistemic_loss=0.40,
+        identifier_drop_rate=0.25,
+    )
+    prom_text = telemetry.export_prometheus_metrics()
+    assert "# TYPE cml_retention_epistemic_loss histogram" in prom_text
+    assert "# TYPE cml_retention_identifier_drop_rate histogram" in prom_text
+    assert 'tenant_id="tenant-\\"quoted\\""' in prom_text
+    assert 'le="+Inf"} 2' in prom_text
+    assert 'metric="epistemic_loss",stat="p95"' in prom_text
+    assert "cml_retention_tail_sla_breach{" in prom_text
+
+
+def test_61_tail_telemetry_rejects_out_of_range_metrics() -> None:
+    telemetry = TailWeightedRetentionTelemetry()
+    with pytest.raises(ValueError, match="epistemic_loss"):
+        telemetry.record_sample(
+            tenant_id="t1",
+            run_id="r1",
+            epistemic_loss=1.2,
+            identifier_drop_rate=0.0,
+        )
+    with pytest.raises(ValueError, match="identifier_drop_rate"):
+        telemetry.record_sample(
+            tenant_id="t1",
+            run_id="r2",
+            epistemic_loss=0.1,
+            identifier_drop_rate=-0.05,
+        )
