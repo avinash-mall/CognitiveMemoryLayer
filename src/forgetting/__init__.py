@@ -29,6 +29,16 @@ from .regrowth_ledger import (
     WriteRegrowthLedger,
     compute_content_digest,
 )
+from .rule_version_ledger import (
+    CrossRuleComparisonSummary,
+    CrossRuleVersionMismatchError,
+    GradedVerdictRow,
+    RegradeCohortReport,
+    RuleStamp,
+    RuleVersionLedger,
+    compute_graded_input_digest,
+    compute_scorer_config_hash,
+)
 from .structured_falsifiers import (
     SUPPORTED_FALSIFIER_OPERATORS,
     FalsifierEvaluationVerdict,
@@ -40,11 +50,14 @@ from .worker import ForgettingReport, ForgettingWorker
 
 __all__ = [
     "SUPPORTED_FALSIFIER_OPERATORS",
+    "CrossRuleComparisonSummary",
+    "CrossRuleVersionMismatchError",
     "DedupWindowRecord",
     "FalsifierEvaluationVerdict",
     "ForgettingReport",
     "ForgettingWorker",
     "GovernanceAttestation",
+    "GradedVerdictRow",
     "InvalidationFence",
     "InvalidationFenceReceipt",
     "InvalidationFenceRefusalError",
@@ -54,7 +67,10 @@ __all__ = [
     "PruneFalsificationReport",
     "PrunePolicyFalsificationLedger",
     "PrunedTombstoneSketch",
+    "RegradeCohortReport",
     "RegrowthCheckVerdict",
+    "RuleStamp",
+    "RuleVersionLedger",
     "StructuredFalsifier",
     "TombstoneLateReplayGuard",
     "TombstoneNearHitEvent",
@@ -64,6 +80,8 @@ __all__ = [
     "build_embedding_sketch",
     "build_token_shingle_sketch",
     "compute_content_digest",
+    "compute_graded_input_digest",
+    "compute_scorer_config_hash",
     "evaluate_metadata_falsifier",
     "evaluate_structured_falsifier",
     "extract_generation_tags",

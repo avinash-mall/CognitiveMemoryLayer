@@ -17,12 +17,15 @@ from src.consolidation import (
 from src.core.enums import MemorySource, MemoryStatus, MemoryType
 from src.core.schemas import MemoryRecord, Provenance
 from src.forgetting import (
+    CrossRuleVersionMismatchError,
     PrunePolicyFalsificationLedger,
+    RuleVersionLedger,
     build_embedding_sketch,
     build_token_shingle_sketch,
 )
 from src.forgetting.actions import ForgettingAction, ForgettingOperation
 from src.forgetting.executor import ForgettingExecutor
+from src.forgetting.scorer import RelevanceScorer, ScorerConfig
 from src.memory.neocortical.schemas import FactCategory
 
 # ---------------------------------------------------------------------------
@@ -629,3 +632,152 @@ def test_item36_chapter_gist_memory_record_audit_with_required_gap_markers() -> 
     assert v_missing.is_sanded is True
     assert v_missing.accepted is False
     assert "unacknowledged_raw_discontinuity_gap" in v_missing.reasons
+
+
+# ---------------------------------------------------------------------------
+# Item 37: rule-version-ledger-every-graded-row-keeps-the-rule
+# ---------------------------------------------------------------------------
+
+
+def test_item37_append_only_rule_stamps_and_two_digest_regrade_causes() -> None:
+    """Ledger stamps (rule_id, rule_version, scorer_config_hash) + input_digest without overwriting."""
+    ledger = RuleVersionLedger()
+    stamp_v1 = ledger.build_stamp("eval_judge", "v1.0", {"threshold": 0.70, "weights": [0.6, 0.4]})
+    stamp_v2 = ledger.build_stamp("eval_judge", "v1.1", {"threshold": 0.80, "weights": [0.6, 0.4]})
+    assert stamp_v1.scorer_config_hash != stamp_v2.scorer_config_hash
+
+    r1 = ledger.record_grade(
+        "row-1",
+        rule_stamp=stamp_v1,
+        score=0.75,
+        verdict="keep",
+        input_payload={"text": "alpha", "confidence": 0.8},
+    )
+    assert r1.regrade_cause == "initial_grade"
+
+    # Same rule + same inputs -> repeat_identical
+    r2 = ledger.record_grade(
+        "row-1",
+        rule_stamp=stamp_v1,
+        score=0.75,
+        verdict="keep",
+        input_payload={"confidence": 0.8, "text": "alpha"},
+    )
+    assert r2.regrade_cause == "repeat_identical"
+
+    # New rule + same inputs -> rule_change (old verdict preserved!)
+    r3 = ledger.record_grade(
+        "row-1",
+        rule_stamp=stamp_v2,
+        score=0.75,
+        verdict="decay",
+        input_payload={"text": "alpha", "confidence": 0.8},
+    )
+    assert r3.regrade_cause == "rule_change"
+
+    # Same rule (v2) + new inputs -> input_change
+    r4 = ledger.record_grade(
+        "row-1",
+        rule_stamp=stamp_v2,
+        score=0.88,
+        verdict="keep",
+        input_payload={"text": "alpha updated", "confidence": 0.95},
+    )
+    assert r4.regrade_cause == "input_change"
+
+    hist = ledger.history_for_row("row-1", rule_id="eval_judge")
+    assert len(hist) == 4
+    assert hist[0].verdict == "keep" and hist[0].rule_stamp == stamp_v1
+    assert hist[2].verdict == "decay" and hist[2].rule_stamp == stamp_v2
+
+
+def test_item37_identify_regrade_cohort_detects_unbumped_threshold_changes() -> None:
+    """Changing thresholds changes scorer_config_hash even if rule_version string wasn't bumped."""
+    ledger = RuleVersionLedger()
+    cfg_old = ScorerConfig(keep_threshold=0.70, rule_version="v3.4")
+    cfg_new = ScorerConfig(keep_threshold=0.82, rule_version="v3.4")
+    stamp_old = ledger.build_stamp("relevance_scorer", cfg_old.rule_version, cfg_old)
+    stamp_new = ledger.build_stamp("relevance_scorer", cfg_new.rule_version, cfg_new)
+    assert stamp_old.scorer_config_hash != stamp_new.scorer_config_hash
+
+    ledger.record_grade("mem-1", rule_stamp=stamp_old, score=0.75, verdict="keep", tenant_id="t1")
+    ledger.record_grade(
+        "mem-2", rule_stamp=stamp_old, score=0.30, verdict="silence", tenant_id="t1"
+    )
+    ledger.record_grade("mem-3", rule_stamp=stamp_new, score=0.75, verdict="decay", tenant_id="t1")
+
+    report = ledger.identify_regrade_cohort(stamp_new, tenant_id="t1")
+    assert report.stale_row_ids == ("mem-1", "mem-2")
+    assert report.current_row_ids == ("mem-3",)
+    assert report.needs_regrade_count == 2
+    assert stamp_old in report.stale_rule_stamps_seen
+
+
+def test_item37_cross_rule_comparison_guard_and_silent_overwrite_detection() -> None:
+    """Undeclared cross-rule cohort comparisons fail loudly; silent external mutations are caught."""
+    ledger = RuleVersionLedger()
+    with pytest.raises(ValueError, match="non-empty"):
+        ledger.build_stamp("", "v1", {})
+
+    s1 = ledger.build_stamp("consolidation_grader", "v1", {"min_fidelity": 0.6})
+    s2 = ledger.build_stamp("consolidation_grader", "v2", {"min_fidelity": 0.8})
+
+    v_a = ledger.record_grade("ep-42", rule_stamp=s1, score=0.68, verdict="pass")
+    v_b = ledger.record_grade("ep-42", rule_stamp=s2, score=0.68, verdict="fail")
+
+    with pytest.raises(CrossRuleVersionMismatchError, match="Refusing undeclared"):
+        ledger.compare_cohorts([v_a], [v_b], allow_rule_delta=False)
+
+    summary = ledger.compare_cohorts([v_a], [v_b], allow_rule_delta=True)
+    assert summary.mixed_rule_versions_flagged is True
+    assert summary.verdict_flip_ids == ("ep-42",)
+    assert len(summary.distinct_rule_stamps) == 2
+
+    # External table row claiming v1 stamp but mutated verdict "fail" -> caught as silent overwrite!
+    anomalies = ledger.detect_silent_in_place_regrades(
+        [
+            {
+                "row_id": "ep-42",
+                "rule_version": "v1",
+                "scorer_config_hash": s1.scorer_config_hash,
+                "score": 0.68,
+                "verdict": "fail",
+            }
+        ],
+        rule_id="consolidation_grader",
+    )
+    assert anomalies == ("ep-42",)
+
+
+def test_item37_relevance_scorer_integration_stamps_scores_and_logs_ledger() -> None:
+    """RelevanceScorer stamps RelevanceScore and logs graded rows when rule_ledger is attached."""
+    ledger = RuleVersionLedger()
+    cfg_v1 = ScorerConfig(keep_threshold=0.70, rule_version="v3.4.1")
+    scorer_v1 = RelevanceScorer(config=cfg_v1, rule_ledger=ledger)
+
+    rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-score",
+        type=MemoryType.EPISODIC_EVENT,
+        text="Service latency stabilized at 18ms after pool tuning.",
+        confidence=0.80,
+        importance=0.55,
+        access_count=2,
+        provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+    )
+    s1 = scorer_v1.score(rec)
+    assert s1.rule_id == "relevance_scorer"
+    assert s1.rule_version == "v3.4.1"
+    assert s1.scorer_config_hash == scorer_v1.rule_stamp.scorer_config_hash
+    assert len(ledger) == 1
+
+    # Tightening keep_threshold under v3.4.2 flags rec in identify_regrade_cohort until re-scored
+    cfg_v2 = ScorerConfig(keep_threshold=0.92, rule_version="v3.4.2")
+    scorer_v2 = RelevanceScorer(config=cfg_v2, rule_ledger=ledger)
+    stale_before = ledger.identify_regrade_cohort(scorer_v2.rule_stamp, tenant_id="tenant-score")
+    assert stale_before.stale_row_ids == (str(rec.id),)
+
+    scorer_v2.score(rec)
+    stale_after = ledger.identify_regrade_cohort(scorer_v2.rule_stamp, tenant_id="tenant-score")
+    assert stale_after.stale_row_ids == ()
+    assert len(ledger.history_for_row(str(rec.id), rule_id="relevance_scorer")) == 2

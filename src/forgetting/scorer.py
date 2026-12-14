@@ -7,6 +7,7 @@ from typing import Any
 from ..core.enums import MemoryType
 from ..core.schemas import MemoryRecord
 from ..utils.retention import frequency_score, retention
+from .rule_version_ledger import RuleStamp, RuleVersionLedger
 
 
 @dataclass
@@ -49,6 +50,9 @@ class RelevanceScore:
     computed_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     suggested_action: str = "keep"  # keep, decay, silence, compress, delete
     epistemic_role: str = "narrative"
+    rule_id: str = "relevance_scorer"
+    rule_version: str = "v3.4"
+    scorer_config_hash: str = ""
 
 
 @dataclass
@@ -76,6 +80,8 @@ class ScorerConfig:
     decay_threshold: float = 0.4
     silence_threshold: float = 0.2
     compress_threshold: float = 0.1
+    rule_id: str = "relevance_scorer"
+    rule_version: str = "v3.4"
 
 
 class RelevanceScorer:
@@ -86,9 +92,24 @@ class RelevanceScorer:
     recent, and high-confidence things are remembered.
     """
 
-    def __init__(self, config: ScorerConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: ScorerConfig | None = None,
+        *,
+        rule_ledger: RuleVersionLedger | None = None,
+    ) -> None:
         self.config = config or ScorerConfig()
         self.config.weights.validate()
+        self.rule_ledger = rule_ledger
+
+    @property
+    def rule_stamp(self) -> RuleStamp:
+        """Deterministic (rule_id, rule_version, scorer_config_hash) stamp."""
+        return RuleVersionLedger.build_stamp(
+            self.config.rule_id,
+            self.config.rule_version,
+            self.config,
+        )
 
     def score(
         self,
@@ -175,7 +196,8 @@ class RelevanceScorer:
             },
         )
 
-        return RelevanceScore(
+        stamp = self.rule_stamp
+        result = RelevanceScore(
             memory_id=str(record.id),
             total_score=total,
             importance_score=importance,
@@ -186,7 +208,29 @@ class RelevanceScorer:
             dependency_score=dependency,
             suggested_action=suggested,
             epistemic_role=epistemic_role,
+            rule_id=stamp.rule_id,
+            rule_version=stamp.rule_version,
+            scorer_config_hash=stamp.scorer_config_hash,
         )
+        if self.rule_ledger is not None:
+            self.rule_ledger.record_grade(
+                str(record.id),
+                rule_stamp=stamp,
+                score=total,
+                verdict=suggested,
+                input_payload={
+                    "text": record.text,
+                    "type": record_type,
+                    "importance": importance,
+                    "confidence": confidence,
+                    "access_count": record.access_count,
+                    "decay_rate": record.decay_rate,
+                    "dependency_count": dependency_count,
+                },
+                tenant_id=record.tenant_id,
+                judged_at=result.computed_at,
+            )
+        return result
 
     def score_batch(
         self,
