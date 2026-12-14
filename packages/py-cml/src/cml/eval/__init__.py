@@ -1,5 +1,15 @@
 """Evaluation helpers and CLI for CML."""
 
+from cml.eval.model_swap_continuity import (
+    ModelStepFn,
+    ModelStepOutput,
+    ModelSwapContinuityBenchmark,
+    ModelSwapContinuityReport,
+    SharedMemoryEntry,
+    SharedMemorySubstrate,
+    SwapStepComparison,
+    TrajectoryStep,
+)
 from cml.eval.types import EvalPipelineConfig, FullEvalConfig, LocomoConfig, LocomoEvalConfig
 
 
@@ -38,6 +48,14 @@ __all__ = [
     "FullEvalConfig",
     "LocomoConfig",
     "LocomoEvalConfig",
+    "ModelStepFn",
+    "ModelStepOutput",
+    "ModelSwapContinuityBenchmark",
+    "ModelSwapContinuityReport",
+    "SharedMemoryEntry",
+    "SharedMemorySubstrate",
+    "SwapStepComparison",
+    "TrajectoryStep",
     "compare_locomo_scores",
     "generate_locomo_report",
     "run_full_eval",

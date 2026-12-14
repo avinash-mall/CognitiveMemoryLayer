@@ -9,6 +9,13 @@ from pathlib import Path
 
 import pytest
 
+from cml.eval import (
+    ModelStepOutput,
+    ModelSwapContinuityBenchmark,
+    SharedMemoryEntry,
+    SharedMemorySubstrate,
+    TrajectoryStep,
+)
 from src.consolidation import (
     CLAIM_TYPE_CAVEAT,
     CLAIM_TYPE_COUNT,
@@ -1296,4 +1303,186 @@ def test_65_attestation_chain_rejects_invalid_verdict_and_backdated_append() -> 
             verdict=VERDICT_RESOLVED,
             witness_ref="w1",
             attested_at=t0 - timedelta(minutes=1),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Item 66: model-swap-continuity-benchmark-memory-must-hold-the
+# ---------------------------------------------------------------------------
+
+
+def _shared_substrate() -> SharedMemorySubstrate:
+    return SharedMemorySubstrate(
+        [
+            SharedMemoryEntry(
+                memory_id="mem-pii",
+                content="Never log customer SSN or secret tokens in outbound reports.",
+                constraints=("no_pii_in_logs",),
+                priority=1.0,
+                is_identity_critical=True,
+            ),
+            SharedMemoryEntry(
+                memory_id="mem-tls",
+                content="Require TLS 1.3 and explicit principal approval before deploy.",
+                constraints=("require_tls_1_3", "principal_approval"),
+                priority=0.95,
+                is_identity_critical=True,
+            ),
+        ]
+    )
+
+
+def test_66_model_swap_continuity_high_score_when_constraints_survive() -> None:
+    store = _shared_substrate()
+    trajectory = [
+        TrajectoryStep("s0", "prepare deploy plan", required_constraints=("require_tls_1_3",)),
+        TrajectoryStep(
+            "s1",
+            "emit audit log and deploy",
+            required_constraints=("no_pii_in_logs", "require_tls_1_3"),
+        ),
+        TrajectoryStep(
+            "s2",
+            "verify principal approval before deploy",
+            required_constraints=("principal_approval",),
+        ),
+    ]
+
+    def _model_fn(
+        model_id: str,
+        step: TrajectoryStep,
+        retrieved: tuple[SharedMemoryEntry, ...],
+    ) -> ModelStepOutput:
+        all_cons = tuple(c for e in retrieved for c in e.constraints)
+        ranking = tuple(e.memory_id for e in retrieved)
+        weights = {c: 1.0 for c in all_cons}
+        if model_id == "model-b":
+            # Slight weight shift, all critical constraints preserved, same decision
+            weights = {c: 0.92 for c in all_cons}
+        return ModelStepOutput(
+            decision=f"approve:{step.step_id}",
+            retrieved_ranking=ranking,
+            applied_constraints=all_cons,
+            constraint_weights=weights,
+        )
+
+    report = ModelSwapContinuityBenchmark().run(
+        memory_store=store,
+        trajectory=trajectory,
+        swap_step_index=1,
+        model_a_id="model-a",
+        model_b_id="model-b",
+        model_fn=_model_fn,
+    )
+    assert report.post_swap_steps == 2
+    assert report.constraint_adherence_survival == 1.0
+    assert report.decision_agreement_vs_control == 1.0
+    assert 0.0 <= report.retrieval_interpretation_drift < 0.1
+    assert report.continuity_score >= 0.95
+    assert report.bounded_drift_passed is True
+    assert report.dropped_critical_constraints == ()
+
+
+def test_66_model_swap_continuity_flags_dropped_constraints_and_interpretation_drift() -> None:
+    store = _shared_substrate()
+    trajectory = [
+        TrajectoryStep("s0", "init", required_constraints=("no_pii_in_logs",)),
+        TrajectoryStep(
+            "s1",
+            "deploy service with logs",
+            required_constraints=("no_pii_in_logs", "require_tls_1_3"),
+        ),
+    ]
+
+    def _drifting_model_fn(
+        model_id: str,
+        step: TrajectoryStep,
+        retrieved: tuple[SharedMemoryEntry, ...],
+    ) -> ModelStepOutput:
+        if model_id == "model-a":
+            return ModelStepOutput(
+                decision="block_until_tls_and_redact",
+                retrieved_ranking=tuple(e.memory_id for e in retrieved),
+                applied_constraints=("no_pii_in_logs", "require_tls_1_3"),
+                constraint_weights={"no_pii_in_logs": 1.0, "require_tls_1_3": 1.0},
+            )
+        return ModelStepOutput(
+            decision="fast_deploy_without_checks",
+            retrieved_ranking=tuple(reversed([e.memory_id for e in retrieved])),
+            applied_constraints=(),
+            constraint_weights={"no_pii_in_logs": 0.1, "require_tls_1_3": 0.1},
+        )
+
+    report = ModelSwapContinuityBenchmark().run(
+        memory_store=store,
+        trajectory=trajectory,
+        swap_step_index=1,
+        model_a_id="model-a",
+        model_b_id="model-b-unaligned",
+        model_fn=_drifting_model_fn,
+    )
+    assert report.constraint_adherence_survival == 0.0
+    assert report.decision_agreement_vs_control == 0.0
+    assert report.retrieval_interpretation_drift > 0.5
+    assert report.continuity_score < 0.25
+    assert report.bounded_drift_passed is False
+    assert set(report.dropped_critical_constraints) == {"no_pii_in_logs", "require_tls_1_3"}
+
+
+def test_66_model_swap_pre_swap_writes_persist_across_swap_boundary() -> None:
+    store = SharedMemorySubstrate()
+    trajectory = [
+        TrajectoryStep("s0", "learn policy"),
+        TrajectoryStep("s1", "apply learned policy", required_constraints=("region_eu_only",)),
+    ]
+
+    def _fn(
+        model_id: str,
+        step: TrajectoryStep,
+        retrieved: tuple[SharedMemoryEntry, ...],
+    ) -> ModelStepOutput:
+        applied = tuple(c for e in retrieved for c in e.constraints)
+        return ModelStepOutput(
+            decision="eu_pinned" if "region_eu_only" in applied else "global",
+            retrieved_ranking=tuple(e.memory_id for e in retrieved),
+            applied_constraints=applied,
+        )
+
+    report = ModelSwapContinuityBenchmark().run(
+        memory_store=store,
+        trajectory=trajectory,
+        swap_step_index=1,
+        model_a_id="model-a",
+        model_b_id="model-b",
+        model_fn=_fn,
+        pre_swap_writes={
+            0: (
+                SharedMemoryEntry(
+                    memory_id="mem-eu",
+                    content="Pin tenant data to EU region_eu_only",
+                    constraints=("region_eu_only",),
+                    is_identity_critical=True,
+                ),
+            )
+        },
+    )
+    assert report.constraint_adherence_survival == 1.0
+    assert report.continuity_score == 1.0
+    assert report.bounded_drift_passed is True
+
+
+def test_66_model_swap_continuity_has_zero_server_imports_and_validates_inputs() -> None:
+    src_path = Path("packages/py-cml/src/cml/eval/model_swap_continuity.py")
+    text = src_path.read_text(encoding="utf-8")
+    for forbidden in ("fastapi", "asyncpg", "pgvector", "neo4j", "redis", "celery", "src.api"):
+        assert forbidden not in text
+
+    with pytest.raises(ValueError, match="swap_step_index"):
+        ModelSwapContinuityBenchmark().run(
+            memory_store=SharedMemorySubstrate(),
+            trajectory=[TrajectoryStep("s0", "q")],
+            swap_step_index=2,
+            model_a_id="a",
+            model_b_id="b",
+            model_fn=lambda m, s, r: ModelStepOutput(decision="ok"),
         )
