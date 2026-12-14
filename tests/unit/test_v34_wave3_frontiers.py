@@ -28,6 +28,15 @@ from src.intrinsic import TieredIntrinsicStore
 from src.memory.hippocampal.write_gate import WriteDecision, WriteGate
 from src.memory.working.models import ChunkType, SemanticChunk
 from src.retrieval import (
+    DRIFT_MISSING_FROM_INDEX,
+    DRIFT_PHANTOM_INDEX_ENTRY,
+    DRIFT_STALE_DIGEST_MISMATCH,
+    STATE_INDEX_CONFIRMED,
+    STATE_INDEX_SUSPECT,
+    STATE_INDEX_UNVERIFIED,
+    IndexDriftAttestation,
+    IndexDriftAuditor,
+    IndexProjectionEntry,
     PipelineManifestStamp,
     PipelineVersionedVerdictStore,
 )
@@ -956,3 +965,149 @@ def test_item28_packet_builder_propagates_monotonic_packet_trust_floor() -> None
     assert prov_trust["self_assertions_clamped"] == 1
     assert prov_trust["per_memory_tiers"][str(verified_rec.id)] == "verified"
     assert prov_trust["per_memory_tiers"][str(summary_rec.id)] == "advisory"
+
+
+# ---------------------------------------------------------------------------
+# Item 29: index-drift-attestation-provenance-tuples-must
+# ---------------------------------------------------------------------------
+
+
+def test_item29_clean_store_vs_index_parity_mints_signed_confirmed_attestation() -> None:
+    """Clean primary store vs vector/fts5/graph index projections mints signed INDEX_CONFIRMED report."""
+    auditor = IndexDriftAuditor(signing_secret="test-secret-29")
+    rec1 = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-29",
+        context_tags=[],
+        type=MemoryType.SEMANTIC_FACT,
+        text="Redis sentinel runs on port 26379.",
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+    rec2 = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-29",
+        context_tags=[],
+        type=MemoryType.EPISODIC_EVENT,
+        text="Failover drill completed in 4.2 seconds.",
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+    projections = {
+        "vector": [
+            IndexProjectionEntry.from_text(str(rec1.id), "vector", rec1.text),
+            IndexProjectionEntry.from_text(str(rec2.id), "vector", rec2.text),
+        ],
+        "fts5": [
+            IndexProjectionEntry.from_text(str(rec1.id), "fts5", rec1.text),
+            IndexProjectionEntry.from_text(str(rec2.id), "fts5", rec2.text),
+        ],
+        "graph": [
+            IndexProjectionEntry.from_text(str(rec1.id), "graph", rec1.text),
+            IndexProjectionEntry.from_text(str(rec2.id), "graph", rec2.text),
+        ],
+    }
+
+    report = auditor.audit_parity("tenant-29", [rec1, rec2], projections)
+    assert report.retrieval_state == STATE_INDEX_CONFIRMED
+    assert report.findings == ()
+    assert report.suspect_memory_ids == ()
+    assert report.verify_signature("test-secret-29") is True
+    assert report.verify_signature("wrong-secret") is False
+
+
+def test_item29_classifies_phantom_missing_and_stale_digest_mismatch_across_indices() -> None:
+    """Offline parity check classifies phantom_index_entry, missing_from_index, and stale_digest_mismatch."""
+    auditor = IndexDriftAuditor(signing_secret="drift-secret-29")
+    primary = [
+        {"id": "m-ok", "tenant_id": "t29", "text": "Canonical fact A", "status": "active"},
+        {"id": "m-stale", "tenant_id": "t29", "text": "Updated fact B v2", "status": "active"},
+        {"id": "m-missing", "tenant_id": "t29", "text": "New fact C", "status": "active"},
+        {"id": "m-deleted", "tenant_id": "t29", "text": "Deleted fact D", "status": "deleted"},
+    ]
+    projections = {
+        "vector": [
+            IndexProjectionEntry.from_text("m-ok", "vector", "Canonical fact A"),
+            # Stale bytes still indexed in HNSW
+            IndexProjectionEntry.from_text("m-stale", "vector", "Old fact B v1"),
+            # m-missing omitted from vector index!
+            # Deleted record still lingering as phantom pointer in vector index!
+            IndexProjectionEntry.from_text("m-deleted", "vector", "Deleted fact D"),
+        ],
+    }
+
+    report = auditor.audit_parity("t29", primary, projections)
+    assert report.retrieval_state == STATE_INDEX_SUSPECT
+    assert report.store_active_count == 3
+    assert report.counts_by_class == {
+        DRIFT_PHANTOM_INDEX_ENTRY: 1,
+        DRIFT_MISSING_FROM_INDEX: 1,
+        DRIFT_STALE_DIGEST_MISMATCH: 1,
+    }
+    assert set(report.suspect_memory_ids) == {"m-stale", "m-missing", "m-deleted"}
+    assert report.verify_signature("drift-secret-29") is True
+
+
+def test_item29_tampered_attestation_fails_signature_verification() -> None:
+    """Any post-signing mutation of an IndexDriftAttestation invalidates HMAC verification."""
+    auditor = IndexDriftAuditor(signing_secret="tamper-key-29")
+    orig = auditor.audit_parity(
+        "t29-tamper",
+        [{"id": "m1", "tenant_id": "t29-tamper", "text": "hello", "status": "active"}],
+        {"fts5": []},
+    )
+    assert orig.verify_signature("tamper-key-29") is True
+
+    forged = IndexDriftAttestation(
+        attestation_id=orig.attestation_id,
+        tenant_id=orig.tenant_id,
+        audited_at=orig.audited_at,
+        index_kinds_checked=orig.index_kinds_checked,
+        store_active_count=orig.store_active_count,
+        findings=(),
+        retrieval_state=STATE_INDEX_CONFIRMED,
+        suspect_memory_ids=(),
+        counts_by_class={
+            DRIFT_PHANTOM_INDEX_ENTRY: 0,
+            DRIFT_MISSING_FROM_INDEX: 0,
+            DRIFT_STALE_DIGEST_MISMATCH: 0,
+        },
+        signature_hmac_sha256=orig.signature_hmac_sha256,
+    )
+    assert forged.verify_signature("tamper-key-29") is False
+
+
+def test_item29_pointer_provenance_annotation_distinguishes_unverified_confirmed_and_suspect() -> (
+    None
+):
+    """Read-path pointer annotation reflects INDEX_UNVERIFIED pre-audit, then CONFIRMED vs SUSPECT."""
+    t_audit = datetime(2026, 6, 4, 14, 0, 0, tzinfo=UTC)
+    auditor = IndexDriftAuditor(suspect_confidence_multiplier=0.55)
+
+    pre = auditor.annotate_pointer_provenance("m-clean", tenant_id="t29-ptr")
+    assert pre.retrieval_state == STATE_INDEX_UNVERIFIED
+    assert pre.index_verified_at is None
+    assert pre.confidence_multiplier == 0.95
+
+    auditor.audit_parity(
+        "t29-ptr",
+        [
+            {"id": "m-clean", "tenant_id": "t29-ptr", "text": "clean bytes", "status": "active"},
+            {"id": "m-drift", "tenant_id": "t29-ptr", "text": "fresh bytes", "status": "active"},
+        ],
+        {
+            "fts5": [
+                IndexProjectionEntry.from_text("m-clean", "fts5", "clean bytes"),
+                IndexProjectionEntry.from_text("m-drift", "fts5", "stale bytes"),
+            ]
+        },
+        now=t_audit,
+    )
+
+    clean_ann = auditor.annotate_pointer_provenance("m-clean", tenant_id="t29-ptr")
+    assert clean_ann.retrieval_state == STATE_INDEX_CONFIRMED
+    assert clean_ann.index_verified_at == t_audit
+    assert clean_ann.confidence_multiplier == 1.0
+
+    suspect_ann = auditor.annotate_pointer_provenance("m-drift", tenant_id="t29-ptr")
+    assert suspect_ann.retrieval_state == STATE_INDEX_SUSPECT
+    assert suspect_ann.index_verified_at == t_audit
+    assert suspect_ann.confidence_multiplier == 0.55
