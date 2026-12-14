@@ -18,6 +18,10 @@ from src.consolidation.freshness_qualifiers import (
     FreshnessConsolidationDecayer,
     FreshnessScopedQualifier,
 )
+from src.consolidation.generation_fence import ConsolidationGenerationFence
+from src.consolidation.migrator import ConsolidationMigrator
+from src.consolidation.schema_aligner import AlignmentResult
+from src.consolidation.summarizer import ExtractedGist
 from src.consolidation.verification_scheduler import BudgetedVerificationScheduler
 from src.consolidation.windowed_consolidator import _is_pending_record
 from src.consolidation.worker import ConsolidationWorker
@@ -1258,3 +1262,148 @@ def test_item9_temporal_engine_refuses_cross_scope_span_and_warns_on_clock_misma
     assert "Overall span" in same_scope_block
     assert "9 days" in same_scope_block
     assert "clock_mismatch" in same_scope_block
+
+
+# ---------------------------------------------------------------------------
+# Item 10: generation-fenced-consolidation-writes-run
+# ---------------------------------------------------------------------------
+
+
+def test_item10_generation_fence_cas_voids_stale_run_after_cancel_or_rollback() -> None:
+    """Bumping generation on cancel/rollback voids late commits from the dead run via CAS."""
+    fence = ConsolidationGenerationFence()
+    lease_old = fence.begin_run("tenant-1", run_id="run-cancelled")
+    assert lease_old.generation == 1
+
+    new_gen = fence.bump_on_cancel_or_rollback(
+        "tenant-1",
+        reason="worker_cancelled",
+        cancelled_run_id=lease_old.run_id,
+    )
+    assert new_gen == 2
+
+    ok_old, receipt = fence.validate_commit(
+        "tenant-1",
+        lease_old.generation,
+        run_id=lease_old.run_id,
+        operation="semantic_promotion",
+    )
+    assert ok_old is False
+    assert receipt is not None
+    assert receipt.reason == "stale_generation"
+    assert receipt.attempted_generation == 1
+    assert receipt.current_generation == 2
+
+    lease_new = fence.begin_run("tenant-1", run_id="run-fresh")
+    ok_new, receipt_new = fence.validate_commit("tenant-1", lease_new.generation)
+    assert ok_new is True
+    assert receipt_new is None
+
+
+def test_item10_runs_liveness_distinguishes_fenced_empty_from_quiet_cycles() -> None:
+    """`record_cycle_outcome` advances `runs_liveness` and separates `fenced_empty` from `quiet`."""
+    fence = ConsolidationGenerationFence()
+    gen1 = fence.current_generation("tenant-1")
+
+    quiet_rec = fence.record_cycle_outcome(
+        "tenant-1",
+        run_id="run-q1",
+        run_generation=gen1,
+        committed_writes=0,
+        voided_writes=0,
+    )
+    assert quiet_rec.cycle_state == "quiet"
+    assert quiet_rec.liveness_token == 1
+    assert fence.liveness_report("tenant-1")["consecutive_quiet_cycles"] == 1
+
+    fence.bump_on_cancel_or_rollback("tenant-1", reason="rollback")
+    fenced_rec = fence.record_cycle_outcome(
+        "tenant-1",
+        run_id="run-stale",
+        run_generation=gen1,
+        committed_writes=0,
+        voided_writes=2,
+    )
+    assert fenced_rec.cycle_state == "fenced_empty"
+    assert fenced_rec.liveness_token == 2
+    report = fence.liveness_report("tenant-1")
+    assert report["last_cycle_state"] == "fenced_empty"
+    assert report["consecutive_quiet_cycles"] == 0
+
+
+@pytest.mark.asyncio
+async def test_item10_consolidation_migrator_voids_late_flushed_promotions() -> None:
+    """`ConsolidationMigrator` voids stale-generation promotions at commit point with zero mutation."""
+    fence = ConsolidationGenerationFence()
+    lease = fence.begin_run("tenant-1", run_id="run-late")
+
+    neocortical = MagicMock()
+    neocortical.store_fact = AsyncMock()
+    episodic = MagicMock()
+    episodic.get_by_id = AsyncMock()
+    episodic.update = AsyncMock()
+
+    migrator = ConsolidationMigrator(neocortical, episodic, generation_fence=fence)
+    alignment = AlignmentResult(
+        gist=ExtractedGist(
+            text="Stale belief superseded by newer run",
+            gist_type="fact",
+            confidence=0.85,
+            supporting_episode_ids=[str(uuid4())],
+        )
+    )
+
+    # Cancel run before queued migration flushes
+    fence.bump_on_cancel_or_rollback("tenant-1", cancelled_run_id=lease.run_id)
+
+    res = await migrator.migrate(
+        "tenant-1",
+        [alignment],
+        run_generation=lease.generation,
+        run_id=lease.run_id,
+    )
+    assert res.facts_created == 0
+    assert res.facts_updated == 0
+    assert res.episodes_marked == 0
+    assert res.fenced_voided == 1
+    assert res.cycle_state == "fenced_empty"
+    assert res.stale_receipts[0]["reason"] == "stale_generation"
+    assert neocortical.store_fact.await_count == 0
+    assert episodic.update.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_item10_consolidation_migrator_commits_active_gen_and_reports_quiet() -> None:
+    """Active-generation migration commits facts (`committed`) and empty runs report `quiet`."""
+    fence = ConsolidationGenerationFence()
+    neocortical = MagicMock()
+    neocortical.store_fact = AsyncMock()
+    episodic = MagicMock()
+    episodic.get_by_id = AsyncMock(return_value=None)
+
+    migrator = ConsolidationMigrator(neocortical, episodic, generation_fence=fence)
+    lease = fence.begin_run("tenant-1", run_id="run-ok")
+
+    empty_res = await migrator.migrate(
+        "tenant-1", [], run_generation=lease.generation, run_id="run-empty"
+    )
+    assert empty_res.cycle_state == "quiet"
+
+    alignment = AlignmentResult(
+        gist=ExtractedGist(
+            text="User prefers dark mode IDE theme",
+            gist_type="preference",
+            confidence=0.9,
+            supporting_episode_ids=[],
+        )
+    )
+    ok_res = await migrator.migrate(
+        "tenant-1",
+        [alignment],
+        run_generation=lease.generation,
+        run_id=lease.run_id,
+    )
+    assert ok_res.facts_created == 1
+    assert ok_res.fenced_voided == 0
+    assert ok_res.cycle_state == "committed"
+    assert neocortical.store_fact.await_count == 1

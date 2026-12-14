@@ -4,11 +4,15 @@ __all__ = [
     "BudgetedVerificationScheduler",
     "CausalAnchorRecord",
     "CausalAnchorStore",
+    "ConsolidationGenerationFence",
     "ConsolidationReport",
+    "ConsolidationRunLease",
     "ConsolidationWorker",
+    "CycleLivenessRecord",
     "FreshnessConsolidationDecayer",
     "FreshnessDecayReport",
     "FreshnessScopedQualifier",
+    "StaleGenerationReceipt",
     "StalenessReceipt",
     "VerificationCandidate",
     "VerificationReceipt",
@@ -83,5 +87,24 @@ def __getattr__(name: str):
             "VerificationCandidate": VerificationCandidate,
             "VerificationReceipt": VerificationReceipt,
             "VerificationSchedulePlan": VerificationSchedulePlan,
+        }[name]
+    if name in {
+        "ConsolidationGenerationFence",
+        "ConsolidationRunLease",
+        "CycleLivenessRecord",
+        "StaleGenerationReceipt",
+    }:
+        from .generation_fence import (
+            ConsolidationGenerationFence,
+            ConsolidationRunLease,
+            CycleLivenessRecord,
+            StaleGenerationReceipt,
+        )
+
+        return {
+            "ConsolidationGenerationFence": ConsolidationGenerationFence,
+            "ConsolidationRunLease": ConsolidationRunLease,
+            "CycleLivenessRecord": CycleLivenessRecord,
+            "StaleGenerationReceipt": StaleGenerationReceipt,
         }[name]
     raise AttributeError(name)

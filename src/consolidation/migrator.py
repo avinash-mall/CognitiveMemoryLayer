@@ -1,7 +1,7 @@
 """Migration of consolidated gists to semantic store."""
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -38,6 +38,9 @@ class MigrationResult:
     facts_updated: int
     episodes_marked: int
     errors: list[str]
+    fenced_voided: int = 0
+    cycle_state: str = "committed"
+    stale_receipts: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ConsolidationMigrator:
@@ -47,9 +50,11 @@ class ConsolidationMigrator:
         self,
         neocortical: NeocorticalStore,
         episodic_store: MemoryStoreBase,
+        generation_fence: Any | None = None,
     ):
         self.semantic = neocortical
         self.episodic = episodic_store
+        self.generation_fence = generation_fence
 
     async def migrate(
         self,
@@ -57,8 +62,11 @@ class ConsolidationMigrator:
         alignments: list[AlignmentResult],
         mark_episodes_consolidated: bool = True,
         compress_episodes: bool = False,
+        *,
+        run_generation: int | None = None,
+        run_id: str = "",
     ) -> MigrationResult:
-        """Migrate aligned gists to semantic store."""
+        """Migrate aligned gists to semantic store with optional commit-point generation CAS."""
         result = MigrationResult(
             gists_processed=0,
             facts_created=0,
@@ -69,6 +77,19 @@ class ConsolidationMigrator:
 
         for alignment in alignments:
             try:
+                if self.generation_fence is not None and run_generation is not None:
+                    cas_ok, receipt = self.generation_fence.validate_commit(
+                        tenant_id,
+                        run_generation,
+                        run_id=run_id,
+                        operation="migrate_gist",
+                    )
+                    if not cas_ok:
+                        result.fenced_voided += 1
+                        if receipt is not None:
+                            result.stale_receipts.append(receipt.to_dict())
+                        continue
+
                 gist = alignment.gist
 
                 if alignment.can_integrate_rapidly and alignment.integration_key:
@@ -96,6 +117,19 @@ class ConsolidationMigrator:
                 except Exception:
                     _logger.debug("gist_preview_extraction_failed")
                 result.errors.append(f"Failed to migrate gist '{gist_preview}': {e}")
+
+        committed = result.facts_created + result.facts_updated
+        if self.generation_fence is not None and run_generation is not None:
+            liveness = self.generation_fence.record_cycle_outcome(
+                tenant_id,
+                run_id=run_id or "migrate",
+                run_generation=run_generation,
+                committed_writes=committed,
+                voided_writes=result.fenced_voided,
+            )
+            result.cycle_state = liveness.cycle_state
+        else:
+            result.cycle_state = "committed" if committed > 0 else "quiet"
 
         return result
 
