@@ -55,7 +55,15 @@ from src.memory.hippocampal import (
     IdentityDriftTracker,
 )
 from src.memory.orchestrator import MemoryOrchestrator
+from src.retrieval import (
+    MemoryRetriever,
+    RecallReceiptDriftLedger,
+    compute_query_family_hash,
+    compute_retrieval_config_fingerprint,
+    compute_topk_jaccard_and_rank_drift,
+)
 from src.retrieval.packet_builder import MemoryPacketBuilder, get_serve_status_marker
+from src.utils.embeddings import EmbeddingResult
 
 # ---------------------------------------------------------------------------
 # Item 12: link-level-provenance-per-stage-authorship-with
@@ -1357,3 +1365,167 @@ def test_item21_shared_stale_verdict_instrument_flagged_and_collapsed() -> None:
     assert res.effective_independent_votes == 1
     assert res.quorum_met is False
     assert set(res.stale_instrument_voters) == {"probe-east", "probe-west"}
+
+
+# ---------------------------------------------------------------------------
+# Item 22: recall-receipt-drift-ledger-passive-identity-drift
+# ---------------------------------------------------------------------------
+
+
+def test_item22_deterministic_config_fingerprint_and_query_family_grouping() -> None:
+    """Zero-IO config_fingerprint is deterministic and query_family_hash groups paraphrases."""
+    fp1 = compute_retrieval_config_fingerprint(
+        embedding_model="nomic-embed-v2",
+        reranker_build="ce-v1",
+        extra_context={"hyde": True, "ce": True},
+    )
+    fp2 = compute_retrieval_config_fingerprint(
+        embedding_model="nomic-embed-v2",
+        reranker_build="ce-v1",
+        extra_context={"ce": True, "hyde": True},
+    )
+    fp_shifted = compute_retrieval_config_fingerprint(
+        embedding_model="bge-large-en",
+        reranker_build="ce-v1",
+        extra_context={"ce": True, "hyde": True},
+    )
+    assert fp1 == fp2
+    assert fp1 != fp_shifted
+
+    qf_a = compute_query_family_hash("Please tell me about the PostgreSQL failover runbook?")
+    qf_b = compute_query_family_hash("postgresql failover runbook")
+    assert qf_a == qf_b
+
+
+def test_item22_ledger_alerts_on_identity_drift_across_config_fingerprint_shift() -> None:
+    """Consecutive recalls of a query family under different config_fingerprint emit alert_worthy identity_drift."""
+    ledger = RecallReceiptDriftLedger(top_k=5)
+    rcpt1, ev1 = ledger.record_recall(
+        "tenant-1",
+        query="PostgreSQL failover runbook",
+        memory_ids=["m1", "m2", "m3"],
+        config_fingerprint="cfg-fp-v1",
+    )
+    assert ev1 is None
+    assert len(rcpt1.trace_set_fingerprint) == 16
+
+    rcpt2, ev2 = ledger.record_recall(
+        "tenant-1",
+        query="Tell me about the PostgreSQL failover runbook!",
+        memory_ids=["m2", "m1", "m4"],
+        config_fingerprint="cfg-fp-v2",
+    )
+    assert rcpt2.query_family_hash == rcpt1.query_family_hash
+    assert ev2 is not None
+    assert ev2.drift_classification == "identity_drift"
+    assert ev2.alert_worthy is True
+    assert ev2.trigger_recanary is True
+    assert len(ledger.events(tenant_id="tenant-1", alert_only=True)) == 1
+
+
+def test_item22_within_identity_rank_variance_separated_from_alert_worthy_identity_drift() -> None:
+    """Top-K Jaccard / rank shifts within a stable config_fingerprint are non-alert variance."""
+    jaccard_same, disp_same = compute_topk_jaccard_and_rank_drift(
+        ["a", "b", "c", "d"],
+        ["a", "b", "c", "d"],
+    )
+    assert jaccard_same == 1.0 and disp_same == 0.0
+
+    ledger = RecallReceiptDriftLedger(top_k=4, jaccard_drift_floor=0.6, rank_drift_ceiling=0.3)
+    ledger.record_recall(
+        "tenant-1",
+        query="latency budget",
+        memory_ids=["m1", "m2", "m3", "m4"],
+        config_fingerprint="stable-fp",
+    )
+    # Stable recall -> None
+    _, ev_stable = ledger.record_recall(
+        "tenant-1",
+        query="latency budget",
+        memory_ids=["m1", "m2", "m3", "m4"],
+        config_fingerprint="stable-fp",
+    )
+    assert ev_stable is None
+
+    # Displaced recall under SAME fingerprint -> within_identity_rank_drift (alert_worthy=False)
+    _, ev_var = ledger.record_recall(
+        "tenant-1",
+        query="latency budget",
+        memory_ids=["m9", "m8", "m7", "m1"],
+        config_fingerprint="stable-fp",
+    )
+    assert ev_var is not None
+    assert ev_var.drift_classification == "within_identity_rank_drift"
+    assert ev_var.alert_worthy is False
+    assert ledger.events(tenant_id="tenant-1", alert_only=True) == []
+
+
+@pytest.mark.asyncio
+async def test_item22_memory_retriever_stamps_zero_io_config_fingerprint_and_conserves_population() -> (
+    None
+):
+    """MemoryRetriever stamps retrieval_meta['config_fingerprint'], records receipts, and conserves 4 exclusion keys."""
+    rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-1",
+        context_tags=[],
+        type=MemoryType.EPISODIC_EVENT,
+        text="Redis sentinel quorum requires 3 nodes in production.",
+        confidence=0.9,
+        importance=0.8,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        timestamp=datetime.now(UTC),
+        metadata={},
+    )
+    hippocampal = MagicMock()
+    hippocampal.embeddings = MagicMock()
+    hippocampal.embeddings.model = "mock-embed-v1"
+    hippocampal.embeddings.embed = AsyncMock(
+        return_value=EmbeddingResult(
+            embedding=[0.1] * 8,
+            model="mock-embed-v1",
+            dimensions=8,
+            tokens_used=5,
+        )
+    )
+    hippocampal.search = AsyncMock(return_value=[rec])
+    hippocampal.store = MagicMock()
+    hippocampal.store.scan = AsyncMock(return_value=[rec])
+
+    neocortical = MagicMock()
+    neocortical.facts = MagicMock()
+    neocortical.facts.search_facts = AsyncMock(return_value=[])
+    neocortical.facts.get_facts_by_categories = AsyncMock(return_value=[])
+    neocortical.facts.get_facts_by_category = AsyncMock(return_value=[])
+    neocortical.get_Constraint_facts = AsyncMock(return_value=[])
+    neocortical.graph = MagicMock()
+    neocortical.personalized_pagerank = AsyncMock(return_value=[])
+
+    ledger = RecallReceiptDriftLedger()
+    retriever = MemoryRetriever(
+        hippocampal=hippocampal,
+        neocortical=neocortical,
+        llm_client=None,
+        recall_drift_ledger=ledger,
+    )
+
+    pkt1 = await retriever.retrieve("tenant-1", "Redis sentinel quorum nodes")
+    meta1 = pkt1.retrieval_meta
+    assert isinstance(meta1.get("config_fingerprint"), str)
+    assert len(meta1["config_fingerprint"]) == 16
+    assert "recall_receipt" in meta1
+    assert set(meta1["exclusion_summary"].keys()) == {
+        "candidates_considered",
+        "quarantined",
+        "injected",
+        "dropped_by_budget_or_rank",
+    }
+    assert meta1["completeness_manifest"]["population_conserved"] is True
+
+    # Simulate embedding model upgrade mid-session -> passive identity_drift detected on next recall!
+    hippocampal.embeddings.model = "nomic-embed-v2-upgraded"
+    pkt2 = await retriever.retrieve("tenant-1", "Redis sentinel quorum nodes")
+    meta2 = pkt2.retrieval_meta
+    assert meta2["config_fingerprint"] != meta1["config_fingerprint"]
+    assert meta2["recall_identity_drift"]["drift_classification"] == "identity_drift"
+    assert meta2["recall_identity_drift"]["alert_worthy"] is True

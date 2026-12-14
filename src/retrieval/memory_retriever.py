@@ -343,6 +343,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         dmn_store: Any | None = None,
         procedural_engine: Any | None = None,
         recall_floor_monitor: Any | None = None,
+        recall_drift_ledger: Any | None = None,
     ):
         self.classifier = QueryClassifier(llm_client)
         self.planner = RetrievalPlanner()
@@ -354,6 +355,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         self.dmn_store = dmn_store
         self.procedural_engine = procedural_engine
         self.recall_floor_monitor = recall_floor_monitor
+        self.recall_drift_ledger = recall_drift_ledger
         from .associative_adapter import AssociativeResidualAdapter
 
         self.associative_adapter = AssociativeResidualAdapter()
@@ -1717,6 +1719,52 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                         pathway_diagnostics=pathway_diagnostics,
                     )
                     retrieval_meta["canary_probe"] = [ev.to_dict() for ev in canary_events]
+            from .recall_receipt_drift import compute_retrieval_config_fingerprint
+
+            emb_obj = getattr(self.retriever.hippocampal, "embeddings", None)
+            raw_emb_m = getattr(emb_obj, "model", None) or getattr(emb_obj, "model_name", None)
+            emb_model_id = (
+                raw_emb_m
+                if isinstance(raw_emb_m, str) and raw_emb_m.strip()
+                else (type(emb_obj).__name__ if emb_obj is not None else "none")
+            )
+            rerank_cfg = getattr(self.reranker, "config", None)
+            raw_rec_w = getattr(rerank_cfg, "recency_weight", None)
+            raw_rel_w = getattr(rerank_cfg, "relevance_weight", None)
+            rec_w_str = (
+                f"{float(raw_rec_w):.2f}"
+                if isinstance(raw_rec_w, int | float) and not isinstance(raw_rec_w, bool)
+                else "default"
+            )
+            rel_w_str = (
+                f"{float(raw_rel_w):.2f}"
+                if isinstance(raw_rel_w, int | float) and not isinstance(raw_rel_w, bool)
+                else "default"
+            )
+            rerank_id = f"{type(self.reranker).__name__}:rec={rec_w_str}:rel={rel_w_str}"
+            cfg_fp = compute_retrieval_config_fingerprint(
+                embedding_model=emb_model_id,
+                reranker_build=rerank_id,
+                extra_context={
+                    "ce": bool(
+                        getattr(settings.features, "cross_encoder_reranking_enabled", False)
+                    ),
+                    "hyde": bool(self._hyde_generator is not None),
+                    "target_model": str(target_model or ""),
+                },
+            )
+            retrieval_meta["config_fingerprint"] = cfg_fp
+            if self.recall_drift_ledger is not None:
+                rcpt, drift_ev = self.recall_drift_ledger.record_recall(
+                    tenant_id,
+                    query=query,
+                    memory_ids=[str(m.record.id) for m in reranked if getattr(m, "record", None)],
+                    config_fingerprint=cfg_fp,
+                )
+                retrieval_meta["recall_receipt"] = rcpt.to_dict()
+                if drift_ev is not None:
+                    retrieval_meta["recall_identity_drift"] = drift_ev.to_dict()
+
             retrieval_meta["quarantine"] = {
                 "excluded_count": quarantined_count,
                 "include_pending": effective_include_pending,
