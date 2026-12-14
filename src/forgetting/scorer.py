@@ -7,6 +7,7 @@ from typing import Any
 from ..core.enums import MemoryType
 from ..core.schemas import MemoryRecord
 from ..utils.retention import frequency_score, retention
+from .reuse_horizon import ReuseHorizonEstimator
 from .rule_version_ledger import RuleStamp, RuleVersionLedger
 
 
@@ -53,6 +54,7 @@ class RelevanceScore:
     rule_id: str = "relevance_scorer"
     rule_version: str = "v3.4"
     scorer_config_hash: str = ""
+    pinned_by_reuse_horizon: bool = False
 
 
 @dataclass
@@ -97,10 +99,12 @@ class RelevanceScorer:
         config: ScorerConfig | None = None,
         *,
         rule_ledger: RuleVersionLedger | None = None,
+        reuse_horizon_estimator: ReuseHorizonEstimator | None = None,
     ) -> None:
         self.config = config or ScorerConfig()
         self.config.weights.validate()
         self.rule_ledger = rule_ledger
+        self.reuse_horizon_estimator = reuse_horizon_estimator
 
     @property
     def rule_stamp(self) -> RuleStamp:
@@ -196,6 +200,13 @@ class RelevanceScorer:
             },
         )
 
+        pinned_by_horizon = False
+        if self.reuse_horizon_estimator is not None:
+            pin_dec = self.reuse_horizon_estimator.evaluate_pin(record, now=now)
+            if pin_dec.should_pin:
+                suggested = "keep"
+                pinned_by_horizon = True
+
         stamp = self.rule_stamp
         result = RelevanceScore(
             memory_id=str(record.id),
@@ -211,6 +222,7 @@ class RelevanceScorer:
             rule_id=stamp.rule_id,
             rule_version=stamp.rule_version,
             scorer_config_hash=stamp.scorer_config_hash,
+            pinned_by_reuse_horizon=pinned_by_horizon,
         )
         if self.rule_ledger is not None:
             self.rule_ledger.record_grade(
@@ -236,8 +248,12 @@ class RelevanceScorer:
         self,
         records: list[MemoryRecord],
         dependency_counts: dict[str, int] | None = None,
+        *,
+        observe_reuse_horizons: bool = True,
     ) -> list[RelevanceScore]:
         """Score multiple records."""
+        if observe_reuse_horizons and self.reuse_horizon_estimator is not None:
+            self.reuse_horizon_estimator.observe_sweep_records(records)
         dep_counts = dependency_counts or {}
         return [self.score(r, dep_counts.get(str(r.id), 0)) for r in records]
 

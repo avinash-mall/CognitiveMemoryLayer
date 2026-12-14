@@ -29,6 +29,14 @@ from .regrowth_ledger import (
     WriteRegrowthLedger,
     compute_content_digest,
 )
+from .reuse_horizon import (
+    ArchivePageFaultEvent,
+    MemoryReuseHorizonStats,
+    ReuseHorizonEstimator,
+    ReuseHorizonPinDecision,
+    WasteDecompositionReport,
+    resolve_memory_class,
+)
 from .rule_version_ledger import (
     CrossRuleComparisonSummary,
     CrossRuleVersionMismatchError,
@@ -50,6 +58,7 @@ from .worker import ForgettingReport, ForgettingWorker
 
 __all__ = [
     "SUPPORTED_FALSIFIER_OPERATORS",
+    "ArchivePageFaultEvent",
     "CrossRuleComparisonSummary",
     "CrossRuleVersionMismatchError",
     "DedupWindowRecord",
@@ -63,18 +72,22 @@ __all__ = [
     "InvalidationFenceRefusalError",
     "LateReplayBlockEvent",
     "LateReplayGuardVerdict",
+    "MemoryReuseHorizonStats",
     "PromotionCandidateVerdict",
     "PruneFalsificationReport",
     "PrunePolicyFalsificationLedger",
     "PrunedTombstoneSketch",
     "RegradeCohortReport",
     "RegrowthCheckVerdict",
+    "ReuseHorizonEstimator",
+    "ReuseHorizonPinDecision",
     "RuleStamp",
     "RuleVersionLedger",
     "StructuredFalsifier",
     "TombstoneLateReplayGuard",
     "TombstoneNearHitEvent",
     "TombstoneWatermark",
+    "WasteDecompositionReport",
     "WriteLedgerEntry",
     "WriteRegrowthLedger",
     "build_embedding_sketch",
@@ -85,4 +98,5 @@ __all__ = [
     "evaluate_metadata_falsifier",
     "evaluate_structured_falsifier",
     "extract_generation_tags",
+    "resolve_memory_class",
 ]

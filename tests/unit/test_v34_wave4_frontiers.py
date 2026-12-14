@@ -24,6 +24,7 @@ from src.core.schemas import MemoryRecord, Provenance
 from src.forgetting import (
     CrossRuleVersionMismatchError,
     PrunePolicyFalsificationLedger,
+    ReuseHorizonEstimator,
     RuleVersionLedger,
     build_embedding_sketch,
     build_token_shingle_sketch,
@@ -936,3 +937,177 @@ def test_item38_evaluate_compaction_fidelity_hook_preserves_caring_subject() -> 
         check_caring_subject=False,
     )
     assert res_disabled["loss_profile"]["caring_subject_dropped"] is False
+
+
+# ---------------------------------------------------------------------------
+# Item 39: reuse-horizon-eviction-triggers-paging-and
+# ---------------------------------------------------------------------------
+
+
+def test_item39_per_class_p50_p90_estimation_and_cross_session_pinning() -> None:
+    """Items inside their measured class reuse horizon remain pinned across session boundaries."""
+    t0 = datetime(2026, 7, 10, 12, 0, 0, tzinfo=UTC)
+    est = ReuseHorizonEstimator(pin_quantile="p90", min_samples_for_estimate=2)
+
+    # tool_schema class reused every 2..7 days across short sessions
+    for days in (2.0, 3.0, 5.0, 7.0):
+        est.record_inter_access_interval("tool_schema", days * 86400.0)
+    # task_state reused within 5..15 minutes
+    for mins in (5.0, 10.0, 15.0):
+        est.record_inter_access_interval("task_state", mins * 60.0)
+
+    schema_stats = est.estimate_horizon("tool_schema")
+    assert schema_stats is not None
+    assert schema_stats.p50_seconds == pytest.approx(4.0 * 86400.0)
+    assert schema_stats.p90_seconds > 5.0 * 86400.0
+
+    # Tool schema from an ended session ("sess-old"), idle 4 days -> still inside p90!
+    schema_rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-rh",
+        source_session_id="sess-old",
+        type=MemoryType.EPISODIC_EVENT,
+        text="JSON schema for internal billing reconciliation RPC",
+        timestamp=t0 - timedelta(days=10),
+        last_accessed_at=t0 - timedelta(days=4),
+        metadata={"memory_class": "tool_schema"},
+        provenance=Provenance(source=MemorySource.TOOL_RESULT),
+    )
+    pin_schema = est.evaluate_pin(schema_rec, now=t0, current_session_id="sess-new")
+    assert pin_schema.pinned_inside_horizon is True
+    assert pin_schema.cross_session_protected is True
+    assert pin_schema.should_pin is True
+
+    # Ephemeral task_state idle 2 hours -> well past 15m p90 reuse horizon -> evictable
+    task_rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-rh",
+        source_session_id="sess-new",
+        type=MemoryType.TASK_STATE,
+        text="Scratch loop index i=14",
+        timestamp=t0 - timedelta(hours=2),
+        provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+    )
+    pin_task = est.evaluate_pin(task_rec, now=t0, current_session_id="sess-new")
+    assert pin_task.pinned_inside_horizon is False
+    assert pin_task.should_pin is False
+    assert pin_task.pin_reason == "past_reuse_horizon"
+
+
+def test_item39_archive_page_fault_restoration_and_working_set_pinning() -> None:
+    """Archive page faults detect missed pins, widen class horizons, and working-set pin items."""
+    t0 = datetime(2026, 7, 10, 12, 0, 0, tzinfo=UTC)
+    est = ReuseHorizonEstimator()
+    est.record_inter_access_interval("episodic_event", 3600.0)
+    est.record_inter_access_interval("episodic_event", 7200.0)
+
+    rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-pf",
+        type=MemoryType.EPISODIC_EVENT,
+        text="Rarely accessed deploy key fingerprint",
+        timestamp=t0 - timedelta(hours=20),
+        last_accessed_at=t0 - timedelta(hours=10),
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+
+    # Fault occurs 1800s after eviction (inside 7200s p90) -> missed pin!
+    fault = est.record_page_fault(
+        "tenant-pf",
+        str(rec.id),
+        "episodic_event",
+        evicted_at=t0 - timedelta(seconds=1800),
+        fault_at=t0,
+        restored_verbatim=True,
+    )
+    assert fault.was_missed_pin is True
+    assert est.missed_pin_count == 1
+
+    # Even though rec's last_accessed is 10h ago (> p90), fault history working-set pins it
+    dec = est.evaluate_pin(rec, now=t0)
+    assert dec.fault_history_pinned is True
+    assert dec.should_pin is True
+    assert dec.pin_reason == "fault_history_working_set"
+
+
+def test_item39_offline_sweep_observation_waste_decomposition_and_validation() -> None:
+    """observe_sweep_records learns intervals offline and decompose_waste separates mismatch vs waste."""
+    with pytest.raises(ValueError, match="pin_quantile"):
+        ReuseHorizonEstimator(pin_quantile="p99")
+    with pytest.raises(ValueError, match="ewma_alpha"):
+        ReuseHorizonEstimator(ewma_alpha=0.0)
+
+    t0 = datetime(2026, 7, 10, 12, 0, 0, tzinfo=UTC)
+    est = ReuseHorizonEstimator()
+
+    r1 = MemoryRecord(
+        id=uuid4(),
+        tenant_id="t-w",
+        type=MemoryType.HYPOTHESIS,
+        text="Hypothesis A",
+        timestamp=t0 - timedelta(hours=6),
+        metadata={
+            "access_timestamps": [
+                (t0 - timedelta(hours=6)).isoformat(),
+                (t0 - timedelta(hours=4)).isoformat(),
+                (t0 - timedelta(hours=2)).isoformat(),
+            ]
+        },
+        last_accessed_at=t0 - timedelta(hours=1),
+        provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+    )
+    r2 = MemoryRecord(
+        id=uuid4(),
+        tenant_id="t-w",
+        type=MemoryType.HYPOTHESIS,
+        text="Stale abandoned hypothesis B",
+        timestamp=t0 - timedelta(hours=30),
+        last_accessed_at=t0 - timedelta(hours=25),
+        access_count=1,
+        provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+    )
+
+    observed = est.observe_sweep_records([r1, r2])
+    assert observed == 3
+
+    report = est.decompose_waste([r1, r2], now=t0)
+    assert report.total_evaluated == 2
+    assert report.pinned_inside_horizon_count == 1
+    assert report.true_structural_waste_count == 1
+    assert report.horizon_mismatch_fraction == pytest.approx(0.5)
+    assert report.true_structural_waste_fraction == pytest.approx(0.5)
+
+
+def test_item39_relevance_scorer_pins_low_score_items_inside_reuse_horizon() -> None:
+    """RelevanceScorer overrides low-frequency decay/delete to 'keep' when inside reuse horizon."""
+    now = datetime.now(UTC)
+    est = ReuseHorizonEstimator()
+    # Episodic class has a 60-day reuse horizon (e.g. monthly ops review)
+    est.record_inter_access_interval("episodic_event", 45.0 * 86400.0)
+    est.record_inter_access_interval("episodic_event", 60.0 * 86400.0)
+
+    low_rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-s",
+        type=MemoryType.EPISODIC_EVENT,
+        text="Monthly capacity planning baseline snapshot",
+        importance=0.15,
+        confidence=0.35,
+        access_count=0,
+        decay_rate=0.25,
+        timestamp=now - timedelta(days=25),
+        provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+    )
+
+    baseline_scorer = RelevanceScorer(config=ScorerConfig(keep_threshold=0.75))
+    unpinned_score = baseline_scorer.score(low_rec)
+    assert unpinned_score.suggested_action != "keep"
+    assert unpinned_score.pinned_by_reuse_horizon is False
+
+    horizon_scorer = RelevanceScorer(
+        config=ScorerConfig(keep_threshold=0.75),
+        reuse_horizon_estimator=est,
+    )
+    pinned_score = horizon_scorer.score(low_rec)
+    assert pinned_score.suggested_action == "keep"
+    assert pinned_score.pinned_by_reuse_horizon is True
