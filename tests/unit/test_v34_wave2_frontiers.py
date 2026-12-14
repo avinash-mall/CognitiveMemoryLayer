@@ -13,17 +13,21 @@ from cml.storage.sqlite_store import SQLiteMemoryStore
 from src.consolidation import (
     CANONICAL_STAGE_ORDER,
     LinkProvenanceChain,
+    ScopedAggregateFact,
     StageLink,
     compute_stage_payload_hash,
+    evaluate_aggregate_scope_match,
+    verify_compaction_aggregate_preservation,
 )
 from src.consolidation.epistemic_fidelity import evaluate_compaction_fidelity
 from src.core.enums import MemorySource, MemoryType
-from src.core.schemas import MemoryRecord, Provenance
+from src.core.schemas import MemoryRecord, Provenance, RetrievedMemory
 from src.forgetting import (
     InvalidationFence,
     InvalidationFenceRefusalError,
 )
 from src.memory.orchestrator import MemoryOrchestrator
+from src.retrieval.packet_builder import MemoryPacketBuilder, get_serve_status_marker
 
 # ---------------------------------------------------------------------------
 # Item 12: link-level-provenance-per-stage-authorship-with
@@ -348,3 +352,137 @@ async def test_item13_orchestrator_forget_bumps_fence_and_blocks_stale_inflight_
     assert write_res["status"] == "refused_by_invalidation_fence"
     assert write_res["chunks_created"] == 0
     assert write_res["eval_outcome"] == "skipped"
+
+
+# ---------------------------------------------------------------------------
+# Item 14: scope-bound-aggregate-encoding-bind-the-cohort
+# ---------------------------------------------------------------------------
+
+
+def test_item14_scoped_aggregate_fact_roundtrip_and_matching_cohort_passes() -> None:
+    """ScopedAggregateFact binds cohort_filter, namespace, activation_scope, sample_size."""
+    agg = ScopedAggregateFact(
+        metric_name="weight_loss_pct",
+        numeric_value=29.0,
+        unit="%",
+        cohort_filter="obesity without T2D",
+        namespace="clinical_trials",
+        activation_scope="cohort_only",
+        sample_size=312,
+    )
+    meta = agg.to_metadata()
+    restored = ScopedAggregateFact.from_metadata(meta)
+    assert restored is not None
+    assert restored.cohort_filter == "obesity without T2D"
+    assert restored.sample_size == 312
+    assert "cohort:obesity without t2d" in agg.to_context_tags()
+    assert "sample_size:312" in agg.to_context_tags()
+
+    verdict = evaluate_aggregate_scope_match(
+        meta,
+        query="What was weight loss for obesity without T2D?",
+        query_cohort="obesity without T2D",
+        query_namespace="clinical_trials",
+    )
+    assert verdict.matched is True
+    assert verdict.status == "scope_matched"
+
+
+def test_item14_wider_or_opposite_polarity_cohort_flags_aggregate_scope_mismatch() -> None:
+    """Querying a WITHOUT-T2D aggregate from WITH-T2D, universal, or another namespace mismatches."""
+    agg = ScopedAggregateFact(
+        metric_name="weight_loss_pct",
+        numeric_value=29.0,
+        cohort_filter="obesity without T2D",
+        namespace="trial_phase3",
+        activation_scope="cohort_only",
+        sample_size=312,
+    )
+    meta = agg.to_metadata()
+
+    # Polarity flip: "with T2D" must never inherit the "without T2D" 29% number
+    v_flip = evaluate_aggregate_scope_match(
+        meta,
+        query="What was average weight loss in participants with T2D?",
+    )
+    assert v_flip.matched is False
+    assert v_flip.status == "aggregate_scope_mismatch"
+
+    # Universal population widening
+    v_wide = evaluate_aggregate_scope_match(
+        meta,
+        query="What is the overall weight loss across all patients?",
+    )
+    assert v_wide.matched is False
+    assert v_wide.status == "aggregate_scope_mismatch"
+
+    # Namespace boundary mismatch
+    v_ns = evaluate_aggregate_scope_match(
+        meta,
+        query_cohort="obesity without T2D",
+        query_namespace="real_world_postmarket",
+    )
+    assert v_ns.matched is False
+    assert v_ns.status == "aggregate_scope_mismatch"
+
+
+def test_item14_compaction_dropping_cohort_predicate_quarantined_as_scope_orphan() -> None:
+    """Dropping cohort_filter while keeping the aggregate number raises scope_orphan."""
+    agg = ScopedAggregateFact(
+        metric_name="weight_loss_pct",
+        numeric_value=29.0,
+        cohort_filter="obesity without T2D",
+        sample_size=312,
+    )
+
+    dropped = verify_compaction_aggregate_preservation(
+        [agg],
+        compacted_text="Retatrutide averaged 29% weight loss.",
+        compacted_metadata={},
+    )
+    assert dropped["status"] == "scope_orphan"
+    assert dropped["quarantine_required"] is True
+    assert "obesity without T2D" in dropped["orphaned_cohorts"]
+
+    preserved = verify_compaction_aggregate_preservation(
+        [agg],
+        compacted_text="Retatrutide averaged 29% weight loss.",
+        compacted_metadata=agg.to_metadata(),
+    )
+    assert preserved["status"] == "intact"
+    assert preserved["quarantine_required"] is False
+
+
+def test_item14_packet_builder_renders_scope_mismatch_marker_and_blocks_extrapolation() -> None:
+    """MemoryPacketBuilder flags aggregate_scope_mismatch and emits inline extrapolation block marker."""
+    agg = ScopedAggregateFact(
+        metric_name="weight_loss_pct",
+        numeric_value=29.0,
+        cohort_filter="obesity without T2D",
+        namespace="phase3",
+        activation_scope="cohort_only",
+        sample_size=312,
+    )
+    rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-1",
+        context_tags=agg.to_context_tags(),
+        type=MemoryType.SEMANTIC_FACT,
+        text="Retatrutide averaged 29% weight loss",
+        confidence=0.92,
+        importance=0.8,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        timestamp=datetime.now(UTC),
+        metadata=agg.to_metadata(),
+    )
+    retrieved = RetrievedMemory(record=rec, relevance_score=0.9, retrieval_source="facts")
+
+    builder = MemoryPacketBuilder()
+    packet = builder.build(
+        [retrieved],
+        query="What is the overall weight loss across all patients?",
+    )
+    assert get_serve_status_marker(packet.facts[0]) == "aggregate_scope_mismatch"
+    llm_ctx = builder.to_llm_context(packet, max_tokens=1500)
+    assert "[scope-mismatch — cohort extrapolation blocked]" in llm_ctx
+    assert any("aggregate_scope_mismatch" in w for w in packet.warnings)

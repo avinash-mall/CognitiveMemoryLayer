@@ -2,6 +2,7 @@
 
 __all__ = [
     "CANONICAL_STAGE_ORDER",
+    "AggregateScopeVerdict",
     "BudgetedVerificationScheduler",
     "CausalAnchorRecord",
     "CausalAnchorStore",
@@ -15,6 +16,7 @@ __all__ = [
     "FreshnessScopedQualifier",
     "LinkDisagreement",
     "LinkProvenanceChain",
+    "ScopedAggregateFact",
     "StageLink",
     "StaleGenerationReceipt",
     "StalenessReceipt",
@@ -22,8 +24,10 @@ __all__ = [
     "VerificationReceipt",
     "VerificationSchedulePlan",
     "compute_stage_payload_hash",
+    "evaluate_aggregate_scope_match",
     "extract_causal_anchor",
     "extract_resume_tokens",
+    "verify_compaction_aggregate_preservation",
 ]
 
 
@@ -133,5 +137,24 @@ def __getattr__(name: str):
             "LinkProvenanceChain": LinkProvenanceChain,
             "StageLink": StageLink,
             "compute_stage_payload_hash": compute_stage_payload_hash,
+        }[name]
+    if name in {
+        "AggregateScopeVerdict",
+        "ScopedAggregateFact",
+        "evaluate_aggregate_scope_match",
+        "verify_compaction_aggregate_preservation",
+    }:
+        from .scoped_aggregates import (
+            AggregateScopeVerdict,
+            ScopedAggregateFact,
+            evaluate_aggregate_scope_match,
+            verify_compaction_aggregate_preservation,
+        )
+
+        return {
+            "AggregateScopeVerdict": AggregateScopeVerdict,
+            "ScopedAggregateFact": ScopedAggregateFact,
+            "evaluate_aggregate_scope_match": evaluate_aggregate_scope_match,
+            "verify_compaction_aggregate_preservation": verify_compaction_aggregate_preservation,
         }[name]
     raise AttributeError(name)

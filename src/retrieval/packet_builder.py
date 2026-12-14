@@ -139,6 +139,23 @@ def get_serve_status_marker(mem: RetrievedMemory) -> str:
             return cs_state
     if meta.get("negative_scope_status") == "unscoped_negative":
         return "unscoped_negative"
+    if (
+        "scoped_aggregate" in meta
+        or "aggregate_scope_status" in meta
+        or meta.get("aggregate_scope_mismatch") is True
+        or meta.get("is_numeric_aggregate") is True
+    ):
+        from ..consolidation.scoped_aggregates import evaluate_aggregate_scope_match
+
+        agg_verdict = evaluate_aggregate_scope_match(
+            meta,
+            query=str(meta.get("_active_query") or ""),
+            query_cohort=meta.get("_query_cohort"),
+            query_namespace=meta.get("_query_namespace"),
+            query_activation_scope=meta.get("_query_activation_scope"),
+        )
+        if agg_verdict.status in {"aggregate_scope_mismatch", "scope_orphan"}:
+            return agg_verdict.status
     if meta.get("cost_stripped") is True:
         return "cost_stripped_advisory"
     if "verification_pin" in meta:
@@ -993,6 +1010,27 @@ class MemoryPacketBuilder:
         structured_conflicts: list[dict[str, Any]] = [
             {"type": "packet_conflict", "detail": c_msg} for c_msg in conflicts
         ]
+        for mem in memories:
+            m_meta = getattr(mem.record, "metadata", None)
+            if isinstance(m_meta, dict) and (
+                "scoped_aggregate" in m_meta
+                or "aggregate_scope_status" in m_meta
+                or m_meta.get("is_numeric_aggregate") is True
+            ):
+                from ..consolidation.scoped_aggregates import evaluate_aggregate_scope_match
+
+                agg_verdict = evaluate_aggregate_scope_match(m_meta, query=query)
+                if agg_verdict.status in {"aggregate_scope_mismatch", "scope_orphan"}:
+                    patched_meta = dict(m_meta)
+                    patched_meta["aggregate_scope_status"] = agg_verdict.status
+                    mem.record.metadata = patched_meta
+                    warn_msg = (
+                        f"Scope-Bound Aggregate Alert ({agg_verdict.status}): "
+                        f"cohort={agg_verdict.bound_cohort or 'missing'} ({agg_verdict.reason})"
+                    )
+                    if warn_msg not in packet.warnings:
+                        packet.warnings.append(warn_msg)
+                    structured_conflicts.append({"type": "scope_widening", "detail": warn_msg})
         rm_warnings_logged: list[str] = []
 
         # CA1 Comparator & Orbitofrontal Reality Monitoring: use LLM_INTERNAL grounding
@@ -1307,6 +1345,10 @@ class MemoryPacketBuilder:
             return " [expired-intention — unexecuted]"
         if marker == "unscoped_negative":
             return " [unscoped-negative — search radius unknown]"
+        if marker == "aggregate_scope_mismatch":
+            return " [scope-mismatch — cohort extrapolation blocked]"
+        if marker == "scope_orphan":
+            return " [scope-orphan — missing cohort predicate]"
         if marker == "cost_stripped_advisory":
             return " [cost-stripped — verify incident source]"
         if marker == "shallow_verified":
