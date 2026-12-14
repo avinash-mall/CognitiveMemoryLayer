@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -23,7 +25,11 @@ from src.consolidation import (
 )
 from src.core.enums import MemorySource, MemoryType
 from src.core.schemas import MemoryRecord, Provenance, RetrievedMemory
-from src.forgetting import TombstoneLateReplayGuard
+from src.forgetting import (
+    StructuredFalsifier,
+    TombstoneLateReplayGuard,
+    evaluate_structured_falsifier,
+)
 from src.intrinsic import TieredIntrinsicStore
 from src.memory.hippocampal.write_gate import WriteDecision, WriteGate
 from src.memory.working.models import ChunkType, SemanticChunk
@@ -1111,3 +1117,143 @@ def test_item29_pointer_provenance_annotation_distinguishes_unverified_confirmed
     assert suspect_ann.retrieval_state == STATE_INDEX_SUSPECT
     assert suspect_ann.index_verified_at == t_audit
     assert suspect_ann.confidence_multiplier == 0.55
+
+
+# ---------------------------------------------------------------------------
+# Item 30: executable-falsifiers-negative-records-carry-ttl-d
+# ---------------------------------------------------------------------------
+
+
+def test_item30_declarative_falsifier_overturns_negative_record_on_live_state_match() -> None:
+    """Declarative structured falsifier evaluates nested live state with zero eval/exec."""
+    src_path = Path(__file__).resolve().parents[2] / "src/forgetting/structured_falsifiers.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    called_names = {
+        node.func.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "eval" not in called_names
+    assert "exec" not in called_names
+
+    with pytest.raises(ValueError, match="Unsupported StructuredFalsifier.operator"):
+        StructuredFalsifier(field="x", operator="lambda_eval", threshold_value=1)
+
+    t0 = datetime(2026, 6, 5, 9, 0, 0, tzinfo=UTC)
+    falsifier = StructuredFalsifier(
+        field="vendor.reply_count",
+        operator=">",
+        threshold_value=0,
+        stale_after=t0 + timedelta(hours=4),
+        falsifier_written_at=t0,
+        observation_at=t0 + timedelta(minutes=30),
+        then_framing="then, vendor support inbox had zero replies",
+    )
+
+    standing = evaluate_structured_falsifier(
+        falsifier,
+        {"vendor": {"reply_count": 0}},
+        now=t0 + timedelta(hours=1),
+    )
+    assert standing.status == "active_standing"
+    assert standing.falsified is False
+    assert standing.demoted_to_hypothesis is False
+
+    overturned = evaluate_structured_falsifier(
+        falsifier,
+        {"vendor": {"reply_count": 2}},
+        now=t0 + timedelta(hours=1),
+    )
+    assert overturned.status == "falsified_overturned"
+    assert overturned.falsified is True
+    assert overturned.demoted_to_hypothesis is True
+    assert overturned.observed_value == 2
+
+
+def test_item30_post_hoc_falsifier_written_after_observation_flagged_confirmation_not_check() -> (
+    None
+):
+    """Falsifier written after observation_at is flagged as confirmation_not_check."""
+    t_obs = datetime(2026, 6, 5, 10, 0, 0, tzinfo=UTC)
+    t_written_late = t_obs + timedelta(minutes=15)
+    post_hoc = StructuredFalsifier(
+        field="latency_ms",
+        operator=">",
+        threshold_value=250,
+        falsifier_written_at=t_written_late,
+        observation_at=t_obs,
+    )
+
+    verdict = evaluate_structured_falsifier(
+        post_hoc,
+        {"latency_ms": 100},
+        now=t_written_late + timedelta(minutes=5),
+    )
+    assert verdict.status == "confirmation_not_check"
+    assert verdict.post_hoc_rationalization is True
+    assert verdict.demoted_to_hypothesis is True
+
+
+def test_item30_hard_ttl_expiry_ignores_context_looks_unchanged_deferral() -> None:
+    """Hard stale_after TTL cannot be deferred by context_looks_unchanged heuristics."""
+    t0 = datetime(2026, 6, 5, 11, 0, 0, tzinfo=UTC)
+    falsifier = StructuredFalsifier(
+        field="match_found",
+        operator="==",
+        threshold_value=True,
+        stale_after=t0 + timedelta(hours=2),
+        falsifier_written_at=t0,
+        last_verified_cycle="cycle-10",
+    )
+
+    expired = evaluate_structured_falsifier(
+        falsifier,
+        {"match_found": False},
+        now=t0 + timedelta(hours=3),
+        current_cycle="cycle-11",
+        context_looks_unchanged=True,
+    )
+    assert expired.status == "stale_hypothesis_recheck_required"
+    assert expired.expired is True
+    assert expired.demoted_to_hypothesis is True
+
+    same_cycle = evaluate_structured_falsifier(
+        falsifier,
+        {"match_found": False},
+        now=t0 + timedelta(hours=3),
+        current_cycle="cycle-10",
+    )
+    assert same_cycle.status == "active_standing"
+
+
+def test_item30_packet_builder_evaluates_structured_falsifier_passively_at_recall() -> None:
+    """MemoryPacketBuilder evaluates structured_falsifier metadata and demotes overturned negatives."""
+    t0 = datetime(2026, 6, 5, 12, 0, 0, tzinfo=UTC)
+    neg_rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-30",
+        context_tags=[],
+        type=MemoryType.EPISODIC_EVENT,
+        text="No customer migration reply received yet.",
+        confidence=0.90,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        metadata={
+            "structured_falsifier": {
+                "field": "inbox.migration_replies",
+                "operator": ">=",
+                "threshold_value": 1,
+                "falsifier_written_at": t0.isoformat(),
+                "stale_after": (t0 + timedelta(days=7)).isoformat(),
+            }
+        },
+    )
+    packet = MemoryPacketBuilder().build(
+        [RetrievedMemory(record=neg_rec, relevance_score=0.92, retrieval_source="episodic")],
+        query="did customer reply to migration?",
+        live_state={"inbox": {"migration_replies": 3}},
+    )
+    served = packet.all_memories[0].record
+    assert served.metadata["serve_status_marker"] == "falsified_overturned"
+    assert served.metadata["falsifier_verdict"]["falsified"] is True
+    assert any("Falsifier [falsified_overturned]" in q for q in packet.open_questions)
+    assert (packet.retrieval_meta or {})["provenance_trust"]["packet_trust_floor"] == "advisory"

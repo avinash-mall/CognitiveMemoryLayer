@@ -20,10 +20,19 @@ from .regrowth_ledger import (
     WriteRegrowthLedger,
     compute_content_digest,
 )
+from .structured_falsifiers import (
+    SUPPORTED_FALSIFIER_OPERATORS,
+    FalsifierEvaluationVerdict,
+    StructuredFalsifier,
+    evaluate_metadata_falsifier,
+    evaluate_structured_falsifier,
+)
 from .worker import ForgettingReport, ForgettingWorker
 
 __all__ = [
+    "SUPPORTED_FALSIFIER_OPERATORS",
     "DedupWindowRecord",
+    "FalsifierEvaluationVerdict",
     "ForgettingReport",
     "ForgettingWorker",
     "GovernanceAttestation",
@@ -33,10 +42,13 @@ __all__ = [
     "LateReplayBlockEvent",
     "LateReplayGuardVerdict",
     "RegrowthCheckVerdict",
+    "StructuredFalsifier",
     "TombstoneLateReplayGuard",
     "TombstoneWatermark",
     "WriteLedgerEntry",
     "WriteRegrowthLedger",
     "compute_content_digest",
+    "evaluate_metadata_falsifier",
+    "evaluate_structured_falsifier",
     "extract_generation_tags",
 ]

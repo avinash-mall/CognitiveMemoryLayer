@@ -139,6 +139,20 @@ def get_serve_status_marker(mem: RetrievedMemory) -> str:
             return cs_state
     if meta.get("negative_scope_status") == "unscoped_negative":
         return "unscoped_negative"
+    if "structured_falsifier" in meta or "falsifier_predicate" in meta:
+        from ..forgetting.structured_falsifiers import evaluate_metadata_falsifier
+
+        falsifier_verdict = evaluate_metadata_falsifier(
+            meta,
+            live_state=meta.get("_live_state"),
+        )
+        if falsifier_verdict is not None and falsifier_verdict.status in {
+            "falsified_overturned",
+            "stale_hypothesis_recheck_required",
+            "confirmation_not_check",
+            "invalid_predicate",
+        }:
+            return falsifier_verdict.status
     if (
         "scoped_aggregate" in meta
         or "aggregate_scope_status" in meta
@@ -910,6 +924,8 @@ class MemoryPacketBuilder:
         include_provenance: bool = True,
         llm_grounding: dict | None = None,
         include_pending: bool = False,
+        *,
+        live_state: dict[str, Any] | None = None,
     ) -> MemoryPacket:
         """Build a memory packet from retrieved memories."""
         _ = include_provenance
@@ -923,11 +939,26 @@ class MemoryPacketBuilder:
                     active_memories.append(mem)
             memories = active_memories
         memories = _resolve_in_batch_supersession(memories)
+        falsifier_alerts: list[str] = []
         for mem in memories:
             rec = getattr(mem, "record", None)
             if rec is not None:
                 meta_copy = dict(getattr(rec, "metadata", None) or {})
+                if "structured_falsifier" in meta_copy or "falsifier_predicate" in meta_copy:
+                    from ..forgetting.structured_falsifiers import evaluate_metadata_falsifier
+
+                    f_verdict = evaluate_metadata_falsifier(meta_copy, live_state=live_state)
+                    if f_verdict is not None:
+                        meta_copy["falsifier_verdict"] = f_verdict.to_dict()
+                        if live_state is not None:
+                            meta_copy["_live_state"] = live_state
+                        if f_verdict.demoted_to_hypothesis:
+                            falsifier_alerts.append(
+                                f"Falsifier [{f_verdict.status}] on '{rec.text[:80]}': {f_verdict.reason}"
+                            )
+                rec.metadata = meta_copy
                 marker = get_serve_status_marker(mem)
+                meta_copy.pop("_live_state", None)
                 meta_copy["serve_status_marker"] = marker
                 if (
                     marker in {"stale_while_revalidate", "unresolved_evidence", "not_yet_valid"}
@@ -1152,6 +1183,9 @@ class MemoryPacketBuilder:
                 packet.open_questions.append(
                     f"Uncertain: {mem.record.text} (confidence: {mem.record.confidence:.2f})"
                 )
+        for alert in falsifier_alerts:
+            if alert not in packet.open_questions:
+                packet.open_questions.append(alert)
         final_meta = dict(packet.retrieval_meta or {})
         final_meta["typed_constraints"] = extract_typed_constraints(packet)
         if precedence_drift_items:

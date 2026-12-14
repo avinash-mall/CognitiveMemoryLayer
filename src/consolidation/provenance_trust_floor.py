@@ -282,6 +282,10 @@ def mint_fetch_provenance(
         "echo_verified",
         "unanchored_verified",
         "provenance_discounted",
+        "falsified_overturned",
+        "stale_hypothesis_recheck_required",
+        "confirmation_not_check",
+        "invalid_predicate",
     }:
         tier = TrustTier.ADVISORY
     elif raw_declared_tier:
