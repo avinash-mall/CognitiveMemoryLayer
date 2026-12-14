@@ -9,6 +9,14 @@ from .clock_provenance import (
     classify_absence_semantics,
     compute_scoped_interval,
 )
+from .identity_drift import (
+    CanonicalContextFingerprint,
+    CanonicalizationOutcome,
+    IdentityDriftAlert,
+    IdentityDriftTracker,
+    compute_claim_digest,
+    normalize_claim_surface,
+)
 from .revision_pointers import (
     RevisionResolutionResult,
     SourceRevisionRegistry,
@@ -18,8 +26,12 @@ from .revision_pointers import (
 )
 
 __all__ = [
+    "CanonicalContextFingerprint",
+    "CanonicalizationOutcome",
     "ClockAnchor",
     "ClockTier",
+    "IdentityDriftAlert",
+    "IdentityDriftTracker",
     "RevisionResolutionResult",
     "ScopeViolationRecord",
     "ScopedIntervalResult",
@@ -28,6 +40,8 @@ __all__ = [
     "audit_clock_anchors",
     "check_dual_surface_reachability",
     "classify_absence_semantics",
+    "compute_claim_digest",
     "compute_revision_hash",
     "compute_scoped_interval",
+    "normalize_claim_surface",
 ]

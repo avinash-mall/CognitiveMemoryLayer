@@ -48,6 +48,10 @@ from src.intrinsic import (
     FalsificationProbeSpec,
     GuardCheckTelemetry,
 )
+from src.memory.hippocampal import (
+    CanonicalContextFingerprint,
+    IdentityDriftTracker,
+)
 from src.memory.orchestrator import MemoryOrchestrator
 from src.retrieval.packet_builder import MemoryPacketBuilder, get_serve_status_marker
 
@@ -1075,3 +1079,143 @@ def test_item19_evidence_age_expiry_schedules_rebreak_when_red_flip_ages_out() -
     assert aged.alert_code == "rebreak_overdue"
     assert aged.effective_authority == "demoted_advisory"
     assert "write_gate_novelty" in telemetry.due_for_rebreak(now=t0 + timedelta(seconds=900))
+
+
+# ---------------------------------------------------------------------------
+# Item 20: identity-drift-telemetry-alert-when-the-same-claim
+# ---------------------------------------------------------------------------
+
+
+def test_item20_within_fingerprint_surface_noise_absorbed_without_false_alarm() -> None:
+    """Identical normalized claim under same context fingerprint classifies as routine variance."""
+    tracker = IdentityDriftTracker()
+    fp = CanonicalContextFingerprint(
+        embedding_model="nomic-embed-text-v2-moe",
+        extractor_version="unified-3.4",
+        canonicalizer_version="canon-1.0",
+    )
+    first = tracker.observe_canonicalization(
+        "tenant-1",
+        claim_text="Primary database resides in us-east-1.",
+        canonical_key="infra:database:primary_region",
+        fingerprint=fp,
+    )
+    assert first.classification == "initial_registration"
+    assert first.alert is None
+    assert first.stamped_metadata["identity_context_fingerprint"]["embedding_model"] == (
+        "nomic-embed-text-v2-moe"
+    )
+
+    second = tracker.observe_canonicalization(
+        "tenant-1",
+        claim_text="  primary DATABASE resides in US-EAST-1! ",
+        canonical_key="infra:database:primary_region",
+        fingerprint=fp,
+    )
+    assert second.classification == "within_fingerprint_variance"
+    assert second.alert is None
+    assert tracker.alerts() == []
+
+
+def test_item20_divergent_canonical_key_across_fingerprint_shift_emits_alert_and_forks() -> None:
+    """Same normalized claim canonicalizing to a new key after model/extractor upgrade raises alert."""
+    tracker = IdentityDriftTracker()
+    fp_v1 = CanonicalContextFingerprint(
+        embedding_model="nomic-embed-v1",
+        extractor_version="ext-1.0",
+        canonicalizer_version="canon-1.0",
+    )
+    fp_v2 = CanonicalContextFingerprint(
+        embedding_model="nomic-embed-v2-moe",
+        extractor_version="ext-2.0",
+        canonicalizer_version="canon-1.1",
+    )
+
+    tracker.observe_canonicalization(
+        "tenant-1",
+        claim_text="User prefers PostgreSQL 16 for vector workloads",
+        canonical_key="user:preference:vector_db",
+        fingerprint=fp_v1,
+    )
+    drifted = tracker.observe_canonicalization(
+        "tenant-1",
+        claim_text="User prefers PostgreSQL 16 for vector workloads.",
+        canonical_key="user:tech_stack:postgres_vector",
+        fingerprint=fp_v2,
+    )
+    assert drifted.classification == "identity_drift"
+    assert drifted.alert is not None
+    assert drifted.alert.drift_kind == "canonical_key_divergence"
+    assert drifted.alert.previous_canonical_key == "user:preference:vector_db"
+    assert drifted.alert.new_canonical_key == "user:tech_stack:postgres_vector"
+    assert drifted.effective_scoped_key.startswith("user:tech_stack:postgres_vector@ctx:")
+    assert len(tracker.alerts(tenant_id="tenant-1")) == 1
+
+
+def test_item20_cross_fingerprint_key_collision_detected_and_forked() -> None:
+    """Different claim colliding onto an existing canonical key under a new backend/model raises alert."""
+    tracker = IdentityDriftTracker()
+    fp_cuda = CanonicalContextFingerprint(
+        embedding_model="bge-large",
+        extractor_version="ext-1",
+        canonicalizer_version="canon-1",
+        backend_id="cuda-fp16",
+    )
+    fp_cpu = CanonicalContextFingerprint(
+        embedding_model="bge-large",
+        extractor_version="ext-1",
+        canonicalizer_version="canon-1",
+        backend_id="cpu-int8",
+    )
+
+    tracker.observe_canonicalization(
+        "tenant-1",
+        claim_text="Throughput benchmark achieved 1420 qps",
+        canonical_key="bench:throughput:latest",
+        fingerprint=fp_cuda,
+    )
+    collision = tracker.observe_canonicalization(
+        "tenant-1",
+        claim_text="Throughput benchmark achieved 610 qps",
+        canonical_key="bench:throughput:latest",
+        fingerprint=fp_cpu,
+    )
+    assert collision.classification == "identity_drift"
+    assert collision.alert is not None
+    assert collision.alert.drift_kind == "cross_fingerprint_key_collision"
+    assert "@ctx:" in collision.effective_scoped_key
+
+
+def test_item20_context_fingerprint_roundtrip_and_tenant_isolation() -> None:
+    """CanonicalContextFingerprint serializes cleanly and IdentityDriftTracker isolates tenants."""
+    fp = CanonicalContextFingerprint(
+        embedding_model="nomic-v2",
+        extractor_version="ext-3",
+        canonicalizer_version="canon-2",
+        backend_id="onnx",
+    )
+    restored = CanonicalContextFingerprint.from_dict(fp.to_dict())
+    assert restored == fp
+    assert any(t.startswith("ctx_fp:") for t in fp.to_context_tags())
+
+    tracker = IdentityDriftTracker()
+    tracker.observe_canonicalization(
+        "tenant-A",
+        claim_text="Max batch size is 64",
+        canonical_key="cfg:batch_size",
+        fingerprint=fp,
+    )
+    # Different tenant with shifted fingerprint does NOT trigger cross-tenant alert
+    fp_other = CanonicalContextFingerprint(
+        embedding_model="openai-3-large",
+        extractor_version="ext-4",
+        canonicalizer_version="canon-3",
+    )
+    out_b = tracker.observe_canonicalization(
+        "tenant-B",
+        claim_text="Max batch size is 64",
+        canonical_key="config:max_batch",
+        fingerprint=fp_other,
+    )
+    assert out_b.classification == "initial_registration"
+    assert tracker.alerts() == []
