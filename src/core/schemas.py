@@ -17,6 +17,8 @@ class Provenance(BaseModel):
     tool_refs: list[str] = Field(default_factory=list)  # Tool call IDs
     model_version: str | None = None  # Extraction model
     extraction_prompt_hash: str | None = None  # For reproducibility
+    source_revision_hash: str | None = None  # Version-pinned external source hash (v3.4)
+    evidence_pins: list[dict[str, Any]] = Field(default_factory=list)  # Pinned span offsets/hashes
 
 
 # Source monitoring: what the model is told about where a memory came from.

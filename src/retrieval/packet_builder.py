@@ -113,6 +113,11 @@ def get_serve_status_marker(mem: RetrievedMemory) -> str:
         return "stale_witness"
     if addr_status == "dangling_pointer":
         return "dangling_pointer"
+    rev_status = str(meta.get("revision_status") or "").strip().lower()
+    if rev_status == "revision_drifted":
+        return "revision_drifted"
+    if rev_status == "evidence_unrecoverable":
+        return "evidence_unrecoverable"
     if (
         str(meta.get("provenance_kind") or "").strip().lower() == "reconstructed"
         or meta.get("refill_source") == "inferred_rebuild"
@@ -1278,6 +1283,10 @@ class MemoryPacketBuilder:
             return " [stale-witness — source edited]"
         if marker == "dangling_pointer":
             return " [dangling-pointer — source missing]"
+        if marker == "revision_drifted":
+            return " [revision-drifted — source edited, pinned span retained]"
+        if marker == "evidence_unrecoverable":
+            return " [evidence-unrecoverable — pinned revision missing]"
         if marker == "reconstructed_provenance":
             return " [reconstructed — verify source]"
         if marker == "echo_verified":

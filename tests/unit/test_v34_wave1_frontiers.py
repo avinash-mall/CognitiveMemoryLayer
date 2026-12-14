@@ -32,6 +32,11 @@ from src.intrinsic.execution_manifest import (
     ManifestForkedVerdictCache,
     evaluate_manifest_divergence,
 )
+from src.memory.hippocampal.revision_pointers import (
+    SourceRevisionRegistry,
+    VersionPinnedPointer,
+    check_dual_surface_reachability,
+)
 from src.memory.hippocampal.write_gate import WriteDecision, WriteGate
 from src.memory.working.models import ChunkType, SemanticChunk
 from src.retrieval.memory_retriever import MemoryRetriever
@@ -901,3 +906,96 @@ async def test_item6_consolidation_worker_verification_scheduler_hook() -> None:
     report = await worker.consolidate("tenant-1", "user-1")
     assert report.verification_scheduled == 1
     assert report.verification_deferred == 1
+
+
+# ---------------------------------------------------------------------------
+# Item 7: version-pinned-evidence-pointers-source-revisions
+# ---------------------------------------------------------------------------
+
+
+def test_item7_version_pinned_pointer_detects_drift_and_recovers_historic_span() -> None:
+    """Editing an external policy document flags `revision_drifted` while recovering historic v1 span."""
+    registry = SourceRevisionRegistry()
+    doc_v1 = "Header.\nRule 4.1: Expense reimbursements under $250 auto-approve.\nFooter."
+    rev_v1 = registry.register_revision("doc:expense-policy", doc_v1)
+
+    ptr = VersionPinnedPointer.pin_from_document(
+        "doc:expense-policy",
+        doc_v1,
+        quoted_span="Rule 4.1: Expense reimbursements under $250 auto-approve.",
+        locator="section:4.1",
+    )
+    assert ptr.source_revision_hash == rev_v1
+
+    fresh = registry.resolve_pointer(ptr)
+    assert fresh.status == "pinned_fresh"
+    assert fresh.revision_drifted is False
+
+    # External policy edits threshold to $100
+    doc_v2 = "Header.\nRule 4.1: Expense reimbursements under $100 require VP signoff.\nFooter."
+    rev_v2 = registry.register_revision("doc:expense-policy", doc_v2)
+    assert rev_v2 != rev_v1
+
+    drifted = registry.resolve_pointer(ptr)
+    assert drifted.status == "revision_drifted"
+    assert drifted.revision_drifted is True
+    assert drifted.historic_span_recovered is True
+    assert drifted.pinned_span == "Rule 4.1: Expense reimbursements under $250 auto-approve."
+
+
+def test_item7_unrecoverable_evidence_when_historic_revision_absent_and_quote_invalid() -> None:
+    """Missing historic revision with tampered/empty quote resolves to `evidence_unrecoverable`."""
+    registry = SourceRevisionRegistry()
+    registry.register_revision("doc:spec-9", "Current live specification v5.")
+
+    bad_ptr = VersionPinnedPointer(
+        source_id="doc:spec-9",
+        source_revision_hash="deadbeef00112233",
+        span_offset=(10, 40),
+        quoted_span="",
+        quoted_span_hash="ff00112233445566",
+    )
+    res = registry.resolve_pointer(bad_ptr)
+    assert res.status == "evidence_unrecoverable"
+    assert res.historic_span_recovered is False
+
+
+def test_item7_provenance_pins_and_packet_builder_revision_drifted_marker() -> None:
+    """`Provenance.evidence_pins` + `audit_record` surfaces `revision_drifted` in `MemoryPacketBuilder`."""
+    registry = SourceRevisionRegistry()
+    v1_text = "SLA Tier-1: P1 response within 30 minutes."
+    rev1 = registry.register_revision("doc:sla", v1_text)
+    ptr = VersionPinnedPointer.pin_from_document(
+        "doc:sla", v1_text, quoted_span="P1 response within 30 minutes."
+    )
+
+    mem = _make_retrieved_memory("Tier-1 P1 SLA response window is 30 minutes.")
+    mem.record.provenance = Provenance(
+        source=MemorySource.USER_EXPLICIT,
+        evidence_refs=["doc:sla"],
+        source_revision_hash=rev1,
+        evidence_pins=[ptr.to_dict()],
+    )
+
+    # Mutate external document
+    registry.register_revision("doc:sla", "SLA Tier-1: P1 response within 15 minutes.")
+    resolutions = registry.audit_record(mem)
+    assert len(resolutions) == 1
+    assert resolutions[0].status == "revision_drifted"
+    assert get_serve_status_marker(mem) == "revision_drifted"
+
+    builder = MemoryPacketBuilder()
+    pkt = builder.build([mem], "What is the P1 SLA response time?")
+    ctx = builder.to_llm_context(pkt, max_tokens=1200)
+    assert "revision-drifted" in ctx
+
+
+def test_item7_dual_surface_reachability_probe_flags_single_route_divergence() -> None:
+    """Post-consolidation dual-surface probe requires >= 2 independent retrieval routes."""
+    ok = check_dual_surface_reachability("mem-1", {"vector": True, "bm25": True, "ppr": False})
+    assert ok["status"] == "surface_consistent"
+    assert ok["surface_divergent"] is False
+
+    bad = check_dual_surface_reachability("mem-2", {"vector": True, "bm25": False, "ppr": False})
+    assert bad["status"] == "surface_divergent"
+    assert bad["surface_divergent"] is True
