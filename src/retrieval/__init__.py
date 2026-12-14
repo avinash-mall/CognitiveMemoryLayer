@@ -1,5 +1,14 @@
 """Retrieval: classifier, planner, retriever, reranker, packet builder."""
 
+from .disclosure_budget import (
+    AttributeProbeResult,
+    DisclosureBudgetAuditor,
+    DisclosureManifest,
+    OmissionPolicyTag,
+    ProbeAuditReport,
+    infer_attribute_category,
+    infer_sensitivity_bucket,
+)
 from .index_drift_attestation import (
     DRIFT_MISSING_FROM_INDEX,
     DRIFT_PHANTOM_INDEX_ENTRY,
@@ -69,11 +78,14 @@ __all__ = [
     "STATE_INDEX_CONFIRMED",
     "STATE_INDEX_SUSPECT",
     "STATE_INDEX_UNVERIFIED",
+    "AttributeProbeResult",
     "BudgetTierSnapshot",
     "CanaryEntity",
     "CanaryProbeEvent",
     "CanaryProbeMonitor",
     "CrossVersionRebaselineRecord",
+    "DisclosureBudgetAuditor",
+    "DisclosureManifest",
     "EvidenceSpanBinding",
     "EvidenceSpanStore",
     "GraphEdge",
@@ -83,10 +95,12 @@ __all__ = [
     "IndexProjectionEntry",
     "MemoryRetriever",
     "MultiHopQueryProbe",
+    "OmissionPolicyTag",
     "PerRouteRecallEvaluator",
     "PipelineManifestStamp",
     "PipelineVersionedVerdictStore",
     "PointerProvenanceAnnotation",
+    "ProbeAuditReport",
     "RebaselineProbeTask",
     "RecallDriftEvent",
     "RecallFloorConfig",
@@ -110,4 +124,6 @@ __all__ = [
     "compute_topk_jaccard_and_rank_drift",
     "evaluate_topology_2x2_ablation",
     "extract_graph_edges_from_items",
+    "infer_attribute_category",
+    "infer_sensitivity_bucket",
 ]
