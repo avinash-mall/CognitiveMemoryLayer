@@ -29,10 +29,12 @@ from src.consolidation import (
     GuardDrillFixture,
     HoldSurvivalDrillHarness,
     LinkProvenanceChain,
+    QuorumVoterEvidence,
     ScopedAggregateFact,
     StageLink,
     SyntheticHoldSpec,
     compute_episodic_budget_adjustment,
+    compute_independent_quorum,
     compute_stage_payload_hash,
     evaluate_aggregate_scope_match,
     verify_compaction_aggregate_preservation,
@@ -1219,3 +1221,139 @@ def test_item20_context_fingerprint_roundtrip_and_tenant_isolation() -> None:
     )
     assert out_b.classification == "initial_registration"
     assert tracker.alerts() == []
+
+
+# ---------------------------------------------------------------------------
+# Item 21: independence-gated-quorum-detect-shared-context
+# ---------------------------------------------------------------------------
+
+
+def test_item21_shared_compaction_lineage_source_ids_collapse_to_single_effective_vote() -> None:
+    """Three agents quoting the same compacted summary (shared source_ids) count as 1 vote."""
+    voters = [
+        {
+            "voter_id": "agent-A",
+            "metadata": {"compaction_lineage": {"source_ids": ["ep-101", "ep-102"]}},
+        },
+        {
+            "voter_id": "agent-B",
+            "metadata": {"compaction_lineage": {"source_ids": ["ep-102", "ep-103"]}},
+        },
+        {
+            "voter_id": "agent-C",
+            "metadata": {"compaction_lineage": {"source_ids": ["ep-103", "ep-104"]}},
+        },
+    ]
+    res = compute_independent_quorum(voters, required_quorum=2)
+    assert res.raw_vote_count == 3
+    assert res.effective_independent_votes == 1
+    assert res.quorum_met is False
+    assert res.single_source_consensus is True
+    assert res.correlated_consensus_warning is True
+    assert res.reground_needed is True
+
+
+def test_item21_shared_witness_lineage_and_source_session_collapse_transitive_ancestry() -> None:
+    """Shared witness_lineage_id or source_session_id collapses correlated MemoryRecord voters."""
+    r1 = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-1",
+        context_tags=[],
+        type=MemoryType.SEMANTIC_FACT,
+        text="Cluster healthy",
+        confidence=0.85,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        source_session_id="sess-shared-1",
+        metadata={"witness_lineage_id": "lin-alpha"},
+    )
+    r2 = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-1",
+        context_tags=[],
+        type=MemoryType.SEMANTIC_FACT,
+        text="Cluster healthy",
+        confidence=0.90,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        source_session_id="sess-shared-1",
+        metadata={"witness_lineage_id": "lin-beta"},
+    )
+    r3_independent = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-1",
+        context_tags=[],
+        type=MemoryType.SEMANTIC_FACT,
+        text="Cluster healthy verified via independent probe",
+        confidence=0.95,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        source_session_id="sess-independent-2",
+        metadata={
+            "witness_lineage_id": "lin-gamma",
+            "compaction_lineage": {"source_ids": ["ep-999"]},
+        },
+    )
+
+    res = compute_independent_quorum([r1, r2, r3_independent], required_quorum=2)
+    assert res.raw_vote_count == 3
+    assert res.effective_independent_votes == 2
+    assert res.quorum_met is True
+    assert res.single_source_consensus is False
+    assert res.correlated_consensus_warning is True
+
+
+def test_item21_genuinely_disjoint_ancestries_achieve_full_quorum_without_warnings() -> None:
+    """Three genuinely independent witnesses with disjoint source_ids and sessions count as 3 votes."""
+    voters = [
+        QuorumVoterEvidence(
+            voter_id="w1",
+            source_ids=("ep-1",),
+            witness_lineage_id="lin-1",
+            source_session_id="sess-1",
+            confidence=0.8,
+        ),
+        QuorumVoterEvidence(
+            voter_id="w2",
+            source_ids=("ep-2",),
+            witness_lineage_id="lin-2",
+            source_session_id="sess-2",
+            confidence=0.9,
+        ),
+        QuorumVoterEvidence(
+            voter_id="w3",
+            source_ids=("ep-3",),
+            witness_lineage_id="lin-3",
+            source_session_id="sess-3",
+            confidence=0.85,
+        ),
+    ]
+    res = compute_independent_quorum(voters, required_quorum=3)
+    assert res.effective_independent_votes == 3
+    assert res.quorum_met is True
+    assert res.correlated_consensus_warning is False
+    assert res.reground_needed is False
+
+
+def test_item21_shared_stale_verdict_instrument_flagged_and_collapsed() -> None:
+    """Two voters sharing the same stale instrument config collapse to 1 non-independent vote."""
+    voters = [
+        QuorumVoterEvidence(
+            voter_id="probe-east",
+            source_ids=("ep-a",),
+            instrument_id="health-checker",
+            config_table_version=3,
+        ),
+        QuorumVoterEvidence(
+            voter_id="probe-west",
+            source_ids=("ep-b",),
+            instrument_id="health-checker",
+            config_table_version=4,
+        ),
+    ]
+    res = compute_independent_quorum(
+        voters,
+        required_quorum=2,
+        current_config_version=8,
+        max_config_staleness=2,
+    )
+    assert res.effective_independent_votes == 1
+    assert res.quorum_met is False
+    assert set(res.stale_instrument_voters) == {"probe-east", "probe-west"}

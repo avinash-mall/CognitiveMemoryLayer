@@ -24,8 +24,10 @@ __all__ = [
     "GuardSurvivalAttestation",
     "HoldDrillResult",
     "HoldSurvivalDrillHarness",
+    "IndependentQuorumResult",
     "LinkDisagreement",
     "LinkProvenanceChain",
+    "QuorumVoterEvidence",
     "ScopedAggregateFact",
     "StageLink",
     "StaleGenerationReceipt",
@@ -35,6 +37,7 @@ __all__ = [
     "VerificationReceipt",
     "VerificationSchedulePlan",
     "compute_episodic_budget_adjustment",
+    "compute_independent_quorum",
     "compute_stage_payload_hash",
     "evaluate_aggregate_scope_match",
     "extract_causal_anchor",
@@ -225,5 +228,21 @@ def __getattr__(name: str):
             "HoldDrillResult": HoldDrillResult,
             "HoldSurvivalDrillHarness": HoldSurvivalDrillHarness,
             "SyntheticHoldSpec": SyntheticHoldSpec,
+        }[name]
+    if name in {
+        "IndependentQuorumResult",
+        "QuorumVoterEvidence",
+        "compute_independent_quorum",
+    }:
+        from .independence_quorum import (
+            IndependentQuorumResult,
+            QuorumVoterEvidence,
+            compute_independent_quorum,
+        )
+
+        return {
+            "IndependentQuorumResult": IndependentQuorumResult,
+            "QuorumVoterEvidence": QuorumVoterEvidence,
+            "compute_independent_quorum": compute_independent_quorum,
         }[name]
     raise AttributeError(name)
