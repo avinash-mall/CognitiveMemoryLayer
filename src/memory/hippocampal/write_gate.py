@@ -30,6 +30,7 @@ class WriteGateResult:
     reason: str
     sanitized_text: str | None = None
     redaction_receipt: Any | None = None
+    decoder_outcome: Any | None = None
 
 
 @dataclass
@@ -82,12 +83,14 @@ class WriteGate:
         regrowth_ledger: Any | None = None,
         late_replay_guard: Any | None = None,
         privacy_gate: Any | None = None,
+        decoder_checker: Any | None = None,
     ) -> None:
         self.config = config or WriteGateConfig()
         self._known_facts = known_facts_cache or set()
         self.regrowth_ledger = regrowth_ledger
         self.late_replay_guard = late_replay_guard
         self.privacy_gate = privacy_gate
+        self.decoder_checker = decoder_checker
         self._secret_patterns = [re.compile(p, re.I) for p in self.config.secret_patterns]
         self._pii_patterns = [re.compile(p, re.I) for p in self.config.pii_patterns]
 
@@ -104,7 +107,53 @@ class WriteGate:
         settings = get_settings().features
         sanitized_text: str | None = None
         redaction_receipt: Any | None = None
+        decoder_outcome: Any | None = None
         pre_append_redacted = False
+
+        if self.decoder_checker is not None:
+            chunk_meta = getattr(chunk, "metadata", None) or {}
+            ctx = context or {}
+            t_id = str(ctx.get("tenant_id") or chunk_meta.get("tenant_id") or "default").strip()
+            trust_tier = (
+                str(
+                    ctx.get("trust_tier")
+                    or ctx.get("epistemic_trust")
+                    or chunk_meta.get("trust_tier")
+                    or chunk_meta.get("epistemic_trust")
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
+            raw_payload = (
+                ctx.get("raw_payload")
+                if ctx.get("raw_payload") is not None
+                else chunk_meta.get("raw_payload")
+            )
+            if raw_payload is not None or trust_tier:
+                decoder_outcome = self.decoder_checker.inspect_payload(
+                    raw_payload if raw_payload is not None else chunk.text,
+                    tenant_id=t_id,
+                    trust_tier=trust_tier or "trusted",
+                    record_id=str(ctx.get("memory_id") or chunk_meta.get("memory_id") or chunk.id),
+                )
+                if not decoder_outcome.allow_ingest:
+                    risk_flags.append(decoder_outcome.state)
+                    for reason_tag in decoder_outcome.discrepancy_reasons:
+                        if reason_tag not in risk_flags:
+                            risk_flags.append(reason_tag)
+                    return WriteGateResult(
+                        decision=WriteDecision.SKIP,
+                        memory_types=[],
+                        importance=chunk.salience,
+                        novelty=0.0,
+                        risk_flags=risk_flags,
+                        redaction_required=False,
+                        reason=(
+                            f"Quarantined by DualDecoderIntegrityChecker ({decoder_outcome.state})"
+                        ),
+                        decoder_outcome=decoder_outcome,
+                    )
 
         if self.privacy_gate is not None:
             chunk_meta = getattr(chunk, "metadata", None) or {}
@@ -339,6 +388,7 @@ class WriteGate:
             reason=f"Score: {combined_score:.2f}, importance: {importance:.2f}, novelty: {novelty:.2f}",
             sanitized_text=sanitized_text,
             redaction_receipt=redaction_receipt,
+            decoder_outcome=decoder_outcome,
         )
 
     def _check_secrets(self, text: str) -> bool:

@@ -59,8 +59,20 @@ from src.intrinsic import (
     VersionedStateEnvelope,
     summarize_receipt_trust_boundaries,
 )
+from src.memory.hippocampal import (
+    DISCREPANCY_CONTROL_OR_SURROGATE,
+    DISCREPANCY_DUPLICATE_KEY,
+    DISCREPANCY_NUMERIC_PRECISION,
+    DISCREPANCY_UNICODE_KEY_COLLISION,
+    STATE_DECODE_OK,
+    STATE_PARSE_DISAGREEMENT_QUARANTINE,
+    DualDecoderIntegrityChecker,
+    compute_raw_payload_digest,
+)
+from src.memory.hippocampal.write_gate import WriteDecision, WriteGate
 from src.memory.neocortical.schemas import FactCategory, SemanticFact
 from src.memory.orchestrator import MemoryOrchestrator
+from src.memory.working.models import ChunkType, SemanticChunk
 from src.retrieval import (
     DisclosureBudgetAuditor,
     infer_attribute_category,
@@ -1212,3 +1224,134 @@ def test_item50_tiered_intrinsic_store_stamps_and_fences_calibration_envelopes()
         12: [0.5, -0.5]
     }
     assert tiered.stats()["format_fence"]["tracked_envelopes"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Item 51: decoder-diversity-integrity-raw-payload-second
+# ---------------------------------------------------------------------------
+
+
+def test_item51_duplicate_key_shadowing_and_nfc_key_collision_quarantined() -> None:
+    """Duplicate JSON keys and NFC/NFD colliding keys enter parse_disagreement_quarantine."""
+    checker = DualDecoderIntegrityChecker()
+
+    raw_dup = '{"role": "guest", "role": "admin"}'
+    out_dup = checker.inspect_payload(
+        raw_dup,
+        tenant_id="tenant-51",
+        trust_tier="untrusted_external",
+        record_id="ev-dup-1",
+    )
+    assert out_dup.state == STATE_PARSE_DISAGREEMENT_QUARANTINE
+    assert out_dup.allow_ingest is False
+    assert DISCREPANCY_DUPLICATE_KEY in out_dup.discrepancy_reasons
+    assert out_dup.raw_payload_sha256 == compute_raw_payload_digest(raw_dup)
+
+    raw_nfc_collide = '{"caf\u00e9": 1, "cafe\u0301": 2}'
+    out_nfc = checker.inspect_payload(
+        raw_nfc_collide,
+        tenant_id="tenant-51",
+        trust_tier="untrusted_external",
+        record_id="ev-nfc-1",
+    )
+    assert out_nfc.state == STATE_PARSE_DISAGREEMENT_QUARANTINE
+    assert DISCREPANCY_UNICODE_KEY_COLLISION in out_nfc.discrepancy_reasons
+
+    clean_json = '{"role": "guest", "count": 4}'
+    out_ok = checker.inspect_payload(
+        clean_json,
+        tenant_id="tenant-51",
+        trust_tier="untrusted_external",
+        record_id="ev-ok-1",
+    )
+    assert out_ok.state == STATE_DECODE_OK
+    assert out_ok.allow_ingest is True
+    assert out_ok.discrepancy_reasons == ()
+
+
+def test_item51_numeric_precision_truncation_and_surrogate_control_spoofing_quarantined() -> None:
+    """Float/int IEEE-754 truncation and bidi/control spoofing trigger parse_disagreement_quarantine."""
+    checker = DualDecoderIntegrityChecker()
+
+    out_float = checker.inspect_payload(
+        '{"threshold": 0.1234567890123456789012345}',
+        trust_tier="untrusted_external",
+    )
+    assert out_float.state == STATE_PARSE_DISAGREEMENT_QUARANTINE
+    assert DISCREPANCY_NUMERIC_PRECISION in out_float.discrepancy_reasons
+
+    out_bigint = checker.inspect_payload(
+        '{"snowflake_id": 9007199254740993}',
+        trust_tier="untrusted_external",
+    )
+    assert out_bigint.state == STATE_PARSE_DISAGREEMENT_QUARANTINE
+    assert DISCREPANCY_NUMERIC_PRECISION in out_bigint.discrepancy_reasons
+
+    out_bidi = checker.inspect_payload(
+        '{"display": "trusted\\u202eekaf"}',
+        trust_tier="untrusted_external",
+    )
+    assert out_bidi.state == STATE_PARSE_DISAGREEMENT_QUARANTINE
+    assert DISCREPANCY_CONTROL_OR_SURROGATE in out_bidi.discrepancy_reasons
+
+
+def test_item51_normalizer_upgrade_rederivation_bumps_provenance_generation() -> None:
+    """rederive_for_normalizer_upgrade re-decodes stored raw payloads and increments generation."""
+    checker = DualDecoderIntegrityChecker(normalizer_version="dual_decoder_v1")
+    first = checker.inspect_payload(
+        '{"action": "approve_invoice", "amount": 42}',
+        tenant_id="tenant-51",
+        trust_tier="untrusted_external",
+        record_id="ev-rederive-1",
+    )
+    assert first.normalizer_version == "dual_decoder_v1"
+    assert first.provenance_generation == 1
+
+    rederived = checker.rederive_for_normalizer_upgrade("dual_decoder_v2")
+    assert len(rederived) == 1
+    assert rederived[0].record_id == "ev-rederive-1"
+    assert rederived[0].normalizer_version == "dual_decoder_v2"
+    assert rederived[0].provenance_generation == 2
+    assert checker.metrics()["normalizer_version"] == "dual_decoder_v2"
+
+
+def test_item51_write_gate_quarantines_poisoned_untrusted_external_payload_and_allows_clean() -> (
+    None
+):
+    """WriteGate blocks untrusted_external chunks exhibiting dual-decoder disagreements."""
+    checker = DualDecoderIntegrityChecker()
+    gate = WriteGate(decoder_checker=checker)
+
+    poisoned_chunk = SemanticChunk(
+        id="chk-51-bad",
+        text="External webhook claims privilege update for account alpha",
+        chunk_type=ChunkType.FACT,
+        salience=0.85,
+        confidence=0.9,
+        metadata={
+            "trust_tier": "untrusted_external",
+            "raw_payload": '{"privilege": "reader", "privilege": "superadmin"}',
+        },
+    )
+    res_bad = gate.evaluate(poisoned_chunk, context={"tenant_id": "tenant-51"})
+    assert res_bad.decision == WriteDecision.SKIP
+    assert STATE_PARSE_DISAGREEMENT_QUARANTINE in res_bad.risk_flags
+    assert DISCREPANCY_DUPLICATE_KEY in res_bad.risk_flags
+    assert res_bad.decoder_outcome is not None
+    assert res_bad.decoder_outcome.quarantine_entry is not None
+
+    clean_chunk = SemanticChunk(
+        id="chk-51-good",
+        text="External webhook reports deployment build 712 succeeded cleanly",
+        chunk_type=ChunkType.EVENT,
+        salience=0.85,
+        confidence=0.9,
+        metadata={
+            "trust_tier": "untrusted_external",
+            "raw_payload": '{"build": 712, "status": "succeeded"}',
+        },
+    )
+    res_good = gate.evaluate(clean_chunk, context={"tenant_id": "tenant-51"})
+    assert res_good.decision == WriteDecision.STORE
+    assert res_good.decoder_outcome is not None
+    assert res_good.decoder_outcome.state == STATE_DECODE_OK
