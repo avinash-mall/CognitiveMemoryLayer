@@ -24,6 +24,12 @@ from src.core.schemas import MemoryRecord, Provenance, RetrievedMemory
 from src.forgetting.actions import ForgettingAction, ForgettingOperation
 from src.forgetting.executor import ForgettingExecutor
 from src.forgetting.regrowth_ledger import WriteRegrowthLedger, compute_content_digest
+from src.intrinsic.controller import IntrinsicController
+from src.intrinsic.execution_manifest import (
+    ExecutionManifest,
+    ManifestForkedVerdictCache,
+    evaluate_manifest_divergence,
+)
 from src.memory.hippocampal.write_gate import WriteDecision, WriteGate
 from src.memory.working.models import ChunkType, SemanticChunk
 from src.retrieval.memory_retriever import MemoryRetriever
@@ -609,3 +615,126 @@ def test_item4_live_store_auditor_and_governance_attestations() -> None:
     assert audit["regrowth_survival_rate"] == pytest.approx(0.5)
     assert len(audit["unjustified_governing_memories"]) == 1
     assert audit["unjustified_governing_memories"][0]["memory_id"] == "mem-stale-2"
+
+
+# ---------------------------------------------------------------------------
+# Item 5: high-resolved-execution-manifests-with-context
+# ---------------------------------------------------------------------------
+
+
+def test_item5_execution_manifest_captures_resolved_backend_and_dispatch_drift() -> None:
+    """Resolved backend/precision dispatch changes diverge `config_fingerprint` even for same model label."""
+    m_gpu = ExecutionManifest.build(
+        model_id="llama-3.1-8b-instruct",
+        extractor_version="v3.4",
+        backend_kind="vllm",
+        dispatch_path="bf16_flash_attn",
+        verdict_inputs={"claim": "throughput > 1200 tok/s"},
+    )
+    m_cpu_fallback = ExecutionManifest.build(
+        model_id="llama-3.1-8b-instruct",
+        extractor_version="v3.4",
+        backend_kind="vllm",
+        dispatch_path="fp32_cpu_fallback",
+        verdict_inputs={"claim": "throughput > 1200 tok/s"},
+    )
+
+    assert m_gpu.config_fingerprint != m_cpu_fallback.config_fingerprint
+    assert m_gpu.verdict_inputs_hash == m_cpu_fallback.verdict_inputs_hash
+
+    div = evaluate_manifest_divergence(m_gpu, m_cpu_fallback)
+    assert div.diverged is True
+    assert div.divergent_dimensions == ("dispatch_path",)
+    assert div.requires_revalidation is True
+    assert div.confidence_multiplier < 1.0
+
+
+def test_item5_forked_verdict_cache_invalidates_across_drift_and_forks_append_only() -> None:
+    """`ManifestForkedVerdictCache` invalidates on model/extractor drift and forks without overwriting."""
+    cache = ManifestForkedVerdictCache()
+    m_v1 = ExecutionManifest.build(
+        model_id="gpt-4o-mini",
+        extractor_version="extractor-v3.2",
+        verdict_inputs={"q": "is_safe"},
+    )
+    m_v2 = ExecutionManifest.build(
+        model_id="gpt-4o",
+        extractor_version="extractor-v3.4",
+        verdict_inputs={"q": "is_safe"},
+    )
+
+    b1 = cache.put_verdict("exp-safety-42", {"safe": True}, manifest=m_v1, confidence=0.92)
+    exact = cache.resolve_for_context("exp-safety-42", m_v1)
+    assert exact["status"] == "exact_match"
+    assert exact["invalidated"] is False
+    assert exact["verdict"] == {"safe": True}
+
+    # Under drifted context m_v2, cached verdict is invalidated rather than served verbatim
+    drifted = cache.resolve_for_context("exp-safety-42", m_v2)
+    assert drifted["status"] == "context_diverged_recompute_required"
+    assert drifted["invalidated"] is True
+    assert drifted["verdict"] is None
+    assert drifted["adjusted_confidence"] < 0.92
+    assert set(drifted["divergence"]["divergent_dimensions"]) == {"model_id", "extractor_version"}
+
+    # Recomputing forks append-only, retaining b1 under original fingerprint
+    b2 = cache.put_verdict("exp-safety-42", {"safe": False}, manifest=m_v2, confidence=0.95)
+    assert b2.forked_from_fingerprint == b1.manifest.config_fingerprint
+    branches = cache.get_branches("exp-safety-42")
+    assert len(branches) == 2
+    assert branches[0].verdict == {"safe": True}
+    assert branches[1].verdict == {"safe": False}
+
+
+def test_item5_manifest_roundtrip_serialization_preserves_fingerprints() -> None:
+    """`ExecutionManifest.to_dict` / `from_dict` round-trips all fingerprint fields."""
+    man = ExecutionManifest.build(
+        model_id="claude-3-5-sonnet",
+        extractor_version="v3.4.1",
+        backend_kind="anthropic_cloud",
+        dispatch_path="anthropic_ephemeral",
+        tool_schemas=[{"name": "search", "v": 2}],
+        verdict_inputs=["ep-1", "ep-2"],
+    )
+    restored = ExecutionManifest.from_dict(man.to_dict())
+    assert restored is not None
+    assert restored.config_fingerprint == man.config_fingerprint
+    assert restored.verdict_inputs_hash == man.verdict_inputs_hash
+    assert restored.tool_schemas_hash == man.tool_schemas_hash
+
+
+def test_item5_intrinsic_controller_attaches_manifest_and_discounts_diverged_context() -> None:
+    """`IntrinsicController.compute_spec` emits `execution_manifest` and flags diverged memories."""
+    controller = IntrinsicController()
+    builder = MemoryPacketBuilder()
+
+    old_man = ExecutionManifest.build(
+        model_id="legacy-model-v1",
+        extractor_version="v2.9",
+        backend_kind="hf_local",
+    )
+    diverged_mem = _make_retrieved_memory(
+        "Prefer batch size 64 on GPU worker.",
+        metadata={"execution_manifest": old_man.to_dict()},
+    )
+    pkt_diverged = builder.build([diverged_mem], "What batch size should we use?")
+    spec_diverged = controller.compute_spec(pkt_diverged, target_model="gpt-4o")
+
+    assert spec_diverged.execution_manifest is not None
+    assert spec_diverged.execution_manifest["extractor_version"] == "v3.4"
+    assert (
+        str(diverged_mem.record.id)
+        in spec_diverged.execution_manifest["context_diverged_memory_ids"]
+    )
+
+    # Compare against memory formed under matching resolved manifest
+    matching_man = ExecutionManifest.from_dict(spec_diverged.execution_manifest)
+    assert matching_man is not None
+    fresh_mem = _make_retrieved_memory(
+        "Prefer batch size 64 on GPU worker.",
+        metadata={"execution_manifest": matching_man.to_dict()},
+    )
+    pkt_fresh = builder.build([fresh_mem], "What batch size should we use?")
+    spec_fresh = controller.compute_spec(pkt_fresh, target_model="gpt-4o")
+    assert "context_diverged_memory_ids" not in (spec_fresh.execution_manifest or {})
+    assert spec_diverged.gate_strength < spec_fresh.gate_strength

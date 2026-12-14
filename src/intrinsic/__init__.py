@@ -21,6 +21,13 @@ from .activation_hooks import (
     HiddenToEmbeddingProjector,
 )
 from .controller import IntrinsicController, get_intrinsic_controller
+from .execution_manifest import (
+    ExecutionManifest,
+    ForkedVerdictRecord,
+    ManifestDivergenceReport,
+    ManifestForkedVerdictCache,
+    evaluate_manifest_divergence,
+)
 from .logit_interface import (
     KNNMemoryDatastore,
     KNNMemoryLogitsProcessor,
@@ -66,6 +73,8 @@ __all__ = [
     "ContrastiveSteeringExtractor",
     "CrossSpaceProjector",
     "DynamicLoRARouter",
+    "ExecutionManifest",
+    "ForkedVerdictRecord",
     "HiddenStatePooler",
     "HiddenToEmbeddingProjector",
     "IntrinsicController",
@@ -76,6 +85,8 @@ __all__ = [
     "KNNMemoryDatastore",
     "KNNMemoryLogitsProcessor",
     "LogitBiasSynthesizer",
+    "ManifestDivergenceReport",
+    "ManifestForkedVerdictCache",
     "ModelCapabilities",
     "ModelFamily",
     "ModelProfile",
@@ -87,6 +98,7 @@ __all__ = [
     "TieredIntrinsicStore",
     "TokenizerAdapter",
     "TokenizerRegistry",
+    "evaluate_manifest_divergence",
     "get_intrinsic_controller",
     "get_intrinsic_runtime",
     "get_model_profile_registry",

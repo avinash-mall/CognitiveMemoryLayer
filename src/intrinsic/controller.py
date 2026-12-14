@@ -23,6 +23,7 @@ import numpy as np
 from ..memory.dmn import DefaultModeNetwork
 from ..retrieval.reality_monitor import CA1RealityMonitor
 from .activation_hooks import ActivationSteeringEngine
+from .execution_manifest import ExecutionManifest, evaluate_manifest_divergence
 from .logit_interface import LogitBiasSynthesizer
 from .lora_router import DynamicLoRARouter
 from .model_profiles import (
@@ -256,6 +257,31 @@ class IntrinsicController:
         if lora_id:
             selected_depths.append(IntrinsicDepth.WEIGHT_LORA.value)
 
+        active_manifest = ExecutionManifest.build(
+            model_id=profile.model_id,
+            extractor_version="v3.4",
+            backend_kind=profile.backend.value,
+            dispatch_path=provider_cache_format,
+            verdict_inputs={
+                "query": query,
+                "selected_depths": selected_depths,
+                "memory_count": len(all_mems),
+            },
+        )
+        diverged_mem_ids: list[str] = []
+        for m in all_mems[:8]:
+            rec = getattr(m, "record", None)
+            m_meta = getattr(rec, "metadata", None) or {}
+            stored_man = ExecutionManifest.from_dict(m_meta.get("execution_manifest"))
+            if stored_man is not None:
+                div = evaluate_manifest_divergence(stored_man, active_manifest)
+                if div.diverged:
+                    diverged_mem_ids.append(str(getattr(rec, "id", "")))
+        manifest_payload = active_manifest.to_dict()
+        if diverged_mem_ids:
+            manifest_payload["context_diverged_memory_ids"] = diverged_mem_ids
+            gate_strength = round(max(0.15, gate_strength * 0.85), 3)
+
         return IntrinsicInjectionSpec(
             enabled=True,
             selected_depths=selected_depths or [IntrinsicDepth.NONE.value],
@@ -288,6 +314,7 @@ class IntrinsicController:
             gemini_system_prefix=gemini_prefix,
             lora_adapter_id=lora_id,
             lora_domain=lora_domain,
+            execution_manifest=manifest_payload,
         )
 
 

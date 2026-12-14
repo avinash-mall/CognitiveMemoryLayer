@@ -65,6 +65,9 @@ class IntrinsicInjectionSpec:
     lora_adapter_id: str | None = None
     lora_domain: str | None = None
 
+    # v3.4: Resolved runtime execution manifest & context-fingerprint telemetry
+    execution_manifest: dict[str, Any] | None = None
+
     def to_dict(self, *, include_full_vectors: bool = False) -> dict[str, Any]:
         """Return a JSON-serializable representation (compact steering preview by default)."""
         data = asdict(self)
