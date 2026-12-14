@@ -223,6 +223,7 @@ class AgentWitnessSigner:
         self.principal_id = p_id
         self.scheme = chosen_scheme
         self.key_id = (key_id or f"wk-{p_id}-{hashlib.sha256(seed).hexdigest()[:8]}").strip()
+        self._ed_priv: Any = None
 
         if chosen_scheme == SCHEME_ED25519:
             self._ed_priv = Ed25519PrivateKey.from_private_bytes(seed)
@@ -239,7 +240,7 @@ class AgentWitnessSigner:
                 material_bytes=pub_bytes,
             )
         else:
-            self._ed_priv = None  # type: ignore[assignment]
+            self._ed_priv = None
             self._pub_hex = ""
             # Derive domain-separated principal subkey
             self._hmac_key = hmac.new(

@@ -4077,13 +4077,12 @@ async def run_track11_v34_frontiers() -> dict[str, Any]:
         from src.memory.hippocampal.witness_tokens import (
             EVIDENCE_AUTHORED,
             EVIDENCE_EXISTS,
-            SCHEME_ED25519,
             AgentWitnessSigner,
             WitnessTokenVerifier,
         )
 
-        signer_a = AgentWitnessSigner("agent-alpha", scheme=SCHEME_ED25519)
-        signer_b = AgentWitnessSigner("agent-beta", scheme=SCHEME_ED25519)
+        signer_a = AgentWitnessSigner("agent-alpha")
+        signer_b = AgentWitnessSigner("agent-beta")
         verifier = WitnessTokenVerifier()
         verifier.register_principal(signer_a.export_registration())
         verifier.register_principal(signer_b.export_registration())

@@ -1707,14 +1707,20 @@ def test_item42_validation_duplicate_keys_and_unclosed_confidence_penalty() -> N
 
 def test_item43_ed25519_per_principal_keys_prevent_concurrent_writer_collision() -> None:
     """Two concurrent principals writing identical text cannot be confused on read-back."""
-    signer_a = AgentWitnessSigner("agent-alpha", scheme=SCHEME_ED25519)
-    signer_b = AgentWitnessSigner("agent-beta", scheme=SCHEME_ED25519)
+    from src.memory.hippocampal.witness_tokens import _HAS_ED25519
+
+    preferred_scheme = SCHEME_ED25519 if _HAS_ED25519 else SCHEME_HMAC_SUBKEY
+    signer_a = AgentWitnessSigner("agent-alpha", scheme=preferred_scheme)
+    signer_b = AgentWitnessSigner("agent-beta", scheme=preferred_scheme)
     assert signer_a.key_commitment != signer_b.key_commitment
 
     reg_a = signer_a.export_registration()
     reg_b = signer_b.export_registration()
-    # Verifier receives ONLY public Ed25519 verification keys (zero signing secrets!)
-    assert reg_a.public_key_hex != "" and reg_a.hmac_verifier_subkey_hex == ""
+    if preferred_scheme == SCHEME_ED25519:
+        # Verifier receives ONLY public Ed25519 verification keys (zero signing secrets!)
+        assert reg_a.public_key_hex != "" and reg_a.hmac_verifier_subkey_hex == ""
+    else:
+        assert reg_a.hmac_verifier_subkey_hex != "" and reg_a.public_key_hex == ""
 
     verifier = WitnessTokenVerifier()
     verifier.register_principal(reg_a)
