@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
 
+from src.consolidation.freshness_qualifiers import (
+    FreshnessConsolidationDecayer,
+    FreshnessScopedQualifier,
+)
+from src.consolidation.windowed_consolidator import _is_pending_record
 from src.core.enums import MemorySource, MemoryType
 from src.core.schemas import MemoryRecord, Provenance, RetrievedMemory
 from src.retrieval.memory_retriever import MemoryRetriever
+from src.retrieval.packet_builder import MemoryPacketBuilder, get_serve_status_marker
 from src.retrieval.recall_floors import (
     CanaryProbeMonitor,
     PerRouteRecallEvaluator,
@@ -223,3 +229,165 @@ async def test_item1_memory_retriever_canary_probe_hook_populates_retrieval_meta
     assert probe_rows["vector"]["hit"] is True
     assert probe_rows["bm25"]["hit"] is False
     assert probe_rows["bm25"]["miss_classification"] == "never_scored"
+
+
+# ---------------------------------------------------------------------------
+# Item 2: freshness-scoped-qualifiers-with-stale-while
+# ---------------------------------------------------------------------------
+
+
+def test_item2_freshness_qualifier_rfc9111_lifecycle_and_staleness_receipt() -> None:
+    """RFC-9111 validity windows distinguish `fresh`, `stale_while_revalidate`, and `unresolved_evidence`."""
+    t0 = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    qual = FreshnessScopedQualifier(
+        qualifier_id="hold-billing-42",
+        statement="Hold billing settlement until ledger reconciliation completes",
+        valid_from=t0,
+        expires_at=t0 + timedelta(hours=2),
+        revalidate_before=t0 + timedelta(hours=6),
+        source_version="ledger-spec@v3",
+        owner="finops-gate",
+        scope="billing",
+    )
+
+    assert qual.evaluate_freshness(now=t0 - timedelta(minutes=5)) == "not_yet_valid"
+    assert qual.evaluate_freshness(now=t0 + timedelta(hours=1)) == "fresh"
+    assert qual.build_staleness_receipt(now=t0 + timedelta(hours=1)) is None
+
+    # Past expires_at (2h) but within revalidate_before (6h) -> stale_while_revalidate
+    swr_now = t0 + timedelta(hours=3)
+    assert qual.evaluate_freshness(now=swr_now) == "stale_while_revalidate"
+    swr_receipt = qual.build_staleness_receipt(now=swr_now)
+    assert swr_receipt is not None
+    assert swr_receipt.allow_as_current is False
+    assert swr_receipt.source_version == "ledger-spec@v3"
+    assert swr_receipt.gate_directive == "revalidate_or_hold"
+
+    # Past both expires_at and revalidate_before -> unresolved_evidence
+    hard_exp = t0 + timedelta(hours=8)
+    assert qual.evaluate_freshness(now=hard_exp) == "unresolved_evidence"
+    hard_receipt = qual.build_staleness_receipt(now=hard_exp)
+    assert hard_receipt is not None
+    assert hard_receipt.gate_directive == "block_and_reresolve"
+
+
+def test_item2_consolidation_decays_expired_holds_into_unresolved_band() -> None:
+    """Micro-sleep decays expired qualifiers into `unresolved_evidence` with 0 silent drops or promotions."""
+    now = datetime.now(UTC)
+    fresh_q = FreshnessScopedQualifier(
+        qualifier_id="hold-fresh",
+        statement="Hold schema migration on shard-1",
+        valid_from=now - timedelta(hours=1),
+        expires_at=now + timedelta(hours=4),
+        revalidate_before=now + timedelta(hours=8),
+        source_version="v1",
+        owner="dba",
+        scope="prod-deploy",
+    )
+    expired_q = FreshnessScopedQualifier(
+        qualifier_id="hold-lapsed",
+        statement="Hold prod release until canary error rate < 0.1%",
+        valid_from=now - timedelta(hours=10),
+        expires_at=now - timedelta(hours=2),
+        revalidate_before=now - timedelta(hours=1),
+        source_version="v2",
+        owner="sre-oncall",
+        scope="prod-deploy",
+    )
+
+    fresh_mem = _make_retrieved_memory(fresh_q.statement, metadata=fresh_q.to_metadata())
+    expired_mem = _make_retrieved_memory(expired_q.statement, metadata=expired_q.to_metadata())
+
+    decayer = FreshnessConsolidationDecayer()
+    report = decayer.consolidate_records([fresh_mem, expired_mem], now=now)
+    assert report.inspected == 2
+    assert report.fresh_retained == 1
+    assert report.decayed_to_unresolved == 1
+    assert report.silent_drops == 0
+    assert report.silent_promotions == 0
+    assert expired_mem.record.metadata["freshness_band"] == "unresolved_evidence"
+    assert "staleness_receipt" in expired_mem.record.metadata
+
+    # Windowed consolidator blocks silent promotion of decayed/stale qualifiers
+    assert _is_pending_record(expired_mem.record) is True
+    assert _is_pending_record(fresh_mem.record) is False
+
+    # Fail-closed release gate blocks prod-deploy because lapsed hold was not revalidated
+    gate_verdict = decayer.check_release_gate(scope="prod-deploy")
+    assert gate_verdict["allowed"] is False
+    assert gate_verdict["gate_action"] == "block_until_revalidated"
+    assert gate_verdict["unresolved_holds"][0]["qualifier_id"] == "hold-lapsed"
+
+
+def test_item2_revalidation_receipt_clears_unresolved_band_auditably() -> None:
+    """Revalidating a decayed qualifier writes an auditable branch receipt and clears the gate."""
+    now = datetime.now(UTC)
+    decayer = FreshnessConsolidationDecayer()
+    lapsed = FreshnessScopedQualifier(
+        qualifier_id="hold-sec-9",
+        statement="Hold external webhook egress until TLS rotation verified",
+        valid_from=now - timedelta(days=2),
+        expires_at=now - timedelta(hours=3),
+        source_version="sec-policy@1.0",
+        owner="secops",
+        scope="webhook",
+    )
+    mem = _make_retrieved_memory(lapsed.statement, metadata=lapsed.to_metadata())
+    decayer.consolidate_records([mem], now=now)
+    assert decayer.check_release_gate(scope="webhook")["allowed"] is False
+
+    decayed_obj = decayer.unresolved_band["hold-sec-9"]
+    renewed, receipt = decayer.revalidate_qualifier(
+        decayed_obj,
+        branch_taken="explicitly_released",
+        new_source_version="sec-policy@1.1",
+        verifier="secops-approver",
+        rationale="TLS cert rotation verified in run-884",
+        now=now,
+    )
+    assert renewed.band == "revoked"
+    assert receipt["branch_taken"] == "explicitly_released"
+    assert receipt["previous_source_version"] == "sec-policy@1.0"
+    assert receipt["new_source_version"] == "sec-policy@1.1"
+    assert decayer.check_release_gate(scope="webhook")["allowed"] is True
+
+
+def test_item2_packet_builder_and_serve_status_marker_surface_staleness_receipt() -> None:
+    """`get_serve_status_marker` and `MemoryPacketBuilder` wrap expired qualifiers in staleness receipts."""
+    now = datetime.now(UTC)
+    swr_q = FreshnessScopedQualifier(
+        qualifier_id="qual-swr",
+        statement="Do not auto-scale worker pool above 16 replicas",
+        valid_from=now - timedelta(hours=5),
+        expires_at=now - timedelta(minutes=30),
+        revalidate_before=now + timedelta(hours=2),
+        source_version="autoscaler@v4",
+        owner="platform",
+    )
+    unres_q = FreshnessScopedQualifier(
+        qualifier_id="qual-unres",
+        statement="Freeze region failover until DNS TTL drains",
+        valid_from=now - timedelta(hours=10),
+        expires_at=now - timedelta(hours=4),
+        revalidate_before=now - timedelta(hours=1),
+        source_version="dns@v2",
+        owner="neteng",
+    )
+
+    swr_mem = _make_retrieved_memory(swr_q.statement, metadata=swr_q.to_metadata())
+    swr_mem.record.type = MemoryType.CONSTRAINT
+    unres_mem = _make_retrieved_memory(unres_q.statement, metadata=unres_q.to_metadata())
+    unres_mem.record.type = MemoryType.CONSTRAINT
+
+    assert get_serve_status_marker(swr_mem) == "stale_while_revalidate"
+    assert get_serve_status_marker(unres_mem) == "unresolved_evidence"
+
+    builder = MemoryPacketBuilder()
+    packet = builder.build([swr_mem, unres_mem], "Can we scale and failover now?")
+    assert swr_mem.record.metadata["serve_status_marker"] == "stale_while_revalidate"
+    assert swr_mem.record.metadata["staleness_receipt"]["allow_as_current"] is False
+    assert unres_mem.record.metadata["serve_status_marker"] == "unresolved_evidence"
+    assert unres_mem.record.metadata["staleness_receipt"]["gate_directive"] == "block_and_reresolve"
+    md = builder.to_llm_context(packet, max_tokens=1500)
+    assert "stale-while-revalidate" in md
+    assert "unresolved-evidence" in md

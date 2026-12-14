@@ -50,7 +50,19 @@ def _is_pending_record(rec: MemoryRecord) -> bool:
     if commit_status in {"simulated", "expired_intention"}:
         return True
     evidence_class = str(meta.get("evidence_class") or "").strip().upper()
-    return evidence_class == "ACK_ONLY"
+    if evidence_class == "ACK_ONLY":
+        return True
+    if (
+        "freshness_qualifier" in meta
+        or "revalidate_before" in meta
+        or meta.get("freshness_band") == "unresolved_evidence"
+    ):
+        from .freshness_qualifiers import evaluate_metadata_freshness
+
+        f_state, _ = evaluate_metadata_freshness(meta, statement=str(rec.text or ""))
+        if f_state in {"stale_while_revalidate", "unresolved_evidence"}:
+            return True
+    return False
 
 
 _PROMPT_VERSION = "v3.1-exhaustive-conway-hypergraph-1"

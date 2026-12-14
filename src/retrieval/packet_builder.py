@@ -140,6 +140,19 @@ def get_serve_status_marker(mem: RetrievedMemory) -> str:
                 if pin_info["expired"]
                 else f"verified_pinned:{pin_info['pin_ref']}"
             )
+    if (
+        "freshness_qualifier" in meta
+        or "revalidate_before" in meta
+        or meta.get("freshness_band") == "unresolved_evidence"
+        or ("expires_at" in meta and "commit_status" not in meta)
+    ):
+        from ..consolidation.freshness_qualifiers import evaluate_metadata_freshness
+
+        fresh_state, _ = evaluate_metadata_freshness(
+            meta, statement=str(getattr(rec, "text", "") or "")
+        )
+        if fresh_state in {"stale_while_revalidate", "unresolved_evidence", "not_yet_valid"}:
+            return fresh_state
     if "checked_at" in meta and "claim_volatility" in meta:
         checked_dt = _parse_utc_dt(meta.get("checked_at"))
         if checked_dt is not None:
@@ -870,7 +883,19 @@ class MemoryPacketBuilder:
             rec = getattr(mem, "record", None)
             if rec is not None:
                 meta_copy = dict(getattr(rec, "metadata", None) or {})
-                meta_copy["serve_status_marker"] = get_serve_status_marker(mem)
+                marker = get_serve_status_marker(mem)
+                meta_copy["serve_status_marker"] = marker
+                if (
+                    marker in {"stale_while_revalidate", "unresolved_evidence", "not_yet_valid"}
+                    and "staleness_receipt" not in meta_copy
+                ):
+                    from ..consolidation.freshness_qualifiers import evaluate_metadata_freshness
+
+                    _, s_receipt = evaluate_metadata_freshness(
+                        meta_copy, statement=str(getattr(rec, "text", "") or "")
+                    )
+                    if s_receipt is not None:
+                        meta_copy["staleness_receipt"] = s_receipt
                 rec.metadata = meta_copy
         packet = MemoryPacket(query=query, ranked_memories=list(memories))
         for q_mem in quarantined_memories[:3]:
@@ -1273,6 +1298,12 @@ class MemoryPacketBuilder:
             return " [shallow-verified — api status only]"
         if marker == "unaudited_stale":
             return " [unaudited — verification expired]"
+        if marker == "stale_while_revalidate":
+            return " [stale-while-revalidate — revalidate hold]"
+        if marker == "unresolved_evidence":
+            return " [unresolved-evidence — hold lapsed, re-resolve]"
+        if marker == "not_yet_valid":
+            return " [not-yet-valid — future qualifier]"
         meta = getattr(getattr(mem, "record", None), "metadata", None) or {}
         if marker in {"advisory_silently_resolved", "advisory_only"} or (
             meta.get("advisory_only") or meta.get("modality_drift")
