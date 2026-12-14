@@ -8,7 +8,10 @@ import pytest
 
 from src.consolidation import (
     CompactionAwareReleaseDrill,
+    ConsolidationGenerationFence,
     ConsolidationWorkerLeaseRegistry,
+    IntentScopedWriteEnvelope,
+    IntentScopedWriteFence,
     LeaseConflictError,
     ReleaseHoldSpec,
 )
@@ -504,3 +507,174 @@ def test_item25_embedded_single_process_mode_is_zero_overhead_lease_free() -> No
     assert receipt.allowed is True
     assert receipt.decision == "embedded_bypass"
     assert len(embedded.receipts) == 0
+
+
+# ---------------------------------------------------------------------------
+# Item 26: intent-scoped-write-fencing-with-liveness-epoch
+# ---------------------------------------------------------------------------
+
+
+def test_item26_queued_zombie_worker_write_rejected_with_zombie_epoch_rejected_receipt() -> None:
+    """Queued writes from an OOM-killed/superseded worker epoch are rejected as zombie_epoch_rejected."""
+    t0 = datetime(2026, 6, 3, 9, 0, 0, tzinfo=UTC)
+    gen_fence = ConsolidationGenerationFence()
+    leases = ConsolidationWorkerLeaseRegistry(default_ttl_seconds=20.0, grace_period_seconds=5.0)
+    fence = IntentScopedWriteFence(generation_fence=gen_fence, lease_registry=leases)
+
+    run_lease = gen_fence.begin_run("tenant-26")
+    w1_lease = leases.acquire_lease("tenant-26", "worker-a", now=t0)
+
+    # Worker-a queues a write before crashing
+    queued_zombie = IntentScopedWriteEnvelope(
+        tenant_id="tenant-26",
+        worker_id="worker-a",
+        intent_id="intent-gist-1",
+        run_generation=run_lease.generation,
+        lease_epoch=w1_lease.lease_epoch,
+        payload={"summary": "stale zombie summary"},
+        enqueued_at=t0 + timedelta(seconds=5),
+    )
+
+    # Lease expires and worker-b takes over at epoch 2
+    w2_lease = leases.acquire_lease("tenant-26", "worker-b", now=t0 + timedelta(seconds=30))
+    assert w2_lease.lease_epoch == 2
+
+    # Sink applies the delayed queue item at t0 + 32s -> atomically fenced!
+    receipt = fence.apply_write(queued_zombie, now=t0 + timedelta(seconds=32))
+    assert receipt.allowed is False
+    assert receipt.status == "zombie_epoch_rejected"
+    assert len(fence.committed_entries("tenant-26")) == 0
+    audit = fence.audit_chain_liveness("tenant-26")
+    assert audit["zombie_writes_rejected"] == 1
+    assert audit["zombie_writes_accepted"] == 0
+
+
+def test_item26_selective_intent_cancellation_blocks_named_intent_while_siblings_commit() -> None:
+    """Intent-keyed cancellation tombstones block only the named intent without killing sibling writes."""
+    t0 = datetime(2026, 6, 3, 10, 0, 0, tzinfo=UTC)
+    gen_fence = ConsolidationGenerationFence()
+    leases = ConsolidationWorkerLeaseRegistry(default_ttl_seconds=60.0)
+    fence = IntentScopedWriteFence(generation_fence=gen_fence, lease_registry=leases)
+
+    run = gen_fence.begin_run("tenant-26b")
+    lease = leases.acquire_lease("tenant-26b", "worker-live", now=t0)
+
+    fence.cancel_intent(
+        "tenant-26b",
+        "intent-drop-me",
+        reason="poisoned cluster summary",
+        now=t0 + timedelta(seconds=2),
+    )
+
+    good_a = IntentScopedWriteEnvelope(
+        tenant_id="tenant-26b",
+        worker_id="worker-live",
+        intent_id="intent-keep-1",
+        run_generation=run.generation,
+        lease_epoch=lease.lease_epoch,
+        payload={"fact": "valid-1"},
+    )
+    bad = IntentScopedWriteEnvelope(
+        tenant_id="tenant-26b",
+        worker_id="worker-live",
+        intent_id="intent-drop-me",
+        run_generation=run.generation,
+        lease_epoch=lease.lease_epoch,
+        payload={"fact": "bad"},
+    )
+    good_b = IntentScopedWriteEnvelope(
+        tenant_id="tenant-26b",
+        worker_id="worker-live",
+        intent_id="intent-keep-2",
+        run_generation=run.generation,
+        lease_epoch=lease.lease_epoch,
+        payload={"fact": "valid-2"},
+    )
+
+    r_good_a = fence.apply_write(good_a, now=t0 + timedelta(seconds=5))
+    r_bad = fence.apply_write(bad, now=t0 + timedelta(seconds=6))
+    r_good_b = fence.apply_write(good_b, now=t0 + timedelta(seconds=7))
+
+    assert r_good_a.allowed is True and r_good_a.status == "committed"
+    assert r_bad.allowed is False and r_bad.status == "intent_cancelled"
+    assert r_good_b.allowed is True and r_good_b.status == "committed"
+    committed_intents = [e.intent_id for e in fence.committed_entries("tenant-26b")]
+    assert committed_intents == ["intent-keep-1", "intent-keep-2"]
+
+
+def test_item26_superseded_run_generation_rejected_even_when_lease_still_active() -> None:
+    """Generation bump rejects queued writes from prior run_generation with zombie_epoch_rejected."""
+    t0 = datetime(2026, 6, 3, 11, 0, 0, tzinfo=UTC)
+    gen_fence = ConsolidationGenerationFence()
+    leases = ConsolidationWorkerLeaseRegistry(default_ttl_seconds=60.0)
+    fence = IntentScopedWriteFence(generation_fence=gen_fence, lease_registry=leases)
+
+    old_run = gen_fence.begin_run("tenant-26c")
+    lease = leases.acquire_lease("tenant-26c", "worker-same", now=t0)
+    gen_fence.bump_on_cancel_or_rollback("tenant-26c", reason="rollback_bad_prompt")
+
+    stale_gen_write = IntentScopedWriteEnvelope(
+        tenant_id="tenant-26c",
+        worker_id="worker-same",
+        intent_id="intent-old-gen",
+        run_generation=old_run.generation,
+        lease_epoch=lease.lease_epoch,
+        payload={"fact": "from rolled-back generation"},
+    )
+    res = fence.apply_write(stale_gen_write, now=t0 + timedelta(seconds=5))
+    assert res.allowed is False
+    assert res.status == "zombie_epoch_rejected"
+    assert "Superseded run_generation=1" in res.reason
+
+
+def test_item26_chain_liveness_audit_flags_dead_epoch_citations_until_superseded_by_live_epoch() -> (
+    None
+):
+    """Hash-chain reader treats dead-epoch entries as provisional until superseded by a live-epoch entry."""
+    t0 = datetime(2026, 6, 3, 12, 0, 0, tzinfo=UTC)
+    gen_fence = ConsolidationGenerationFence()
+    leases = ConsolidationWorkerLeaseRegistry(default_ttl_seconds=20.0, grace_period_seconds=0.0)
+    fence = IntentScopedWriteFence(generation_fence=gen_fence, lease_registry=leases)
+
+    run = gen_fence.begin_run("tenant-26d")
+    lease1 = leases.acquire_lease("tenant-26d", "worker-1", now=t0)
+    r1 = fence.apply_write(
+        IntentScopedWriteEnvelope(
+            tenant_id="tenant-26d",
+            worker_id="worker-1",
+            intent_id="intent-ep1",
+            run_generation=run.generation,
+            lease_epoch=lease1.lease_epoch,
+            payload={"step": 1},
+        ),
+        now=t0 + timedelta(seconds=5),
+    )
+    assert r1.allowed is True and r1.committed_entry_id is not None
+
+    # Worker-1 dies ungracefully and epoch 1 is marked dead; worker-2 takes over at epoch 2
+    fence.mark_epoch_dead("tenant-26d", lease1.lease_epoch)
+    lease2 = leases.acquire_lease("tenant-26d", "worker-2", now=t0 + timedelta(seconds=25))
+
+    mid_audit = fence.audit_chain_liveness("tenant-26d")
+    assert mid_audit["sequence_valid"] is True
+    assert mid_audit["provisional_dead_epoch_entry_ids"] == [r1.committed_entry_id]
+
+    # Worker-2 commits a live-epoch entry superseding r1 -> r1 is no longer un-superseded provisional
+    r2 = fence.apply_write(
+        IntentScopedWriteEnvelope(
+            tenant_id="tenant-26d",
+            worker_id="worker-2",
+            intent_id="intent-ep2-supersede",
+            run_generation=run.generation,
+            lease_epoch=lease2.lease_epoch,
+            payload={"step": 1, "reverified": True},
+            supersedes_entry_id=r1.committed_entry_id,
+        ),
+        now=t0 + timedelta(seconds=27),
+    )
+    assert r2.allowed is True
+
+    final_audit = fence.audit_chain_liveness("tenant-26d")
+    assert final_audit["sequence_valid"] is True
+    assert final_audit["provisional_dead_epoch_entry_ids"] == []
+    assert len(final_audit["authoritative_entry_ids"]) == 2

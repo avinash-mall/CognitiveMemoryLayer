@@ -7,6 +7,7 @@ __all__ = [
     "BudgetedVerificationScheduler",
     "CausalAnchorRecord",
     "CausalAnchorStore",
+    "ChainedLivenessEntry",
     "CompactionAwareReleaseDrill",
     "CompactionCycleAudit",
     "CompactionDropAuditEntry",
@@ -29,6 +30,10 @@ __all__ = [
     "HoldDrillResult",
     "HoldSurvivalDrillHarness",
     "IndependentQuorumResult",
+    "IntentCancellationTombstone",
+    "IntentFenceReceipt",
+    "IntentScopedWriteEnvelope",
+    "IntentScopedWriteFence",
     "LeaseConflictError",
     "LeaseRenewalResult",
     "LeaseWriteReceipt",
@@ -298,5 +303,27 @@ def __getattr__(name: str):
             "LeaseWriteReceipt": LeaseWriteReceipt,
             "QuarantinedLeaseWrite": QuarantinedLeaseWrite,
             "WorkerLease": WorkerLease,
+        }[name]
+    if name in {
+        "ChainedLivenessEntry",
+        "IntentCancellationTombstone",
+        "IntentFenceReceipt",
+        "IntentScopedWriteEnvelope",
+        "IntentScopedWriteFence",
+    }:
+        from .intent_write_fence import (
+            ChainedLivenessEntry,
+            IntentCancellationTombstone,
+            IntentFenceReceipt,
+            IntentScopedWriteEnvelope,
+            IntentScopedWriteFence,
+        )
+
+        return {
+            "ChainedLivenessEntry": ChainedLivenessEntry,
+            "IntentCancellationTombstone": IntentCancellationTombstone,
+            "IntentFenceReceipt": IntentFenceReceipt,
+            "IntentScopedWriteEnvelope": IntentScopedWriteEnvelope,
+            "IntentScopedWriteFence": IntentScopedWriteFence,
         }[name]
     raise AttributeError(name)
