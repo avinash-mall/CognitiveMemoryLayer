@@ -8,6 +8,12 @@ from uuid import uuid4
 
 import pytest
 
+from src.consolidation.causal_anchors import (
+    CausalAnchorStore,
+    extract_causal_anchor,
+    extract_resume_tokens,
+)
+from src.consolidation.epistemic_fidelity import evaluate_compaction_fidelity
 from src.consolidation.freshness_qualifiers import (
     FreshnessConsolidationDecayer,
     FreshnessScopedQualifier,
@@ -391,3 +397,85 @@ def test_item2_packet_builder_and_serve_status_marker_surface_staleness_receipt(
     md = builder.to_llm_context(packet, max_tokens=1500)
     assert "stale-while-revalidate" in md
     assert "unresolved-evidence" in md
+
+
+# ---------------------------------------------------------------------------
+# Item 3: causal-anchor-records-preserve-initiator-edges-when
+# ---------------------------------------------------------------------------
+
+
+def test_item3_extract_causal_anchor_preserves_initiator_prohibition_and_resume_tokens() -> None:
+    """Causal anchor extraction captures initiator edge, verbatim prohibition, and cursor tokens."""
+    text = (
+        "@lightningzero vetoed direct client billing sync at cursor=cur_88a19f. "
+        "Do not contact client billing endpoint before chk_4401 settles."
+    )
+    tokens = extract_resume_tokens(text, metadata={"stream_id": " placeholder "})
+    assert "cursor=cur_88a19f" in tokens
+    assert "chk_4401" in tokens
+
+    anchor = extract_causal_anchor(text, episode_id="ep-101", tenant_id="tenant-1")
+    assert anchor is not None
+    assert anchor.immutable is True
+    assert anchor.initiator == "@lightningzero"
+    assert anchor.action == "vetoed"
+    assert "cursor=cur_88a19f" in anchor.resume_tokens
+    assert "chk_4401" in anchor.resume_tokens
+    assert anchor.verbatim_prohibition is not None
+    assert "vetoed direct client billing sync" in anchor.verbatim_prohibition
+
+
+def test_item3_causal_anchor_store_retains_immutable_roots_and_detects_polarity_flip() -> None:
+    """`CausalAnchorStore` retains immutable stubs before episode drop and flags prohibition flips."""
+    store = CausalAnchorStore()
+    ep1 = _make_retrieved_memory(
+        "OpsLead forbade customer outreach while cursor=cur_5501 is open.",
+        metadata={"initiator": "OpsLead"},
+    )
+    stub = store.emit_before_drop(ep1)
+    assert stub is not None
+    assert len(store.list_anchors(tenant_id="tenant-1")) == 1
+
+    # Summary inverts prohibition into permission ("coordinate ... and proceed") and drops cursor
+    audit = store.audit_summary(
+        "Team is approved to coordinate customer outreach and proceed.",
+        tenant_id="tenant-1",
+    )
+    assert audit["passive_initiator_erasure"] is True
+    assert audit["corruption_suspect"] is True
+    assert "cursor=cur_5501" in audit["dropped_resume_tokens"]
+
+
+def test_item3_compaction_fidelity_flags_passive_voice_initiator_erasure() -> None:
+    """Rewriting an active initiator into passive voice ('was raised / was halted') flags fidelity loss."""
+    sources = [
+        "@alice vetoed production shard migration; never bypass staging gate.",
+    ]
+    passive_summary = "An issue was raised earlier and production shard migration was vetoed; never bypass staging gate."
+
+    res = evaluate_compaction_fidelity(sources, passive_summary, source_ids=["ep-a1"])
+    lp = res["loss_profile"]
+    assert lp["passive_initiator_erasure"] is True
+    assert "@alice" in lp["erased_initiators"]
+    assert lp["corruption_suspect"] is True
+    assert "CAUSAL_INITIATOR_ERASED" in lp["drift_polarities"]
+    assert res["advisory_only"] is True
+    assert any(s["modality"] == "causal_anchor" for s in res["preserved_decision_spans"])
+
+
+def test_item3_compaction_fidelity_flags_lost_resume_cursors_and_passes_when_intact() -> None:
+    """Dropping machine-usable resume cursors triggers `DROPPED_RESUME_CURSOR`, while preserving passes."""
+    sources = [
+        "SecBot initiated log replay from cursor=cur_91be7 at checkpoint=chk_2048.",
+    ]
+    lost_cursor_summary = "SecBot initiated log replay from the previous checkpoint."
+    res_lost = evaluate_compaction_fidelity(sources, lost_cursor_summary, source_ids=["ep-r1"])
+    assert "cursor=cur_91be7" in res_lost["loss_profile"]["dropped_resume_tokens"]
+    assert "checkpoint=chk_2048" in res_lost["loss_profile"]["dropped_resume_tokens"]
+    assert "DROPPED_RESUME_CURSOR" in res_lost["loss_profile"]["drift_polarities"]
+    assert res_lost["advisory_only"] is True
+
+    intact_summary = "SecBot initiated log replay from cursor=cur_91be7 at checkpoint=chk_2048."
+    res_ok = evaluate_compaction_fidelity(sources, intact_summary, source_ids=["ep-r1"])
+    assert res_ok["loss_profile"]["passive_initiator_erasure"] is False
+    assert res_ok["loss_profile"]["dropped_resume_tokens"] == []

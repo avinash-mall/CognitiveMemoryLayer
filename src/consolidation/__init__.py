@@ -1,12 +1,16 @@
 """Consolidation: episodic to neocortical migration and summarization."""
 
 __all__ = [
+    "CausalAnchorRecord",
+    "CausalAnchorStore",
     "ConsolidationReport",
     "ConsolidationWorker",
     "FreshnessConsolidationDecayer",
     "FreshnessDecayReport",
     "FreshnessScopedQualifier",
     "StalenessReceipt",
+    "extract_causal_anchor",
+    "extract_resume_tokens",
 ]
 
 
@@ -37,5 +41,24 @@ def __getattr__(name: str):
             "FreshnessDecayReport": FreshnessDecayReport,
             "FreshnessScopedQualifier": FreshnessScopedQualifier,
             "StalenessReceipt": StalenessReceipt,
+        }[name]
+    if name in {
+        "CausalAnchorRecord",
+        "CausalAnchorStore",
+        "extract_causal_anchor",
+        "extract_resume_tokens",
+    }:
+        from .causal_anchors import (
+            CausalAnchorRecord,
+            CausalAnchorStore,
+            extract_causal_anchor,
+            extract_resume_tokens,
+        )
+
+        return {
+            "CausalAnchorRecord": CausalAnchorRecord,
+            "CausalAnchorStore": CausalAnchorStore,
+            "extract_causal_anchor": extract_causal_anchor,
+            "extract_resume_tokens": extract_resume_tokens,
         }[name]
     raise AttributeError(name)

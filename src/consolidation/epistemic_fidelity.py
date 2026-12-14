@@ -1210,6 +1210,21 @@ def evaluate_compaction_fidelity(
                         ]
                         per_source_measurement_spans.extend(matched_clauses or [src_txt_d])
 
+    # Causal Anchor Records: passive-voice initiator erasure & resume token loss (v3.4 frontier 3/66)
+    from .causal_anchors import audit_causal_anchor_survival
+
+    causal_audit = audit_causal_anchor_survival(
+        clean_sources,
+        tgt_str,
+        source_ids=source_ids,
+        source_metadata=source_metadata,
+    )
+    passive_initiator_erasure = bool(causal_audit["passive_initiator_erasure"])
+    erased_initiators: list[str] = list(causal_audit["erased_initiators"])
+    dropped_resume_tokens: list[str] = list(causal_audit["dropped_resume_tokens"])
+    causal_corruption_suspect = bool(causal_audit["corruption_suspect"])
+    causal_anchor_spans: list[str] = list(causal_audit["causal_anchor_spans"])
+
     advisory_only = (
         dropped_negations > 0
         or dropped_deontic_holds > 0
@@ -1232,6 +1247,9 @@ def evaluate_compaction_fidelity(
         or bool(averaged_contradiction_pairs)
         or bool(promoted_scoped_overrides)
         or bool(synthesized_collapsed_numbers)
+        or passive_initiator_erasure
+        or bool(dropped_resume_tokens)
+        or causal_corruption_suspect
     )
 
     max_src = max(source_confidences) if source_confidences else base_target_confidence
@@ -1261,7 +1279,9 @@ def evaluate_compaction_fidelity(
         + 0.18 * bool(laundered_trace_to_result)
         + 0.18 * bool(averaged_contradiction_pairs)
         + 0.18 * bool(promoted_scoped_overrides)
-        + 0.20 * bool(synthesized_collapsed_numbers),
+        + 0.20 * bool(synthesized_collapsed_numbers)
+        + 0.18 * bool(passive_initiator_erasure or causal_corruption_suspect)
+        + 0.15 * bool(dropped_resume_tokens),
     )
     confidence_ceiling = round(
         max(
@@ -1308,6 +1328,11 @@ def evaluate_compaction_fidelity(
         if s_low not in seen_clauses and s_low not in tgt_lower:
             seen_clauses.add(s_low)
             candidates.append((0, span_txt, "per_source_measurement"))
+    for span_txt in causal_anchor_spans:
+        s_low = span_txt.lower()
+        if s_low not in seen_clauses and s_low not in tgt_lower:
+            seen_clauses.add(s_low)
+            candidates.append((0, span_txt, "causal_anchor"))
     for span_txt in scoped_negative_spans:
         s_low = span_txt.lower()
         if s_low not in seen_clauses and s_low not in tgt_lower:
@@ -1443,6 +1468,10 @@ def evaluate_compaction_fidelity(
         drift_polarities.append("SCOPE_PROMOTED")
     if synthesized_collapsed_numbers and "COLLAPSED_MEASUREMENT" not in drift_polarities:
         drift_polarities.append("COLLAPSED_MEASUREMENT")
+    if passive_initiator_erasure and "CAUSAL_INITIATOR_ERASED" not in drift_polarities:
+        drift_polarities.append("CAUSAL_INITIATOR_ERASED")
+    if dropped_resume_tokens and "DROPPED_RESUME_CURSOR" not in drift_polarities:
+        drift_polarities.append("DROPPED_RESUME_CURSOR")
 
     loss_profile: dict[str, Any] = {
         "dropped_negations": dropped_negations,
@@ -1455,6 +1484,10 @@ def evaluate_compaction_fidelity(
         "dropped_constraint_tensions": dropped_constraint_tensions,
         "minted_numbers": minted_numbers,
         "synthesized_collapsed_numbers": synthesized_collapsed_numbers,
+        "passive_initiator_erasure": passive_initiator_erasure,
+        "erased_initiators": erased_initiators,
+        "dropped_resume_tokens": dropped_resume_tokens,
+        "corruption_suspect": causal_corruption_suspect,
         "modality_inversions": modality_inversions,
         "hint_degradations": hint_degradations,
         "constraint_survival_rate": constraint_survival_rate,
@@ -1547,6 +1580,7 @@ def evaluate_compaction_fidelity(
         "cost_anchors": cost_anchors,
         "cost_stripped": cost_stripped,
         "choice_sets_preserved": choice_sets_preserved,
+        "causal_anchors": causal_audit["anchors"],
     }
     if is_reconstructed_provenance:
         out["provenance_kind"] = "reconstructed"
