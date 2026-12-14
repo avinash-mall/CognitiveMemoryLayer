@@ -34,6 +34,15 @@ from src.forgetting.actions import ForgettingAction, ForgettingOperation
 from src.forgetting.executor import ForgettingExecutor
 from src.forgetting.scorer import RelevanceScorer, ScorerConfig
 from src.intrinsic import CandidateFeatureReceipt, SelectorReceiptLedger
+from src.memory.hippocampal import (
+    EVIDENCE_AUTHORED,
+    EVIDENCE_EXISTS,
+    EVIDENCE_UNATTESTED,
+    SCHEME_ED25519,
+    SCHEME_HMAC_SUBKEY,
+    AgentWitnessSigner,
+    WitnessTokenVerifier,
+)
 from src.memory.neocortical.schemas import FactCategory
 from src.retrieval import (
     GraphEdge,
@@ -1682,3 +1691,171 @@ def test_item42_validation_duplicate_keys_and_unclosed_confidence_penalty() -> N
     rc = ledger.scan_and_file_recheck_debt(now=t0 + timedelta(seconds=30))[0]
     with pytest.raises(PermissionError):
         ledger.clear_recheck_debt(rc.recheck_id, closer_id="intruder", new_artifact_id="art-y")
+
+
+# ---------------------------------------------------------------------------
+# Item 43: write-time-witness-tokens-read-backs-must-prove
+# ---------------------------------------------------------------------------
+
+
+def test_item43_ed25519_per_principal_keys_prevent_concurrent_writer_collision() -> None:
+    """Two concurrent principals writing identical text cannot be confused on read-back."""
+    signer_a = AgentWitnessSigner("agent-alpha", scheme=SCHEME_ED25519)
+    signer_b = AgentWitnessSigner("agent-beta", scheme=SCHEME_ED25519)
+    assert signer_a.key_commitment != signer_b.key_commitment
+
+    reg_a = signer_a.export_registration()
+    reg_b = signer_b.export_registration()
+    # Verifier receives ONLY public Ed25519 verification keys (zero signing secrets!)
+    assert reg_a.public_key_hex != "" and reg_a.hmac_verifier_subkey_hex == ""
+
+    verifier = WitnessTokenVerifier()
+    verifier.register_principal(reg_a)
+    verifier.register_principal(reg_b)
+
+    identical_body = "Deploy freeze lifted for payments cluster eu-west-1."
+    tok_a = signer_a.mint_witness_token(identical_body, tenant_id="t-wit", write_epoch=7)
+    tok_b = signer_b.mint_witness_token(identical_body, tenant_id="t-wit", write_epoch=7)
+
+    # agent-alpha reading its own write -> 'authored'
+    own_check = verifier.verify_readback(
+        identical_body,
+        expected_principal_id="agent-alpha",
+        expected_tenant_id="t-wit",
+        metadata=tok_a.attach_to_metadata(),
+    )
+    assert own_check.evidence_class == EVIDENCE_AUTHORED
+    assert own_check.is_self_authored is True
+    assert own_check.attested_principal_id == "agent-alpha"
+    assert own_check.rerank_weight_multiplier == 1.0
+
+    # agent-alpha reading agent-beta's identical-payload write -> 'exists' (third-party!)
+    collision_check = verifier.verify_readback(
+        identical_body,
+        expected_principal_id="agent-alpha",
+        expected_tenant_id="t-wit",
+        metadata=tok_b.attach_to_metadata(),
+    )
+    assert collision_check.evidence_class == EVIDENCE_EXISTS
+    assert collision_check.is_self_authored is False
+    assert collision_check.signature_valid is True
+    assert collision_check.attested_principal_id == "agent-beta"
+    assert collision_check.rerank_weight_multiplier == pytest.approx(0.75)
+
+
+def test_item43_hmac_subkey_scheme_and_post_write_tamper_detection() -> None:
+    """Per-principal HMAC subkeys detect content mutation and cross-principal forgery."""
+    signer_1 = AgentWitnessSigner("worker-1", scheme=SCHEME_HMAC_SUBKEY)
+    signer_2 = AgentWitnessSigner("worker-2", scheme=SCHEME_HMAC_SUBKEY)
+    verifier = WitnessTokenVerifier()
+    verifier.register_principal(signer_1.export_registration())
+    verifier.register_principal(signer_2.export_registration())
+
+    tok = signer_1.mint_witness_token("Max retry count is 3.", tenant_id="t1", write_epoch=1)
+    assert (
+        verifier.verify_readback(
+            "Max retry count is 3.",
+            expected_principal_id="worker-1",
+            expected_tenant_id="t1",
+            metadata=tok.attach_to_metadata(),
+        ).evidence_class
+        == EVIDENCE_AUTHORED
+    )
+
+    # Mutating stored text invalidates content_hash -> tampered=True, evidence_class='exists'
+    tampered_body = verifier.verify_readback(
+        "Max retry count is 99.",
+        expected_principal_id="worker-1",
+        expected_tenant_id="t1",
+        metadata=tok.attach_to_metadata(),
+    )
+    assert tampered_body.signature_valid is False
+    assert tampered_body.tampered is True
+    assert tampered_body.evidence_class == EVIDENCE_EXISTS
+    assert tampered_body.reason == "content_hash_tampered"
+
+    # Forging principal_id inside metadata fails key/signature check
+    forged_dict = tok.to_dict()
+    forged_dict["principal_id"] = "worker-2"
+    forged_dict["key_id"] = signer_2.key_id
+    forged_res = verifier.verify_readback(
+        "Max retry count is 3.",
+        expected_principal_id="worker-2",
+        expected_tenant_id="t1",
+        metadata={"write_witness": forged_dict},
+    )
+    assert forged_res.signature_valid is False
+    assert forged_res.tampered is True
+
+
+def test_item43_derived_summary_witness_chains_and_orphan_downgrade() -> None:
+    """Summaries inherit parent witness digests; orphaned parent chains downgrade to unattested."""
+    ep_signer = AgentWitnessSigner("ingest-agent")
+    sleep_signer = AgentWitnessSigner("consolidation-agent")
+    verifier = WitnessTokenVerifier()
+    verifier.register_principal(ep_signer.export_registration())
+    verifier.register_principal(sleep_signer.export_registration())
+
+    p1 = ep_signer.mint_witness_token("Episode 1 raw fact.", tenant_id="t-sum")
+    p2 = ep_signer.mint_witness_token("Episode 2 raw fact.", tenant_id="t-sum")
+
+    summary_tok = sleep_signer.mint_summary_witness(
+        "Consolidated summary of episodes 1 and 2.",
+        [p1, p2],
+        tenant_id="t-sum",
+    )
+
+    # Valid when both parent witness digests are known
+    ok_chain = verifier.verify_readback(
+        "Consolidated summary of episodes 1 and 2.",
+        expected_principal_id="consolidation-agent",
+        expected_tenant_id="t-sum",
+        metadata=summary_tok.attach_to_metadata(),
+        known_valid_witness_digests={p1.witness_digest, p2.witness_digest},
+    )
+    assert ok_chain.evidence_class == EVIDENCE_AUTHORED
+
+    # Orphaned when parent p2 witness was revoked/missing -> 'unattested'
+    orphaned = verifier.verify_readback(
+        "Consolidated summary of episodes 1 and 2.",
+        expected_principal_id="consolidation-agent",
+        expected_tenant_id="t-sum",
+        metadata=summary_tok.attach_to_metadata(),
+        known_valid_witness_digests={p1.witness_digest},
+    )
+    assert orphaned.evidence_class == EVIDENCE_UNATTESTED
+    assert orphaned.reason == "orphaned_parent_witness_chain"
+    assert orphaned.rerank_weight_multiplier == pytest.approx(0.55)
+
+
+def test_item43_retrieved_memory_integration_and_registration_validation() -> None:
+    """RetrievedMemory records without witness tokens downgrade to 'unattested'; bad registrations fail."""
+    with pytest.raises(ValueError, match="non-empty"):
+        AgentWitnessSigner("")
+    with pytest.raises(ValueError, match="32 bytes"):
+        AgentWitnessSigner("a1", private_seed_bytes=b"short")
+
+    signer = AgentWitnessSigner("agent-z")
+    bad_reg = signer.export_registration()
+    tampered_reg = type(bad_reg)(
+        principal_id=bad_reg.principal_id,
+        key_id=bad_reg.key_id,
+        scheme=bad_reg.scheme,
+        key_commitment="0" * 32,
+        public_key_hex=bad_reg.public_key_hex,
+    )
+    verifier = WitnessTokenVerifier()
+    with pytest.raises(ValueError, match="key_commitment mismatch"):
+        verifier.register_principal(tampered_reg)
+
+    unattested_rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="t-rm",
+        type=MemoryType.EPISODIC_EVENT,
+        text="Legacy episode with no write witness.",
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+    rm = RetrievedMemory(record=unattested_rec, relevance_score=0.9, retrieval_source="episodic")
+    res = verifier.verify_readback(rm, expected_principal_id="agent-z")
+    assert res.evidence_class == EVIDENCE_UNATTESTED
+    assert res.reason == "missing_witness_token"
