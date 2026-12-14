@@ -32,6 +32,13 @@ from src.intrinsic.execution_manifest import (
     ManifestForkedVerdictCache,
     evaluate_manifest_divergence,
 )
+from src.memory.hippocampal.clock_provenance import (
+    ClockAnchor,
+    ClockTier,
+    ScopeViolationRecord,
+    classify_absence_semantics,
+    compute_scoped_interval,
+)
 from src.memory.hippocampal.revision_pointers import (
     SourceRevisionRegistry,
     VersionPinnedPointer,
@@ -58,6 +65,7 @@ from src.retrieval.span_verification import (
     EvidenceSpanStore,
     compute_span_hash,
 )
+from src.retrieval.temporal_engine import HippocampalTimeCellEngine
 from src.utils.embeddings import EmbeddingResult
 
 
@@ -1118,3 +1126,135 @@ def test_item8_packet_builder_and_reality_monitor_surface_unanchored_verified() 
     )
     assert verdict.verification_status == "unanchored_verified"
     assert str(unanchored.record.id) in verdict.unanchored_verified_ids
+
+
+# ---------------------------------------------------------------------------
+# Item 9: clock-provenance-typed-anchors-stamps-carry-their
+# ---------------------------------------------------------------------------
+
+
+def test_item9_cross_scope_interval_subtraction_rejected_into_scope_violation() -> None:
+    """Interval subtraction across distinct `scope_id`s is rejected and logged to `violation_ledger`."""
+    t1 = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 1, 10, 5, tzinfo=UTC)
+    a1 = ClockAnchor(
+        timestamp=t1,
+        clock_id="ntp:eu-1",
+        clock_source="ntp_synced",
+        clock_tier=int(ClockTier.NTP_SYNCED),
+        scope_id="cache:shard-a",
+    )
+    a2 = ClockAnchor(
+        timestamp=t2,
+        clock_id="ntp:eu-1",
+        clock_source="ntp_synced",
+        clock_tier=int(ClockTier.NTP_SYNCED),
+        scope_id="cache:shard-b",
+    )
+
+    ledger: list[ScopeViolationRecord] = []
+    res = compute_scoped_interval(a1, a2, violation_ledger=ledger)
+    assert res.admissible is False
+    assert res.duration_seconds is None
+    assert res.scope_violation is not None
+    assert len(ledger) == 1
+    assert ledger[0].start_scope_id == "cache:shard-a"
+    assert ledger[0].end_scope_id == "cache:shard-b"
+
+
+def test_item9_heterogeneous_clock_tiers_emit_clock_mismatch_warning() -> None:
+    """Same-scope anchors from different clock tiers compute duration with `clock_mismatch` warning."""
+    t1 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 1, 12, 2, tzinfo=UTC)
+    authority = ClockAnchor(
+        timestamp=t1,
+        clock_id="ledger:stripe",
+        clock_source="external_authority",
+        clock_tier=int(ClockTier.EXTERNAL_AUTHORITY),
+        scope_id="order:991",
+    )
+    local_dev = ClockAnchor(
+        timestamp=t2,
+        clock_id="client:laptop-7",
+        clock_source="local_monotonic",
+        clock_tier=int(ClockTier.LOCAL_MONOTONIC),
+        timezone="America/New_York",
+        scope_id="order:991",
+    )
+
+    res = compute_scoped_interval(authority, local_dev)
+    assert res.admissible is True
+    assert res.duration_seconds == pytest.approx(120.0)
+    assert res.clock_mismatch is True
+    assert res.clock_mismatch_warning is not None
+    assert "ledger:stripe" in res.clock_mismatch_warning
+    assert "client:laptop-7" in res.clock_mismatch_warning
+
+
+def test_item9_silence_vs_explicit_nil_absence_semantics() -> None:
+    """`classify_absence_semantics` separates explicit nil samples from unreported silence windows."""
+    t0 = datetime.now(UTC)
+    obs = ClockAnchor(timestamp=t0, clock_id="c1")
+    nil_anc = ClockAnchor(timestamp=t0, clock_id="c1", absence_semantics="explicit_nil")
+    sil_anc = ClockAnchor(timestamp=t0, clock_id="c1", absence_semantics="no_data_reported")
+
+    assert classify_absence_semantics(obs) == "observed_value"
+    assert classify_absence_semantics(nil_anc) == "explicit_nil_at_known_time"
+    assert classify_absence_semantics(sil_anc) == "unreported_silence_window"
+
+
+def test_item9_temporal_engine_refuses_cross_scope_span_and_warns_on_clock_mismatch() -> None:
+    """`HippocampalTimeCellEngine` blocks cross-scope span subtraction and surfaces clock mismatches."""
+    t1 = datetime(2026, 11, 1, 9, 0, tzinfo=UTC)
+    t2 = datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
+
+    ep_a = _make_retrieved_memory(
+        "Sampled queue depth = 0 on shard-a.",
+        metadata={
+            "event_date": "2026-11-01",
+            **ClockAnchor(
+                timestamp=t1,
+                clock_id="ntp:node-1",
+                clock_source="ntp_synced",
+                clock_tier=int(ClockTier.NTP_SYNCED),
+                scope_id="shard-a",
+            ).to_metadata(),
+        },
+    )
+    ep_b_cross = _make_retrieved_memory(
+        "Sampled queue depth = 42 on shard-b.",
+        metadata={
+            "event_date": "2026-11-10",
+            **ClockAnchor(
+                timestamp=t2,
+                clock_id="local:node-2",
+                clock_source="local_monotonic",
+                clock_tier=int(ClockTier.LOCAL_MONOTONIC),
+                scope_id="shard-b",
+            ).to_metadata(),
+        },
+    )
+
+    cross_block = HippocampalTimeCellEngine.build_timeline_block([ep_a, ep_b_cross])
+    assert "Overall span" not in cross_block
+    assert "scope_violation" in cross_block
+    assert "clock_mismatch" in cross_block
+
+    # Same scope, different clocks -> Overall span rendered WITH clock warning
+    ep_a2 = _make_retrieved_memory(
+        "Sampled queue depth = 15 on shard-a.",
+        metadata={
+            "event_date": "2026-11-10",
+            **ClockAnchor(
+                timestamp=t2,
+                clock_id="local:node-2",
+                clock_source="local_monotonic",
+                clock_tier=int(ClockTier.LOCAL_MONOTONIC),
+                scope_id="shard-a",
+            ).to_metadata(),
+        },
+    )
+    same_scope_block = HippocampalTimeCellEngine.build_timeline_block([ep_a, ep_a2])
+    assert "Overall span" in same_scope_block
+    assert "9 days" in same_scope_block
+    assert "clock_mismatch" in same_scope_block
