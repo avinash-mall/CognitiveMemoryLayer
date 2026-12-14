@@ -28,6 +28,13 @@ from .execution_manifest import (
     ManifestForkedVerdictCache,
     evaluate_manifest_divergence,
 )
+from .guard_telemetry import (
+    FalsificationEpisode,
+    FalsificationProbeSpec,
+    GuardCheckTelemetry,
+    GuardHealthStatus,
+    normalize_guard_verdict,
+)
 from .logit_interface import (
     KNNMemoryDatastore,
     KNNMemoryLogitsProcessor,
@@ -74,7 +81,11 @@ __all__ = [
     "CrossSpaceProjector",
     "DynamicLoRARouter",
     "ExecutionManifest",
+    "FalsificationEpisode",
+    "FalsificationProbeSpec",
     "ForkedVerdictRecord",
+    "GuardCheckTelemetry",
+    "GuardHealthStatus",
     "HiddenStatePooler",
     "HiddenToEmbeddingProjector",
     "IntrinsicController",
@@ -104,4 +115,5 @@ __all__ = [
     "get_model_profile_registry",
     "get_tiered_intrinsic_store",
     "get_tokenizer_registry",
+    "normalize_guard_verdict",
 ]

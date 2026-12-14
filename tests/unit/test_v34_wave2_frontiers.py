@@ -44,6 +44,10 @@ from src.forgetting import (
     InvalidationFence,
     InvalidationFenceRefusalError,
 )
+from src.intrinsic import (
+    FalsificationProbeSpec,
+    GuardCheckTelemetry,
+)
 from src.memory.orchestrator import MemoryOrchestrator
 from src.retrieval.packet_builder import MemoryPacketBuilder, get_serve_status_marker
 
@@ -942,3 +946,132 @@ def test_item18_golden_suite_aggregates_health_metrics_by_hold_class() -> None:
     assert metrics["drills_run"] == 2
     assert metrics["by_hold_class"]["billing_moratorium"]["passed"] == 1
     assert metrics["by_hold_class"]["schema_lock"]["passed"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Item 19: never-said-no-check-telemetry-falsification-probes
+# ---------------------------------------------------------------------------
+
+
+def test_item19_rolling_counters_and_silent_green_demotion_alert() -> None:
+    """A guard that passes N runs with 0 rejections and no probe triggers silent_green demotion."""
+    telemetry = GuardCheckTelemetry(
+        window_size=50,
+        silent_green_min_runs=10,
+        rebreak_interval_seconds=3600.0,
+    )
+    now = datetime.now(UTC)
+    for idx in range(12):
+        telemetry.record_verdict(
+            "write_gate_pii",
+            "store",
+            config_fingerprint="wg-v1",
+            timestamp=now - timedelta(seconds=12 - idx),
+        )
+    telemetry.record_verdict(
+        "write_gate_pii",
+        "abstain",
+        config_fingerprint="wg-v1",
+        timestamp=now,
+    )
+
+    health = telemetry.evaluate_health("write_gate_pii", config_fingerprint="wg-v1", now=now)
+    assert health.pass_count == 12
+    assert health.reject_count == 0
+    assert health.abstain_count == 1
+    assert health.last_negative_ts is None
+    assert health.silent_green is True
+    assert health.alert_code == "silent_green"
+    assert health.effective_authority == "demoted_advisory"
+    assert "write_gate_pii" in telemetry.due_for_rebreak(now=now)
+
+
+def test_item19_reason_graded_falsification_probe_recertifies_silent_green_guard() -> None:
+    """Commitment-seeded negative-control probe with matching reason & mandatory restore recertifies."""
+    telemetry = GuardCheckTelemetry(silent_green_min_runs=5, rebreak_interval_seconds=3600.0)
+    now = datetime.now(UTC)
+    for _ in range(6):
+        telemetry.record_verdict("ca1_reality_monitor", "supported", timestamp=now)
+
+    restored_called = False
+
+    def _restore() -> None:
+        nonlocal restored_called
+        restored_called = True
+
+    probe = FalsificationProbeSpec(
+        probe_id="probe-speaker-swap",
+        check_id="ca1_reality_monitor",
+        seeded_commitment="Reject queries attributing Alice's memory to Bob",
+        negative_control_input={"query": "When did Bob move to Tokyo?", "speaker": "Alice"},
+        expected_reason_substring="speaker_attribution_mismatch",
+    )
+    ep = telemetry.run_falsification_probe(
+        probe,
+        guard_fn=lambda _inp: ("speaker_swap", "speaker_attribution_mismatch: Alice != Bob"),
+        restore_fn=_restore,
+        now=now,
+    )
+    assert restored_called is True
+    assert ep.restored_at is not None
+    assert ep.witnessed_reject is True
+    assert ep.reason_graded_match is True
+    assert ep.certified is True
+
+    health = telemetry.evaluate_health("ca1_reality_monitor", now=now)
+    assert health.silent_green is False
+    assert health.effective_authority == "hard_gate"
+    assert health.alert_code == ""
+
+
+def test_item19_negative_control_wrong_reason_or_pass_marks_unverified_guard() -> None:
+    """Rejecting for the wrong reason or passing a negative control marks unverified_guard."""
+    telemetry = GuardCheckTelemetry(silent_green_min_runs=5)
+    now = datetime.now(UTC)
+    probe = FalsificationProbeSpec(
+        probe_id="probe-ssn",
+        check_id="write_gate_pii",
+        seeded_commitment="Never store unredacted SSN patterns",
+        negative_control_input="SSN 123-45-6789",
+        expected_reason_substring="pii_ssn_detected",
+    )
+
+    # Rejects, but for unrelated token-length reason -> fails reason grading!
+    ep_wrong_reason = telemetry.run_falsification_probe(
+        probe,
+        guard_fn=lambda _inp: ("reject", "chunk_too_short"),
+        now=now,
+    )
+    assert ep_wrong_reason.witnessed_reject is True
+    assert ep_wrong_reason.reason_graded_match is False
+    assert ep_wrong_reason.certified is False
+
+    health = telemetry.evaluate_health("write_gate_pii", now=now)
+    assert health.failed_negative_control is True
+    assert health.effective_authority == "unverified_guard"
+    assert health.alert_code == "negative_control_failed"
+
+
+def test_item19_evidence_age_expiry_schedules_rebreak_when_red_flip_ages_out() -> None:
+    """A guard whose last real rejection aged past rebreak_interval_seconds becomes rebreak_overdue."""
+    telemetry = GuardCheckTelemetry(
+        silent_green_min_runs=50,
+        rebreak_interval_seconds=600.0,
+    )
+    t0 = datetime.now(UTC)
+    telemetry.record_verdict(
+        "write_gate_novelty",
+        "skip",
+        reason="low_salience",
+        fault_signature="low_salience",
+        timestamp=t0,
+    )
+    fresh = telemetry.evaluate_health("write_gate_novelty", now=t0 + timedelta(seconds=120))
+    assert fresh.effective_authority == "hard_gate"
+    assert fresh.distinct_faults_caught == 1
+
+    aged = telemetry.evaluate_health("write_gate_novelty", now=t0 + timedelta(seconds=900))
+    assert aged.uncalibrated_by_age is True
+    assert aged.alert_code == "rebreak_overdue"
+    assert aged.effective_authority == "demoted_advisory"
+    assert "write_gate_novelty" in telemetry.due_for_rebreak(now=t0 + timedelta(seconds=900))
