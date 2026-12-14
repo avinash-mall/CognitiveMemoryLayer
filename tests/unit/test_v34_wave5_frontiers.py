@@ -11,9 +11,15 @@ import pytest
 
 from cml.storage.sqlite_store import SQLiteMemoryStore
 from src.consolidation import (
+    BRANCH_ESCALATED_ABSORBED_TOMBSTONED,
+    BRANCH_ESCALATED_PERMANENT_FORK,
+    BRANCH_PARTIALLY_RECONCILED,
+    BRANCH_READMITTED_MERGED,
     DECISION_ALLOW_DIRECT_UPDATE,
     DECISION_PROMOTE_RULE_CHANGE,
     DECISION_SCOPED_EPISODIC_EXCEPTION,
+    ESCALATION_ABSORB_WITH_TOMBSTONES,
+    ESCALATION_DECLARE_PERMANENT_FORK,
     POLICY_RECORD_OPTIMIZING,
     POLICY_SUBSTANCE_PRESERVING,
     STATE_HEALTHY,
@@ -24,6 +30,8 @@ from src.consolidation import (
     ConsolidationWorker,
     ContradictionRecurrenceAdjudicator,
     LedgerRecallDivergenceAuditor,
+    ReadmissionProbe,
+    ReconciliationQuarantineManager,
     StreamLivenessMonitor,
 )
 from src.consolidation.migrator import ConsolidationMigrator
@@ -1680,3 +1688,240 @@ def test_item53_backfill_confidence_gating_and_guard_telemetry_integration() -> 
     )
     assert health.pass_count == 1
     assert health.reject_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Item 54: reconciliation-bearing-quarantine-quarantined
+# ---------------------------------------------------------------------------
+
+
+def test_item54_novelty_ranking_prioritizes_unseen_agent_deltas_over_stale_high_availability() -> (
+    None
+):
+    """Novel quarantined agent branches outrank always-online agents holding only already-shared records."""
+    mgr = ReconciliationQuarantineManager(novelty_weight=0.85)
+    shared = [
+        _make_record("Shared baseline rule alpha", key="rule:alpha"),
+        _make_record("Shared baseline rule beta", key="rule:beta"),
+    ]
+
+    # Always-online agent holds only duplicate records already in shared store
+    mgr.quarantine_branch(
+        "tenant-54",
+        branch_id="br-stale-online",
+        source_agent_id="agent-online",
+        availability_score=0.99,
+    )
+    mgr.append_delta(
+        "tenant-54",
+        "br-stale-online",
+        memory_id="m-dup-1",
+        claim_key="rule:alpha",
+        content_text="Shared baseline rule alpha",
+    )
+
+    # Intermittent background agent learned 2 genuinely unseen deltas
+    mgr.quarantine_branch(
+        "tenant-54",
+        branch_id="br-novel-edge",
+        source_agent_id="agent-edge",
+        availability_score=0.30,
+    )
+    mgr.append_delta(
+        "tenant-54",
+        "br-novel-edge",
+        memory_id="m-new-1",
+        claim_key="rule:gamma",
+        content_text="Edge worker discovered GPU ECC retry threshold 4",
+    )
+    mgr.append_delta(
+        "tenant-54",
+        "br-novel-edge",
+        memory_id="m-new-2",
+        claim_key="rule:delta",
+        content_text="Edge worker calibrated NVLink backoff 120ms",
+    )
+
+    ranked = mgr.rank_sources_by_novelty("tenant-54", shared)
+    assert len(ranked) == 2
+    assert ranked[0].branch_id == "br-novel-edge"
+    assert ranked[0].novelty_fraction == pytest.approx(1.0)
+    assert ranked[1].branch_id == "br-stale-online"
+    assert ranked[1].novelty_fraction == pytest.approx(0.0)
+
+
+def test_item54_micro_sleep_readmission_probe_merges_resolved_deltas_with_depth_discount() -> None:
+    """Micro-sleep probes shrink quarantine delta ledger as conflicts resolve and discount by 0.5**depth."""
+    t0 = datetime(2026, 8, 12, 10, 0, 0, tzinfo=UTC)
+    mgr = ReconciliationQuarantineManager()
+    mgr.quarantine_branch(
+        "tenant-54",
+        branch_id="br-fleet-2",
+        source_agent_id="agent-worker-2",
+        fork_depth=2,
+        diverged_at=t0,
+    )
+
+    mgr.append_delta(
+        "tenant-54",
+        "br-fleet-2",
+        memory_id="mem-cache",
+        claim_key="svc:cache:backend",
+        content_text="Valkey 8 cluster",
+        confidence=0.80,
+        causal_anchor_refs=["anc-cache-approval"],
+        readmission_probe=ReadmissionProbe(
+            required_shared_keys=("svc:cache:approved",),
+            forbid_conflicting_key=True,
+        ),
+        recorded_at=t0,
+    )
+    mgr.append_delta(
+        "tenant-54",
+        "br-fleet-2",
+        memory_id="mem-db",
+        claim_key="svc:db:primary",
+        content_text="CockroachDB multi-region",
+        confidence=0.88,
+        readmission_probe=ReadmissionProbe(forbid_conflicting_key=True),
+        recorded_at=t0,
+    )
+
+    # Cycle 1: cache approval present, db primary still conflicts with PostgreSQL 16
+    shared_cycle_1 = [
+        _make_record("Approved cache migration", key="svc:cache:approved"),
+        _make_record("PostgreSQL 16", key="svc:db:primary"),
+    ]
+    rep1 = mgr.run_micro_sleep_reconciliation_pass(
+        "tenant-54", shared_cycle_1, now=t0 + timedelta(hours=6)
+    )
+    assert rep1.deltas_merged == 1
+    assert rep1.deltas_remaining_quarantined == 1
+    ledger = mgr.get_ledger("tenant-54", "br-fleet-2")
+    assert ledger is not None
+    assert ledger.state == BRANCH_PARTIALLY_RECONCILED
+    assert len(ledger.deltas) == 1
+    assert rep1.merges[0].provenance_discount == pytest.approx(0.25)
+    assert rep1.merges[0].merged_confidence == pytest.approx(0.20)
+    assert rep1.merges[0].causal_anchor_refs == ("anc-cache-approval",)
+
+    # Cycle 2: conflicting svc:db:primary retired from shared store -> remaining delta merges!
+    shared_cycle_2 = [
+        _make_record("Approved cache migration", key="svc:cache:approved"),
+    ]
+    rep2 = mgr.run_micro_sleep_reconciliation_pass(
+        "tenant-54", shared_cycle_2, now=t0 + timedelta(hours=12)
+    )
+    assert rep2.deltas_merged == 1
+    assert rep2.branches_fully_readmitted == 1
+    assert ledger.state == BRANCH_READMITTED_MERGED
+    assert ledger.deltas == []
+
+
+def test_item54_declarative_corroboration_and_named_predicate_gating() -> None:
+    """ReadmissionProbe enforces min_corroborating_agents and registered pure-Python predicates."""
+    mgr = ReconciliationQuarantineManager()
+    mgr.register_probe_predicate(
+        "requires_causal_anchor",
+        lambda delta, _shared: len(delta.causal_anchor_refs) >= 1,
+    )
+    mgr.quarantine_branch("tenant-54", branch_id="br-pred", source_agent_id="agent-1")
+
+    # Uncorroborated delta (only 1 agent < 2 required)
+    mgr.append_delta(
+        "tenant-54",
+        "br-pred",
+        memory_id="m-uncorr",
+        claim_key="net:mtu",
+        content_text="Jumbo frames MTU 9000",
+        causal_anchor_refs=["anc-1"],
+        readmission_probe=ReadmissionProbe(
+            min_corroborating_agents=2,
+            predicate_name="requires_causal_anchor",
+        ),
+    )
+    r_hold = mgr.run_micro_sleep_reconciliation_pass("tenant-54", [])
+    assert r_hold.deltas_merged == 0
+    assert r_hold.deltas_remaining_quarantined == 1
+
+    # Second branch with 2 corroborating agents + causal anchor passes immediately
+    mgr.quarantine_branch("tenant-54", branch_id="br-corr", source_agent_id="agent-1")
+    mgr.append_delta(
+        "tenant-54",
+        "br-corr",
+        memory_id="m-corr",
+        claim_key="net:mtu_verified",
+        content_text="Jumbo frames MTU 9000 verified on torus",
+        corroborating_agents=["agent-2"],
+        causal_anchor_refs=["anc-torus"],
+        readmission_probe=ReadmissionProbe(
+            min_corroborating_agents=2,
+            predicate_name="requires_causal_anchor",
+        ),
+    )
+    r_pass = mgr.run_micro_sleep_reconciliation_pass("tenant-54", [])
+    assert r_pass.deltas_merged == 1
+    assert r_pass.merges[0].claim_key == "net:mtu_verified"
+
+
+def test_item54_horizon_age_escalation_forces_explicit_fork_or_tombstone_absorption_decision() -> (
+    None
+):
+    """Quarantined ledgers older than max_quarantine_horizon escalate explicitly instead of drifting forever."""
+    t0 = datetime(2026, 8, 1, 0, 0, 0, tzinfo=UTC)
+    mgr = ReconciliationQuarantineManager(max_quarantine_horizon=timedelta(days=14))
+    shared = [_make_record("Active shared lock", key="cluster:leader")]
+
+    mgr.quarantine_branch(
+        "tenant-54",
+        branch_id="br-old-fork",
+        source_agent_id="agent-legacy",
+        diverged_at=t0,
+    )
+    mgr.append_delta(
+        "tenant-54",
+        "br-old-fork",
+        memory_id="m-fork",
+        claim_key="cluster:leader",
+        content_text="Conflicting leader node-9",
+        recorded_at=t0,
+    )
+
+    rep_fork = mgr.run_micro_sleep_reconciliation_pass(
+        "tenant-54",
+        shared,
+        escalation_policy=ESCALATION_DECLARE_PERMANENT_FORK,
+        now=t0 + timedelta(days=20),
+    )
+    assert len(rep_fork.escalations) == 1
+    assert rep_fork.escalations[0].action_taken == ESCALATION_DECLARE_PERMANENT_FORK
+    ldg_fork = mgr.get_ledger("tenant-54", "br-old-fork")
+    assert ldg_fork is not None
+    assert ldg_fork.state == BRANCH_ESCALATED_PERMANENT_FORK
+
+    # Second old branch escalated under absorb_with_tombstones
+    mgr.quarantine_branch(
+        "tenant-54",
+        branch_id="br-old-absorb",
+        source_agent_id="agent-absorb",
+        diverged_at=t0,
+    )
+    mgr.append_delta(
+        "tenant-54",
+        "br-old-absorb",
+        memory_id="m-absorb",
+        claim_key="cluster:leader",
+        content_text="Recovered leader node-12",
+        recorded_at=t0,
+    )
+    rep_abs = mgr.run_micro_sleep_reconciliation_pass(
+        "tenant-54",
+        shared,
+        escalation_policy=ESCALATION_ABSORB_WITH_TOMBSTONES,
+        now=t0 + timedelta(days=21),
+    )
+    assert len(rep_abs.escalations) == 1
+    assert rep_abs.escalations[0].tombstoned_conflict_keys == ("cluster:leader",)
+    ldg_abs = mgr.get_ledger("tenant-54", "br-old-absorb")
+    assert ldg_abs is not None
+    assert ldg_abs.state == BRANCH_ESCALATED_ABSORBED_TOMBSTONED
