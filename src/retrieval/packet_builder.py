@@ -108,6 +108,8 @@ def get_serve_status_marker(mem: RetrievedMemory) -> str:
         return "provenance_orphaned"
     if meta.get("tombstone_impacted"):
         return "provenance_discounted"
+    if meta.get("premise_invalidated") is True:
+        return "premise_invalidated"
     addr_status = meta.get("addressability_status")
     if addr_status == "stale_witness":
         return "stale_witness"
@@ -914,8 +916,14 @@ def _resolve_in_batch_supersession(memories: list[RetrievedMemory]) -> list[Retr
 class MemoryPacketBuilder:
     """Builds structured memory packets from retrieved memories."""
 
-    def __init__(self, *, demotion_tracker: Any | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        demotion_tracker: Any | None = None,
+        premise_ledger: Any | None = None,
+    ) -> None:
         self.demotion_tracker = demotion_tracker
+        self.premise_ledger = premise_ledger
 
     def build(
         self,
@@ -944,6 +952,27 @@ class MemoryPacketBuilder:
             rec = getattr(mem, "record", None)
             if rec is not None:
                 meta_copy = dict(getattr(rec, "metadata", None) or {})
+                if (
+                    self.premise_ledger is not None
+                    or "premise_predicates" in meta_copy
+                    or meta_copy.get("premise_invalidated") is True
+                ):
+                    from ..intrinsic.premise_ledger import PremiseLedger
+
+                    eff_ledger = self.premise_ledger or PremiseLedger()
+                    prem_status = eff_ledger.evaluate_recall_status(
+                        str(getattr(rec, "tenant_id", "") or "global"),
+                        str(rec.id),
+                        metadata=meta_copy,
+                        world_state=live_state,
+                    )
+                    meta_copy["premise_status"] = prem_status
+                    if prem_status["premise_invalidated"]:
+                        meta_copy["premise_invalidated"] = True
+                        falsifier_alerts.append(
+                            f"Premise invalidated [{prem_status['decision_state']}] on "
+                            f"'{rec.text[:80]}': fallen={prem_status['fallen_premises']}"
+                        )
                 if "structured_falsifier" in meta_copy or "falsifier_predicate" in meta_copy:
                     from ..forgetting.structured_falsifiers import evaluate_metadata_falsifier
 
@@ -1399,6 +1428,8 @@ class MemoryPacketBuilder:
             return f" [{_get_epistemic_state(mem)} — unverified]"
         if marker == "provenance_orphaned":
             return " [provenance-orphaned — verify source]"
+        if marker == "premise_invalidated":
+            return " [premise-invalidated — re-evaluate basis]"
         if marker == "stale_witness":
             return " [stale-witness — source edited]"
         if marker == "dangling_pointer":

@@ -80,6 +80,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         dopamine_rpe: Any | None = None,
         preplay_simulator: Any | None = None,
         invalidation_fence: Any | None = None,
+        premise_ledger: Any | None = None,
     ):
         self.working_memory = working_memory
         self.hippocampal = hippocampal
@@ -94,6 +95,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         self.dopamine_rpe = dopamine_rpe
         self.preplay_simulator = preplay_simulator
         self.invalidation_fence = invalidation_fence
+        self.premise_ledger = premise_ledger
 
     @classmethod
     async def create(cls, db_manager: DatabaseManager) -> "MemoryOrchestrator":
@@ -939,6 +941,23 @@ class MemoryOrchestrator(WritePipelineMixin):
                 )
                 failed_or_unverifiable_stores.append("procedural_skills")
 
+        prem_ledger = getattr(self, "premise_ledger", None)
+        if prem_ledger is not None and not isinstance(prem_ledger, MagicMock):
+            try:
+                inv_res = prem_ledger.invalidate_premises(
+                    tenant_id,
+                    str_ids,
+                    reason=f"propagate_tombstones:{action}",
+                )
+                counts["premise_dependents_invalidated"] = len(inv_res.invalidated_dependents)
+                verified_stores.append("premise_ledger")
+            except Exception as exc:
+                logger.warning(
+                    "tombstone_propagation_premise_ledger_failed",
+                    extra={"tenant_id": tenant_id, "error": str(exc)},
+                )
+                failed_or_unverifiable_stores.append("premise_ledger")
+
         _invalidate_subconscious_cache(tenant_id)
         verified_stores.append("subconscious_cache")
         return {
@@ -1092,12 +1111,22 @@ class MemoryOrchestrator(WritePipelineMixin):
                 else "fully_propagated"
             ),
         }
-        if self.invalidation_fence is not None:
-            ack["invalidation_generations"] = self.invalidation_fence.bump_many(
+        inv_fence = getattr(self, "invalidation_fence", None)
+        if inv_fence is not None:
+            ack["invalidation_generations"] = inv_fence.bump_many(
                 tenant_id,
                 [str(tid) for tid in target_ids],
                 reason=f"forget:{action}",
             )
+        prem_ledger = getattr(self, "premise_ledger", None)
+        if prem_ledger is not None:
+            inv_res = prem_ledger.invalidate_premises(
+                tenant_id,
+                [str(tid) for tid in target_ids],
+                reason=f"forget:{action}",
+            )
+            ack["invalidated_dependents"] = list(inv_res.invalidated_dependents)
+            ack["premise_cycles_detected"] = [list(c) for c in inv_res.cycles_detected]
         return {
             "affected_count": len(target_ids),
             "deletion_ack": ack,

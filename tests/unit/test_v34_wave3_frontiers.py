@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -30,8 +32,13 @@ from src.forgetting import (
     TombstoneLateReplayGuard,
     evaluate_structured_falsifier,
 )
-from src.intrinsic import TieredIntrinsicStore
+from src.intrinsic import (
+    PremiseBasisRef,
+    PremiseLedger,
+    TieredIntrinsicStore,
+)
 from src.memory.hippocampal.write_gate import WriteDecision, WriteGate
+from src.memory.orchestrator import MemoryOrchestrator
 from src.memory.working.models import ChunkType, SemanticChunk
 from src.retrieval import (
     DRIFT_MISSING_FROM_INDEX,
@@ -1458,3 +1465,135 @@ def test_item31_pressure_coverage_tracks_exercised_vs_unexercised_load_bearing_d
     assert summary["exercised_load_bearing_count"] == 1
     assert summary["pressure_coverage_rate"] == 0.5
     assert summary["unexercised_load_bearing_ids"] == ["pinned-unseen-99"]
+
+
+# ---------------------------------------------------------------------------
+# Item 32: premise-ledger-name-the-premises-a-decision-rests-on
+# ---------------------------------------------------------------------------
+
+
+def test_item32_transitive_premise_invalidation_and_resistance_telemetry() -> None:
+    """PremiseLedger computes transitive invalidated_dependents and logs premise_resistance on empty basis."""
+    ledger = PremiseLedger()
+
+    # Empty basis + omitted assumed_unverified emits two resistance events & blocks 'settled'
+    unbacked = ledger.register_decision("t32", "dec-unbacked", author="planner-1")
+    assert unbacked.decision_state == "unsettled_missing_basis"
+    skipped_fields = {e.skipped_field for e in ledger.resistance_events}
+    assert skipped_fields == {"basis", "assumed_unverified"}
+
+    d1 = ledger.register_decision(
+        "t32",
+        "dec-tier1",
+        basis_memory_ids=[PremiseBasisRef(premise_id="prem-root", kind="documented")],
+        assumed_unverified=[],
+    )
+    d2 = ledger.register_decision(
+        "t32",
+        "dec-tier2",
+        basis_memory_ids=["dec-tier1"],
+        assumed_unverified=[],
+    )
+    assert d1.decision_state == "settled"
+    assert d2.decision_state == "settled"
+
+    inv = ledger.invalidate_premises("t32", ["prem-root"], reason="forget:delete")
+    assert inv.invalidated_dependents == ("dec-tier1", "dec-tier2")
+    assert ledger.get_node("t32", "dec-tier1").decision_state == "unpriceable_with_trigger"  # type: ignore[union-attr]
+    assert ledger.get_node("t32", "dec-tier2").decision_state == "unpriceable_with_trigger"  # type: ignore[union-attr]
+
+
+def test_item32_cycle_safe_reversal_walk_detects_premise_cycles_without_infinite_loop() -> None:
+    """Cyclic premise graphs terminate cleanly and report detected cycles (Doyle TMS check)."""
+    ledger = PremiseLedger()
+    ledger.register_decision(
+        "t32-cyc",
+        "dec-a",
+        basis_memory_ids=["prem-seed", "dec-b"],
+        assumed_unverified=[],
+    )
+    ledger.register_decision(
+        "t32-cyc",
+        "dec-b",
+        basis_memory_ids=["dec-a"],
+        assumed_unverified=[],
+    )
+
+    res = ledger.invalidate_premises("t32-cyc", ["prem-seed"])
+    assert set(res.invalidated_dependents) == {"dec-a", "dec-b"}
+    assert len(res.cycles_detected) >= 1
+
+
+def test_item32_world_state_delta_query_invalidates_predicate_and_dependents() -> None:
+    """World-state delta violating a declarative premise predicate transitively invalidates dependents."""
+    ledger = PremiseLedger()
+    ledger.register_decision(
+        "t32-ws",
+        "dec-single-region",
+        premise_predicates=[
+            {"field": "traffic.eu_share_pct", "operator": "<", "expected_value": 20}
+        ],
+        assumed_unverified=[],
+    )
+    ledger.register_decision(
+        "t32-ws",
+        "dec-skip-eu-replica",
+        basis_memory_ids=["dec-single-region"],
+        assumed_unverified=[],
+    )
+
+    clean = ledger.evaluate_world_state_delta("t32-ws", {"traffic": {"eu_share_pct": 12}})
+    assert clean.invalidated_dependents == ()
+
+    flipped = ledger.evaluate_world_state_delta("t32-ws", {"traffic": {"eu_share_pct": 42}})
+    assert flipped.invalidated_dependents == ("dec-single-region", "dec-skip-eu-replica")
+
+
+@pytest.mark.asyncio
+async def test_item32_orchestrator_forget_and_packet_builder_surface_premise_invalidated() -> None:
+    """MemoryOrchestrator.forget propagates fallen premises to PremiseLedger and PacketBuilder."""
+    ledger = PremiseLedger()
+    prem_id = uuid4()
+    dec_id = uuid4()
+
+    ledger.register_decision(
+        "t32-e2e",
+        str(dec_id),
+        basis_memory_ids=[str(prem_id)],
+        assumed_unverified=[],
+    )
+
+    prem_rec = SimpleNamespace(id=prem_id, tenant_id="t32-e2e", timestamp=datetime.now(UTC))
+    store = MagicMock()
+    store.get_by_ids_batch = AsyncMock(return_value=[prem_rec])
+    store.delete = AsyncMock()
+
+    orch = MemoryOrchestrator.__new__(MemoryOrchestrator)
+    orch.hippocampal = SimpleNamespace(store=store)
+    orch.retriever = MagicMock()
+    orch.premise_ledger = ledger
+
+    forget_res = await orch.forget(tenant_id="t32-e2e", memory_ids=[prem_id], action="delete")
+    assert forget_res["deletion_ack"]["invalidated_dependents"] == [str(dec_id)]
+    assert "premise_ledger" in forget_res["deletion_ack"]["verified_stores"]
+
+    dec_record = MemoryRecord(
+        id=dec_id,
+        tenant_id="t32-e2e",
+        context_tags=[],
+        type=MemoryType.SEMANTIC_FACT,
+        text="Decision: use single-node Redis cache without sentinel.",
+        confidence=0.92,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        metadata={"basis_memory_ids": [str(prem_id)]},
+    )
+    builder = MemoryPacketBuilder(premise_ledger=ledger)
+    packet = builder.build(
+        [RetrievedMemory(record=dec_record, relevance_score=0.95, retrieval_source="facts")],
+        query="should we use single-node Redis cache?",
+    )
+    served = packet.all_memories[0].record
+    assert served.metadata["serve_status_marker"] == "premise_invalidated"
+    assert served.metadata["premise_invalidated"] is True
+    assert any("Premise invalidated [unpriceable_with_trigger]" in q for q in packet.open_questions)
+    assert (packet.retrieval_meta or {})["provenance_trust"]["packet_trust_floor"] == "advisory"

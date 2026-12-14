@@ -53,6 +53,16 @@ from .model_profiles import (
     get_tokenizer_registry,
 )
 from .prefix_synaptic import SynapticKVEntry, SynapticKVInjector, SynapticKVManager
+from .premise_ledger import (
+    VALID_PREMISE_KINDS,
+    AssumedUnverifiedPresumption,
+    DecisionPremiseNode,
+    PremiseBasisRef,
+    PremiseInvalidationResult,
+    PremiseLedger,
+    PremisePredicateSpec,
+    PremiseResistanceEvent,
+)
 from .schemas import IntrinsicDepth, IntrinsicInjectionSpec
 from .tiered_store import TieredIntrinsicStore, get_tiered_intrinsic_store
 
@@ -74,11 +84,14 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "VALID_PREMISE_KINDS",
     "ActivationSteeringEngine",
     "ActiveSteeringState",
+    "AssumedUnverifiedPresumption",
     "BackendKind",
     "ContrastiveSteeringExtractor",
     "CrossSpaceProjector",
+    "DecisionPremiseNode",
     "DynamicLoRARouter",
     "ExecutionManifest",
     "FalsificationEpisode",
@@ -103,6 +116,11 @@ __all__ = [
     "ModelProfile",
     "ModelProfileRegistry",
     "MultiTenantLoRALinear",
+    "PremiseBasisRef",
+    "PremiseInvalidationResult",
+    "PremiseLedger",
+    "PremisePredicateSpec",
+    "PremiseResistanceEvent",
     "SynapticKVEntry",
     "SynapticKVInjector",
     "SynapticKVManager",
