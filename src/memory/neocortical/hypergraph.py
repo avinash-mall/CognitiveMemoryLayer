@@ -188,6 +188,9 @@ class CorticalHypergraphEngine:
         self.neo4j_graph = neo4j_graph
         self._indices: dict[str, _TenantBipartiteIndex] = defaultdict(_TenantBipartiteIndex)
         self._hydrate_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        from .cohort_aggregates import CohortAggregateEngine
+
+        self.cohort_engine = CohortAggregateEngine()
 
     @staticmethod
     def make_engram_key(tenant_id: str, summary: str, episode_ids: list[str]) -> str:
@@ -499,3 +502,33 @@ class CorticalHypergraphEngine:
             return pruned
         except Exception:
             return 0
+
+    async def promote_cohort_aggregates(
+        self,
+        tenant_id: str,
+        records: list[Any],
+        *,
+        now: datetime | None = None,
+    ) -> list[Any]:
+        """Promote >= 3 distinct entity corroborations into support-counted cohort hyperedges."""
+        promoted = self.cohort_engine.ingest_records(tenant_id, records, now=now)
+        if promoted:
+            engrams = [agg.to_hyperedge_engram(now=now) for agg in promoted]
+            await self.upsert_engrams(tenant_id, engrams)
+        return promoted
+
+    def query_cohort_first(
+        self,
+        tenant_id: str,
+        cohort_key: str,
+        *,
+        attribute_query: str = "",
+        now: datetime | None = None,
+    ) -> Any:
+        """Resolve a cohort-scoped query via `CohortAggregate` group nodes before episode fallback."""
+        return self.cohort_engine.query_cohort(
+            tenant_id,
+            cohort_key,
+            attribute_query=attribute_query,
+            now=now,
+        )

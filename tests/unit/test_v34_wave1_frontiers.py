@@ -49,6 +49,8 @@ from src.memory.hippocampal.revision_pointers import (
     check_dual_surface_reachability,
 )
 from src.memory.hippocampal.write_gate import WriteDecision, WriteGate
+from src.memory.neocortical.cohort_aggregates import CohortAggregateEngine
+from src.memory.neocortical.hypergraph import CorticalHypergraphEngine
 from src.memory.working.models import ChunkType, SemanticChunk
 from src.retrieval.memory_retriever import MemoryRetriever
 from src.retrieval.packet_builder import (
@@ -1407,3 +1409,176 @@ async def test_item10_consolidation_migrator_commits_active_gen_and_reports_quie
     assert ok_res.fenced_voided == 0
     assert ok_res.cycle_state == "committed"
     assert neocortical.store_fact.await_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Item 11: cohort-level-aggregate-memory-tiers-promote-repeated
+# ---------------------------------------------------------------------------
+
+
+def test_item11_cohort_aggregate_requires_three_distinct_entities() -> None:
+    """Same-entity repeats never promote; >= 3 distinct entities synthesize a `CohortAggregate`."""
+    engine = CohortAggregateEngine(min_distinct_entities=3)
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+
+    # 3 repeats from Alice alone -> support is still 1 distinct entity -> no aggregate
+    for idx in range(3):
+        agg = engine.ingest_observation(
+            "tenant-1",
+            cohort_key="street:oak-ave",
+            entity_id="contact:alice",
+            attribute="parking_permit_delay",
+            episode_id=f"ep-a{idx}",
+            observed_at=t0,
+        )
+        assert agg is None
+
+    # 2nd distinct entity (Bob) -> still below threshold 3
+    assert (
+        engine.ingest_observation(
+            "tenant-1",
+            cohort_key="street:oak-ave",
+            entity_id="contact:bob",
+            attribute="parking_permit_delay",
+            episode_id="ep-b1",
+            observed_at=t0,
+        )
+        is None
+    )
+    pre_q = engine.query_cohort("tenant-1", "street:oak-ave", now=t0)
+    assert pre_q.served_from_tier == "per_entity_fallback"
+    assert "ep-b1" in pre_q.fallback_episode_ids
+
+    # 3rd distinct entity (Carol) -> promotes to support-counted CohortAggregate!
+    promoted = engine.ingest_observation(
+        "tenant-1",
+        cohort_key="street:oak-ave",
+        entity_id="contact:carol",
+        attribute="parking_permit_delay",
+        episode_id="ep-c1",
+        observed_at=t0,
+    )
+    assert promoted is not None
+    assert promoted.support_count == 3
+    assert promoted.corroborating_entities == (
+        "contact:alice",
+        "contact:bob",
+        "contact:carol",
+    )
+
+    post_q = engine.query_cohort("tenant-1", "street:oak-ave", now=t0)
+    assert post_q.served_from_tier == "cohort_aggregate"
+    assert len(post_q.aggregates) == 1
+    assert post_q.ppr_prior_entities == (
+        "contact:alice",
+        "contact:bob",
+        "contact:carol",
+    )
+
+
+def test_item11_corroboration_confidence_and_staleness_decay_back_to_episodes() -> None:
+    """Stale cohort aggregates decay below floor and demote back to per-entity episodes."""
+    t0 = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
+    engine = CohortAggregateEngine(
+        min_distinct_entities=3,
+        decay_tau_hours=48.0,
+        demotion_confidence_floor=0.35,
+    )
+    for ent in ("c1", "c2", "c3"):
+        agg3 = engine.ingest_observation(
+            "tenant-1",
+            cohort_key="segment:smb",
+            entity_id=ent,
+            attribute="onboarding_friction",
+            episode_id=f"ep-{ent}",
+            observed_at=t0,
+        )
+    assert agg3 is not None
+    conf_3 = agg3.compute_confidence(now=t0)
+
+    agg4 = engine.ingest_observation(
+        "tenant-1",
+        cohort_key="segment:smb",
+        entity_id="c4",
+        attribute="onboarding_friction",
+        episode_id="ep-c4",
+        observed_at=t0,
+    )
+    assert agg4 is not None
+    assert agg4.compute_confidence(now=t0) > conf_3
+
+    # Advance 200 hours (~4.1x tau) -> confidence decays below 0.35 -> demotes to episodes
+    stale_now = t0 + timedelta(hours=200)
+    demoted = engine.apply_decay_cycle("tenant-1", now=stale_now)
+    assert len(demoted) == 1
+    assert demoted[0].status == "demoted_to_episodes"
+
+    q_stale = engine.query_cohort("tenant-1", "segment:smb", now=stale_now)
+    assert q_stale.served_from_tier == "per_entity_fallback"
+    assert len(q_stale.fallback_episode_ids) == 4
+
+
+def test_item11_cohort_first_lookup_filters_by_attribute_query() -> None:
+    """Cohort-first query serves promoted attributes from group tier and unpromoted via fallback."""
+    t0 = datetime.now(UTC)
+    engine = CohortAggregateEngine(min_distinct_entities=3)
+    for ent in ("eng-1", "eng-2", "eng-3"):
+        engine.ingest_observation(
+            "tenant-1",
+            cohort_key="company:acme",
+            entity_id=ent,
+            attribute="sso_saml_blocker",
+            episode_id=f"ep-sso-{ent}",
+            observed_at=t0,
+        )
+    engine.ingest_observation(
+        "tenant-1",
+        cohort_key="company:acme",
+        entity_id="fin-1",
+        attribute="custom_invoice_po",
+        episode_id="ep-po-1",
+        observed_at=t0,
+    )
+
+    sso_res = engine.query_cohort("tenant-1", "company:acme", attribute_query="sso", now=t0)
+    assert sso_res.served_from_tier == "cohort_aggregate"
+    assert sso_res.aggregates[0].attribute == "sso_saml_blocker"
+
+    po_res = engine.query_cohort("tenant-1", "company:acme", attribute_query="invoice", now=t0)
+    assert po_res.served_from_tier == "per_entity_fallback"
+    assert po_res.fallback_episode_ids == ("ep-po-1",)
+
+
+@pytest.mark.asyncio
+async def test_item11_cortical_hypergraph_materializes_cohort_engrams_for_ppr() -> None:
+    """`CorticalHypergraphEngine.promote_cohort_aggregates` wires cohort nodes into CA3 PPR."""
+    hg = CorticalHypergraphEngine()
+    now = datetime.now(UTC)
+    records = [
+        _make_retrieved_memory(
+            f"Contact {i} on zip:94107 reported severe fiber_latency.",
+            metadata={
+                "cohort_key": "zip:94107",
+                "cohort_attribute": "fiber_latency",
+                "entity_id": f"contact-{i}",
+            },
+        )
+        for i in range(1, 4)
+    ]
+
+    promoted = await hg.promote_cohort_aggregates("tenant-1", records, now=now)
+    assert len(promoted) == 1
+    assert promoted[0].support_count == 3
+
+    cohort_hit = hg.query_cohort_first("tenant-1", "zip:94107", attribute_query="fiber", now=now)
+    assert cohort_hit.served_from_tier == "cohort_aggregate"
+
+    ranked_eps, ranked_engrams = await hg.spreading_activation(
+        "tenant-1",
+        "What fiber_latency issue affects zip:94107?",
+        seed_entities=["cohort:zip:94107"],
+    )
+    assert len(ranked_engrams) >= 1
+    retrieved_ep_ids = {ep_id for ep_id, _score in ranked_eps}
+    for r in records:
+        assert str(r.record.id) in retrieved_ep_ids
