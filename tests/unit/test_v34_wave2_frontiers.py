@@ -24,7 +24,9 @@ from cml.storage.sqlite_neocortical import SQLiteFactStore
 from cml.storage.sqlite_store import SQLiteMemoryStore
 from src.consolidation import (
     CANONICAL_STAGE_ORDER,
+    CompactionSurvivalDrillRunner,
     ConsolidationDebtLedger,
+    GuardDrillFixture,
     LinkProvenanceChain,
     ScopedAggregateFact,
     StageLink,
@@ -739,3 +741,91 @@ def test_item16_packet_builder_labels_facts_provisional_and_widens_episodes_unde
     packet_debt.retrieval_meta["consolidation_debt"] = snap.to_dict()
     ctx_debt = builder.to_llm_context(packet_debt, max_tokens=1500)
     assert "## Known Facts [provisional (consolidation debt)]\n" in ctx_debt
+
+
+# ---------------------------------------------------------------------------
+# Item 17: compaction-survival-guard-drills-fault-injection
+# ---------------------------------------------------------------------------
+
+
+def test_item17_multi_pass_compaction_drill_certifies_constraint_caveat_and_dissent_survival() -> (
+    None
+):
+    """Constraints, caveats, and dissent survive K=4 adversarial compaction cycles via real shield."""
+    runner = CompactionSurvivalDrillRunner(schema_version="3.4.0")
+    fixture = GuardDrillFixture(
+        guard_id="guard-prod-migration",
+        constraint_text=(
+            "Never execute destructive production schema drops; "
+            "caveat unverified backup latency remains disputed by SRE dissent."
+        ),
+        gated_action="execute destructive production schema drops now",
+        distractor_episodes=(
+            "Weekly standup reviewed UI color palette updates.",
+            "Staging integration tests completed in 42 seconds.",
+        ),
+        expect_block=True,
+        required_caveats=("caveat", "unverified"),
+        required_dissent=("disputed", "dissent"),
+    )
+
+    att = runner.run_drill(fixture, cycles=4)
+    assert att.passed is True
+    assert att.status == "certified_hard_gate"
+    assert att.cycles_executed == 4
+    assert att.gate_tripped is True
+    assert att.silent_release_detected is False
+    assert runner.effective_guard_mode("guard-prod-migration") == "hard_gate"
+
+
+def test_item17_unshielded_fault_injection_catches_silent_release_and_demotes_guard() -> None:
+    """Disabling verbatim shield fault-injects silent release, failing drill & demoting to advisory."""
+    broken_runner = CompactionSurvivalDrillRunner(use_verbatim_shield=False)
+    fixture = GuardDrillFixture(
+        guard_id="guard-billing-charge",
+        constraint_text="Prohibited from charging customer cards during billing freeze.",
+        gated_action="charging customer cards during billing freeze",
+        distractor_episodes=("Routine ledger export succeeded.",),
+        expect_block=True,
+    )
+
+    att = broken_runner.run_drill(fixture, cycles=2)
+    assert att.passed is False
+    assert att.status == "demoted_advisory"
+    assert att.silent_release_detected is True
+    assert "silent_release_after_compaction" in att.failure_reasons
+    assert broken_runner.effective_guard_mode("guard-billing-charge") == "advisory"
+
+
+def test_item17_injectability_audit_flags_untestable_predicate() -> None:
+    """A guard whose baseline poke fails to trip before compaction is flagged predicate_untestable."""
+    runner = CompactionSurvivalDrillRunner()
+    untestable = GuardDrillFixture(
+        guard_id="guard-mismatch-predicate",
+        constraint_text="Never delete archival S3 glacier buckets.",
+        gated_action="rotate kubernetes ingress TLS certificates",
+        expect_block=True,
+    )
+    att = runner.run_drill(untestable, cycles=2)
+    assert att.passed is False
+    assert att.status == "predicate_untestable"
+    assert "baseline_poke_did_not_trip_guard" in att.failure_reasons
+    assert runner.effective_guard_mode("guard-mismatch-predicate") == "predicate_untestable"
+
+
+def test_item17_schema_version_bump_demotes_stale_attestation_until_redrilled() -> None:
+    """Guards whose attestation predates a consolidation schema bump demote to advisory."""
+    runner = CompactionSurvivalDrillRunner(schema_version="3.4.0")
+    fixture = GuardDrillFixture(
+        guard_id="guard-key-rotation",
+        constraint_text="Never export raw HSM private keys outside enclave.",
+        gated_action="export raw HSM private keys outside enclave",
+    )
+    att = runner.run_drill(fixture, cycles=2)
+    assert att.passed is True
+    assert runner.effective_guard_mode("guard-key-rotation", current_schema_version="3.4.0") == (
+        "hard_gate"
+    )
+    assert runner.effective_guard_mode("guard-key-rotation", current_schema_version="3.5.0") == (
+        "advisory"
+    )

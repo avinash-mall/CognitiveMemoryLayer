@@ -2,10 +2,13 @@
 
 __all__ = [
     "CANONICAL_STAGE_ORDER",
+    "COMPACTION_SCHEMA_VERSION",
     "AggregateScopeVerdict",
     "BudgetedVerificationScheduler",
     "CausalAnchorRecord",
     "CausalAnchorStore",
+    "CompactionCycleAudit",
+    "CompactionSurvivalDrillRunner",
     "ConsolidationDebtLedger",
     "ConsolidationDebtSnapshot",
     "ConsolidationGenerationFence",
@@ -16,6 +19,8 @@ __all__ = [
     "FreshnessConsolidationDecayer",
     "FreshnessDecayReport",
     "FreshnessScopedQualifier",
+    "GuardDrillFixture",
+    "GuardSurvivalAttestation",
     "LinkDisagreement",
     "LinkProvenanceChain",
     "ScopedAggregateFact",
@@ -175,5 +180,27 @@ def __getattr__(name: str):
             "ConsolidationDebtLedger": ConsolidationDebtLedger,
             "ConsolidationDebtSnapshot": ConsolidationDebtSnapshot,
             "compute_episodic_budget_adjustment": compute_episodic_budget_adjustment,
+        }[name]
+    if name in {
+        "COMPACTION_SCHEMA_VERSION",
+        "CompactionCycleAudit",
+        "CompactionSurvivalDrillRunner",
+        "GuardDrillFixture",
+        "GuardSurvivalAttestation",
+    }:
+        from .compaction_guard_drills import (
+            COMPACTION_SCHEMA_VERSION,
+            CompactionCycleAudit,
+            CompactionSurvivalDrillRunner,
+            GuardDrillFixture,
+            GuardSurvivalAttestation,
+        )
+
+        return {
+            "COMPACTION_SCHEMA_VERSION": COMPACTION_SCHEMA_VERSION,
+            "CompactionCycleAudit": CompactionCycleAudit,
+            "CompactionSurvivalDrillRunner": CompactionSurvivalDrillRunner,
+            "GuardDrillFixture": GuardDrillFixture,
+            "GuardSurvivalAttestation": GuardSurvivalAttestation,
         }[name]
     raise AttributeError(name)
