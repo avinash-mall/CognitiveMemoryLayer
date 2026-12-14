@@ -63,6 +63,13 @@ from .premise_ledger import (
     PremisePredicateSpec,
     PremiseResistanceEvent,
 )
+from .receipt_trust_boundaries import (
+    CORE_CONFIRM_DIMENSIONS,
+    ReceiptTrustBoundary,
+    ReceiptTrustBoundaryLedger,
+    extract_receipt_trust_boundary,
+    summarize_receipt_trust_boundaries,
+)
 from .schemas import IntrinsicDepth, IntrinsicInjectionSpec
 from .selector_receipts import (
     CandidateFeatureReceipt,
@@ -91,6 +98,7 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "CORE_CONFIRM_DIMENSIONS",
     "VALID_PREMISE_KINDS",
     "ActivationSteeringEngine",
     "ActiveSteeringState",
@@ -130,6 +138,8 @@ __all__ = [
     "PremiseLedger",
     "PremisePredicateSpec",
     "PremiseResistanceEvent",
+    "ReceiptTrustBoundary",
+    "ReceiptTrustBoundaryLedger",
     "RetrievalReceipt",
     "SelectorReceiptLedger",
     "SelectorUpdateReport",
@@ -140,10 +150,12 @@ __all__ = [
     "TokenizerAdapter",
     "TokenizerRegistry",
     "evaluate_manifest_divergence",
+    "extract_receipt_trust_boundary",
     "get_intrinsic_controller",
     "get_intrinsic_runtime",
     "get_model_profile_registry",
     "get_tiered_intrinsic_store",
     "get_tokenizer_registry",
     "normalize_guard_verdict",
+    "summarize_receipt_trust_boundaries",
 ]

@@ -26,6 +26,12 @@ from src.forgetting import (
     STAGE_PROPAGATION_VERIFIED,
     DeleteGenerationBarrier,
 )
+from src.intrinsic import (
+    CORE_CONFIRM_DIMENSIONS,
+    ReceiptTrustBoundary,
+    ReceiptTrustBoundaryLedger,
+    summarize_receipt_trust_boundaries,
+)
 from src.memory.neocortical.schemas import FactCategory, SemanticFact
 from src.memory.orchestrator import MemoryOrchestrator
 from src.retrieval import (
@@ -474,5 +480,161 @@ async def test_item46_orchestrator_forget_advances_generation_and_records_staged
         ]
         assert ack["barrier_ack"] == ACK_COMMITTED
         assert orch.delete_generation_barrier.current_generation(tenant) == 1
+    finally:
+        await store.close()
+
+
+# ---------------------------------------------------------------------------
+# Item 47: receipt-trust-boundary-tags-receipts-record-the
+# ---------------------------------------------------------------------------
+
+
+def test_item47_generic_confirmed_receipt_decomposes_into_typed_dimensions_and_trust_layers() -> (
+    None
+):
+    """Generic 'confirmed' receipts only prove transport/schema, leaving semantic & persistence False."""
+    rtb = ReceiptTrustBoundary.from_generic_receipt(
+        {"receipt_id": "rcpt-101", "status": "confirmed"},
+        claim_ref="upload:backup.tar",
+    )
+
+    assert CORE_CONFIRM_DIMENSIONS == (
+        "transport_ok",
+        "schema_valid",
+        "semantic_effect_verified",
+        "persistence_durable",
+    )
+    assert rtb.transport_ok is True
+    assert rtb.schema_valid is True
+    assert rtb.semantic_effect_verified is False
+    assert rtb.persistence_durable is False
+    assert rtb.unverified_core_dimensions == (
+        "semantic_effect_verified",
+        "persistence_durable",
+    )
+    assert rtb.implicitly_trusted_layers == (
+        "transport_ack_layer",
+        "remote_effect_unverified",
+    )
+    assert rtb.is_fully_verified is False
+    assert rtb.terminates_at_annotation == "terminates at: remote_effect_unverified"
+    assert rtb.discounted_confidence(0.90) < 0.90
+
+
+def test_item47_explicit_dimensions_and_progressive_layer_verification() -> None:
+    """ReceiptTrustBoundaryLedger tracks progressive verification of implicitly trusted layers."""
+    ledger = ReceiptTrustBoundaryLedger()
+    initial = ReceiptTrustBoundary(
+        receipt_id="rcpt-202",
+        claim_ref="artifact:weights.safetensors",
+        transport_ok=True,
+        schema_valid=True,
+        semantic_effect_verified=True,
+        persistence_durable=True,
+        implicitly_trusted_layers=("receiver_sha256_impl", "remote_fs_fsync"),
+        custom_dimensions={"byte_match": True, "downstream_readable": True},
+        checker_id="digest_audit_v2",
+    )
+    ledger.record("tenant-w5", initial)
+
+    assert initial.is_fully_verified is False
+    assert initial.unresolved_layers == ("receiver_sha256_impl", "remote_fs_fsync")
+    assert len(ledger.unresolved_boundaries("tenant-w5")) == 1
+
+    step1 = ledger.resolve_layer("tenant-w5", "rcpt-202", "receiver_sha256_impl")
+    assert step1.unresolved_layers == ("remote_fs_fsync",)
+    assert step1.terminates_at_annotation == "terminates at: remote_fs_fsync"
+
+    step2 = ledger.resolve_layer("tenant-w5", "rcpt-202", "remote_fs_fsync")
+    assert step2.is_fully_verified is True
+    assert step2.terminates_at_annotation == "terminates at: verified_end_to_end"
+    assert step2.confidence_discount_factor() == pytest.approx(1.0)
+    assert ledger.unresolved_boundaries("tenant-w5") == ()
+
+
+def test_item47_summarize_receipt_trust_boundaries_separates_resolved_and_unresolved_chains() -> (
+    None
+):
+    """summarize_receipt_trust_boundaries surfaces unresolved assumptions and discounts confidence."""
+    untagged = _make_record("Plain user preference without external receipt")
+    verified_rec = _make_record(
+        "Database snapshot verified end to end",
+        metadata={
+            "receipt_trust_boundary": {
+                "receipt_id": "rcpt-ok",
+                "transport_ok": True,
+                "schema_valid": True,
+                "semantic_effect_verified": True,
+                "persistence_durable": True,
+                "implicitly_trusted_layers": ["s3_etag_verifier"],
+                "verified_layers": ["s3_etag_verifier"],
+            }
+        },
+    )
+    partial_rec = _make_record(
+        "Webhook delivery returned HTTP 200 confirmed",
+        metadata={
+            "verification_receipt": {
+                "receipt_id": "rcpt-partial",
+                "status": "confirmed",
+                "trusted_boundary": "downstream_queue_consumer",
+            }
+        },
+    )
+
+    diag = summarize_receipt_trust_boundaries([untagged, verified_rec, partial_rec])
+    assert diag["total_receipt_tagged"] == 2
+    assert diag["fully_verified_count"] == 1
+    assert diag["unresolved_chain_count"] == 1
+    assert diag["has_unverified_assumptions"] is True
+    assert diag["terminal_assumptions"] == ["terminates at: downstream_queue_consumer"]
+    chain = diag["unresolved_chains"][0]
+    assert chain["memory_id"] == str(partial_rec.id)
+    assert chain["discounted_confidence"] < chain["base_confidence"]
+
+
+@pytest.mark.asyncio
+async def test_item47_retriever_explain_surfaces_receipt_trust_diagnostics(
+    tmp_path: Path,
+) -> None:
+    """MemoryRetriever.explain includes receipt_trust_diagnostics and per-result discounted_confidence."""
+    store = SQLiteMemoryStore(db_path=str(tmp_path / "item47_explain.db"))
+    await store.initialize()
+    try:
+        emb = MockEmbeddingClient(dimensions=384)
+        orch = await MemoryOrchestrator.create_lite(store, emb, None)
+        tenant = "tenant-explain-47"
+        txt = "Remote artifact sync confirmed via digest receipt"
+
+        await store.upsert(
+            MemoryRecordCreate(
+                tenant_id=tenant,
+                type=MemoryType.EPISODIC_EVENT,
+                text=txt,
+                embedding=(await emb.embed(txt)).embedding,
+                confidence=0.92,
+                provenance=Provenance(source=MemorySource.TOOL_RESULT),
+                metadata={
+                    "receipt_trust_boundary": {
+                        "receipt_id": "rcpt-exp-1",
+                        "transport_ok": True,
+                        "schema_valid": True,
+                        "semantic_effect_verified": True,
+                        "persistence_durable": False,
+                        "implicitly_trusted_layers": ["remote_nvme_fsync"],
+                    }
+                },
+            )
+        )
+
+        explained = await orch.retriever.explain(tenant, query="Remote artifact sync digest")
+        diag = explained["receipt_trust_diagnostics"]
+        assert diag["total_receipt_tagged"] == 1
+        assert diag["unresolved_chain_count"] == 1
+        assert "terminates at: remote_nvme_fsync" in diag["terminal_assumptions"]
+
+        row = explained["results"][0]
+        assert row["receipt_trust_boundary"]["persistence_durable"] is False
+        assert row["discounted_confidence"] < row["confidence"]
     finally:
         await store.close()

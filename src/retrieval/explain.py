@@ -103,8 +103,17 @@ class RetrievalExplainMixin:
         packet.retrieval_meta = rmeta or None
         llm_context = self.packet_builder.to_llm_context(packet, max_tokens=3000)
 
-        results = [
-            {
+        from ..intrinsic.receipt_trust_boundaries import (
+            extract_receipt_trust_boundary,
+            summarize_receipt_trust_boundaries,
+        )
+
+        trust_diagnostics = summarize_receipt_trust_boundaries(packet.all_memories)
+
+        results = []
+        for mem in packet.all_memories:
+            rtb = extract_receipt_trust_boundary(mem)
+            row: dict[str, Any] = {
                 "id": mem.record.id,
                 "text": mem.record.text,
                 "type": mem.record.type.value,
@@ -115,8 +124,10 @@ class RetrievalExplainMixin:
                 "supersedes_id": mem.record.supersedes_id,
                 "metadata": mem.record.metadata,
             }
-            for mem in packet.all_memories
-        ]
+            if rtb is not None:
+                row["receipt_trust_boundary"] = rtb.to_dict()
+                row["discounted_confidence"] = rtb.discounted_confidence(mem.record.confidence)
+            results.append(row)
 
         plan_steps = [
             {
@@ -160,6 +171,7 @@ class RetrievalExplainMixin:
             "retrieval_meta": dict(plan.analysis.metadata.get("retrieval_meta") or {}),
             "packet_warnings": list(packet.warnings),
             "open_questions": list(packet.open_questions),
+            "receipt_trust_diagnostics": trust_diagnostics,
             "llm_context": llm_context,
             "results": results,
             "rerank": rerank_breakdown,
