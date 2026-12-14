@@ -77,9 +77,11 @@ class WriteGate:
         self,
         config: WriteGateConfig | None = None,
         known_facts_cache: set[str] | None = None,
+        regrowth_ledger: Any | None = None,
     ) -> None:
         self.config = config or WriteGateConfig()
         self._known_facts = known_facts_cache or set()
+        self.regrowth_ledger = regrowth_ledger
         self._secret_patterns = [re.compile(p, re.I) for p in self.config.secret_patterns]
         self._pii_patterns = [re.compile(p, re.I) for p in self.config.pii_patterns]
 
@@ -123,6 +125,36 @@ class WriteGate:
             or (getattr(chunk, "metadata", None) or {}).get("attempt_id")
             or ""
         ).strip()
+
+        if self.regrowth_ledger is not None:
+            chunk_meta = getattr(chunk, "metadata", None) or {}
+            tenant_id = str(
+                (context or {}).get("tenant_id") or chunk_meta.get("tenant_id") or ""
+            ).strip()
+            namespace = str(
+                (context or {}).get("namespace") or chunk_meta.get("namespace") or ""
+            ).strip()
+            write_src = str(
+                (context or {}).get("source") or chunk_meta.get("source") or "write_gate"
+            ).strip()
+            regrowth_verdict = self.regrowth_ledger.check_and_record_write(
+                tenant_id,
+                chunk.text,
+                namespace=namespace,
+                write_intent=write_intent,
+                source=write_src,
+            )
+            if regrowth_verdict.action == "quarantine_regrowth":
+                risk_flags.append("deletion_regrowth_quarantined")
+                return WriteGateResult(
+                    decision=WriteDecision.SKIP,
+                    memory_types=[],
+                    importance=chunk.salience,
+                    novelty=0.0,
+                    risk_flags=risk_flags,
+                    redaction_required=False,
+                    reason=regrowth_verdict.reason,
+                )
 
         redaction_required: bool
         # Master PII switch: when disabled, skip all PII detection (eval mode)

@@ -21,6 +21,11 @@ from src.consolidation.freshness_qualifiers import (
 from src.consolidation.windowed_consolidator import _is_pending_record
 from src.core.enums import MemorySource, MemoryType
 from src.core.schemas import MemoryRecord, Provenance, RetrievedMemory
+from src.forgetting.actions import ForgettingAction, ForgettingOperation
+from src.forgetting.executor import ForgettingExecutor
+from src.forgetting.regrowth_ledger import WriteRegrowthLedger, compute_content_digest
+from src.memory.hippocampal.write_gate import WriteDecision, WriteGate
+from src.memory.working.models import ChunkType, SemanticChunk
 from src.retrieval.memory_retriever import MemoryRetriever
 from src.retrieval.packet_builder import MemoryPacketBuilder, get_serve_status_marker
 from src.retrieval.recall_floors import (
@@ -479,3 +484,128 @@ def test_item3_compaction_fidelity_flags_lost_resume_cursors_and_passes_when_int
     res_ok = evaluate_compaction_fidelity(sources, intact_summary, source_ids=["ep-r1"])
     assert res_ok["loss_profile"]["passive_initiator_erasure"] is False
     assert res_ok["loss_profile"]["dropped_resume_tokens"] == []
+
+
+# ---------------------------------------------------------------------------
+# Item 4: memory-write-ledger-with-deletion-regrowth-detection
+# ---------------------------------------------------------------------------
+
+
+def test_item4_regrowth_ledger_quarantines_template_sync_resurrection_in_o1() -> None:
+    """Accidental template/sync re-ingestion of a deleted memory is quarantined in O(1)."""
+    ledger = WriteRegrowthLedger(max_deleted_digests=64)
+    deleted_text = "Always route settlement payouts through legacy-bank-v1."
+    ledger.record_deletion(
+        "tenant-1",
+        deleted_text,
+        memory_id="mem-del-1",
+        rationale="deprecated_settlement_route",
+    )
+
+    # Whitespace/case-varied template sync re-adds the deleted directive
+    verdict = ledger.check_and_record_write(
+        "tenant-1",
+        "  always route settlement payouts   through LEGACY-BANK-V1. ",
+        source="template_sync",
+    )
+    assert verdict.is_regrowth is True
+    assert verdict.action == "quarantine_regrowth"
+    assert verdict.prior_deleted_memory_id == "mem-del-1"
+
+    # Cross-tenant isolation preserved
+    other_tenant = ledger.check_and_record_write("tenant-2", deleted_text)
+    assert other_tenant.is_regrowth is False
+    assert other_tenant.action == "allow"
+
+
+def test_item4_explicit_restore_intent_clears_tombstone_auditably() -> None:
+    """Deliberate `write_intent='restore'` clears the deletion digest and logs `explicit_restore`."""
+    ledger = WriteRegrowthLedger()
+    text = "Prefer region eu-central-1 for compliance exports."
+    ledger.record_deletion("tenant-1", text, memory_id="mem-77")
+
+    restored = ledger.check_and_record_write(
+        "tenant-1",
+        text,
+        write_intent="restore",
+        source="admin_cli",
+    )
+    assert restored.is_regrowth is True
+    assert restored.action == "allow_explicit_restore"
+    assert any(e.op == "explicit_restore" for e in ledger.entries)
+
+    # Subsequent write after explicit restore is treated as clean
+    subsequent = ledger.check_and_record_write(
+        "tenant-1",
+        text,
+        previous_text="Old preference",
+    )
+    assert subsequent.action == "allow"
+
+
+@pytest.mark.asyncio
+async def test_item4_write_gate_and_forgetting_executor_end_to_end_regrowth_quarantine() -> None:
+    """`ForgettingExecutor` deletion feeds `WriteRegrowthLedger` so `WriteGate` blocks regrowth."""
+    ledger = WriteRegrowthLedger()
+    mem = _make_retrieved_memory("Use deprecated webhook secret endpoint /v0/hooks.")
+
+    store = MagicMock()
+    store.count_references_to = AsyncMock(return_value=0)
+    store.get_by_id = AsyncMock(return_value=mem.record)
+    store.delete = AsyncMock(return_value=True)
+
+    executor = ForgettingExecutor(store=store, regrowth_ledger=ledger)
+    op = ForgettingOperation(
+        memory_id=mem.record.id,
+        action=ForgettingAction.DELETE,
+        relevance_score=0.05,
+        reason="retired_endpoint",
+    )
+    res_forget = await executor.execute([op])
+    assert res_forget.deleted == 1
+
+    gate = WriteGate(regrowth_ledger=ledger)
+    chunk = SemanticChunk(
+        id="chk-1",
+        text="Use deprecated webhook secret endpoint /v0/hooks.",
+        chunk_type=ChunkType.INSTRUCTION,
+        salience=0.8,
+    )
+    gate_res = gate.evaluate(chunk, context={"tenant_id": "tenant-1", "source": "bundle_sync"})
+    assert gate_res.decision == WriteDecision.SKIP
+    assert "deletion_regrowth_quarantined" in gate_res.risk_flags
+
+
+def test_item4_live_store_auditor_and_governance_attestations() -> None:
+    """Weekly auditor flags hash-reappearing live records and unjustified governing memories."""
+    ledger = WriteRegrowthLedger()
+    resurrected_text = "Auto-approve vendor invoices under $5000 without PO."
+    digest = compute_content_digest(resurrected_text)
+    ledger.record_deletion("tenant-1", resurrected_text, memory_id="mem-old-9")
+
+    # Record one justified and one unjustified/stale governance attestation
+    ledger.record_governance_attestation(
+        "tenant-1",
+        "mem-active-1",
+        task_context="invoice_approval",
+        governing_reason="Active CFO policy 2026-Q4",
+        staleness_flag=False,
+    )
+    ledger.record_governance_attestation(
+        "tenant-1",
+        "mem-stale-2",
+        task_context="invoice_approval",
+        governing_reason="",
+        staleness_flag=True,
+    )
+
+    live_resurrected = _make_retrieved_memory(resurrected_text)
+    live_clean = _make_retrieved_memory("Require two-person approval on wire transfers.")
+    audit = ledger.audit_live_store("tenant-1", [live_resurrected, live_clean])
+
+    assert audit["live_inspected"] == 2
+    assert len(audit["regrown_in_store"]) == 1
+    assert audit["regrown_in_store"][0]["content_digest"] == digest
+    assert audit["regrowth_survival_rate"] == pytest.approx(0.5)
+    assert len(audit["unjustified_governing_memories"]) == 1
+    assert audit["unjustified_governing_memories"][0]["memory_id"] == "mem-stale-2"

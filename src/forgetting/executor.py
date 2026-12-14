@@ -68,11 +68,13 @@ class ForgettingExecutor:
         archive_store: MemoryStoreBase | None = None,
         compression_llm_client: LLMClient | None = None,
         compression_max_chars: int = 100,
+        regrowth_ledger: Any | None = None,
     ) -> None:
         self.store = store
         self.archive_store = archive_store
         self.compression_llm_client = compression_llm_client
         self.compression_max_chars = compression_max_chars
+        self.regrowth_ledger = regrowth_ledger
 
     async def execute(
         self,
@@ -287,6 +289,15 @@ class ForgettingExecutor:
                 "metadata": merged_meta,
             }
             result = await self.store.update(op.memory_id, patch)
+            if result is not None and self.regrowth_ledger is not None:
+                self.regrowth_ledger.record_deletion(
+                    record.tenant_id,
+                    record.text,
+                    memory_id=str(record.id),
+                    namespace=record.namespace or "",
+                    op="archive",
+                    rationale=op.reason or "active_forgetting_archive",
+                )
             return result is not None
 
         # Phase 1: mark ARCHIVED in primary so failure after this doesn't lose data
@@ -298,6 +309,15 @@ class ForgettingExecutor:
         await self.archive_store.upsert(self._record_to_create_schema(record))
         # Phase 3: hard delete from primary
         await self.store.delete(op.memory_id, hard=True)
+        if self.regrowth_ledger is not None:
+            self.regrowth_ledger.record_deletion(
+                record.tenant_id,
+                record.text,
+                memory_id=str(record.id),
+                namespace=record.namespace or "",
+                op="archive",
+                rationale=op.reason or "active_forgetting_archive",
+            )
         return True
 
     async def _execute_delete(self, op: ForgettingOperation) -> tuple[bool, str | None]:
@@ -308,7 +328,19 @@ class ForgettingExecutor:
                 False,
                 f"Skipped delete {op.memory_id}: {ref_count} dependency(ies)",
             )
+        prior_rec = (
+            await self.store.get_by_id(op.memory_id) if self.regrowth_ledger is not None else None
+        )
         ok = await self.store.delete(op.memory_id, hard=False)
+        if ok and prior_rec is not None and self.regrowth_ledger is not None:
+            self.regrowth_ledger.record_deletion(
+                prior_rec.tenant_id,
+                prior_rec.text,
+                memory_id=str(prior_rec.id),
+                namespace=prior_rec.namespace or "",
+                op="delete",
+                rationale=op.reason or "active_forgetting_delete",
+            )
         return (ok, None)
 
     def _count_action(self, result: ForgettingResult, action: ForgettingAction) -> None:
