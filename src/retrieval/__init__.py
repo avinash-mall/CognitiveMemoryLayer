@@ -1,6 +1,14 @@
 """Retrieval: classifier, planner, retriever, reranker, packet builder."""
 
 from .memory_retriever import MemoryRetriever
+from .pipeline_verdict_expiry import (
+    CrossVersionRebaselineRecord,
+    PipelineManifestStamp,
+    PipelineVersionedVerdictStore,
+    RebaselineProbeTask,
+    VerdictLookupOutcome,
+    VersionedVerdictEntry,
+)
 from .recall_floors import (
     CanaryEntity,
     CanaryProbeEvent,
@@ -27,15 +35,21 @@ __all__ = [
     "CanaryEntity",
     "CanaryProbeEvent",
     "CanaryProbeMonitor",
+    "CrossVersionRebaselineRecord",
     "EvidenceSpanBinding",
     "EvidenceSpanStore",
     "MemoryRetriever",
     "PerRouteRecallEvaluator",
+    "PipelineManifestStamp",
+    "PipelineVersionedVerdictStore",
+    "RebaselineProbeTask",
     "RecallDriftEvent",
     "RecallFloorConfig",
     "RecallReceipt",
     "RecallReceiptDriftLedger",
     "RouteRecallEvaluation",
+    "VerdictLookupOutcome",
+    "VersionedVerdictEntry",
     "compute_query_family_hash",
     "compute_retrieval_config_fingerprint",
     "compute_span_hash",

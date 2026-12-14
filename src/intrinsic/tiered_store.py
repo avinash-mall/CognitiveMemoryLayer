@@ -79,19 +79,23 @@ class TieredIntrinsicStore:
         max_vram_bytes: int = 512 * 1024 * 1024,
         max_ram_bytes: int = 2 * 1024 * 1024 * 1024,
         cache_dir: str | Path | None = None,
+        pipeline_version: str = "v3.4",
     ) -> None:
         self._lock = threading.RLock()
         self.max_vram_bytes = max(0, int(max_vram_bytes))
         self.max_ram_bytes = max(0, int(max_ram_bytes))
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.pipeline_version = (pipeline_version or "v3.4").strip() or "v3.4"
 
         self._projectors: dict[str, CrossSpaceProjector] = {}
         self._reverse_projectors: dict[str, HiddenToEmbeddingProjector] = {}
         self._steering_vectors: OrderedDict[tuple[str, str], dict[int, list[float]]] = OrderedDict()
+        self._steering_versions: dict[tuple[str, str], str] = {}
         self._max_steering_entries = 1024
 
         self._hot_kv: OrderedDict[tuple[str, str], _KVCacheRecord] = OrderedDict()
         self._warm_kv: OrderedDict[tuple[str, str], _KVCacheRecord] = OrderedDict()
+        self._kv_versions: dict[tuple[str, str], str] = {}
         self._hot_bytes = 0
         self._warm_bytes = 0
         self._demotions = 0
@@ -180,30 +184,76 @@ class TieredIntrinsicStore:
         model_id: str,
         key: str,
         vector_by_layer: dict[int, list[float]],
+        *,
+        pipeline_version: str | None = None,
     ) -> None:
-        """Store per-layer steering vectors in bounded CPU LRU cache."""
+        """Store per-layer steering vectors in bounded CPU LRU cache stamped with pipeline_version."""
         cache_key = (model_id, key)
         copied = {int(k): list(v) for k, v in vector_by_layer.items()}
+        eff_ver = (pipeline_version or self.pipeline_version).strip() or self.pipeline_version
         with self._lock:
             if cache_key in self._steering_vectors:
                 self._steering_vectors.pop(cache_key)
             self._steering_vectors[cache_key] = copied
+            self._steering_versions[cache_key] = eff_ver
             while len(self._steering_vectors) > self._max_steering_entries:
-                self._steering_vectors.popitem(last=False)
+                evicted_key, _ = self._steering_vectors.popitem(last=False)
+                self._steering_versions.pop(evicted_key, None)
 
     def get_steering_vector(
         self,
         model_id: str,
         key: str,
+        *,
+        expected_pipeline_version: str | None = None,
     ) -> dict[int, list[float]] | None:
-        """Retrieve cached per-layer steering vectors, updating LRU recency."""
+        """Retrieve cached per-layer steering vectors, expiring entries from stale pipeline versions."""
         cache_key = (model_id, key)
+        req_ver = (
+            expected_pipeline_version or self.pipeline_version
+        ).strip() or self.pipeline_version
         with self._lock:
             vec = self._steering_vectors.get(cache_key)
             if vec is None:
                 return None
+            stamped_ver = self._steering_versions.get(cache_key, self.pipeline_version)
+            if stamped_ver != req_ver:
+                self._steering_vectors.pop(cache_key, None)
+                self._steering_versions.pop(cache_key, None)
+                self._evictions += 1
+                return None
             self._steering_vectors.move_to_end(cache_key)
             return {k: list(v) for k, v in vec.items()}
+
+    def upgrade_pipeline_version(self, new_pipeline_version: str) -> int:
+        """Advance store pipeline_version and expire all stale-version calibration artifacts."""
+        next_ver = (new_pipeline_version or "").strip()
+        if not next_ver:
+            raise ValueError("new_pipeline_version must be non-empty")
+        expired = 0
+        with self._lock:
+            if next_ver == self.pipeline_version:
+                return 0
+            self.pipeline_version = next_ver
+            stale_steering = [k for k, ver in self._steering_versions.items() if ver != next_ver]
+            for k in stale_steering:
+                if self._steering_vectors.pop(k, None) is not None:
+                    expired += 1
+                self._steering_versions.pop(k, None)
+
+            stale_kv = [k for k, ver in self._kv_versions.items() if ver != next_ver]
+            for k in stale_kv:
+                hot_rec = self._hot_kv.pop(k, None)
+                if hot_rec is not None:
+                    self._hot_bytes = max(0, self._hot_bytes - hot_rec.byte_size)
+                    expired += 1
+                warm_rec = self._warm_kv.pop(k, None)
+                if warm_rec is not None:
+                    self._warm_bytes = max(0, self._warm_bytes - warm_rec.byte_size)
+                    expired += 1
+                self._kv_versions.pop(k, None)
+            self._evictions += expired
+        return expired
 
     def _demote_oldest_hot_kv(self) -> bool:
         if not self._hot_kv:
@@ -246,6 +296,7 @@ class TieredIntrinsicStore:
                     break
 
             rec = _KVCacheRecord(key=cache_key, cache_obj=cache_obj, byte_size=size)
+            self._kv_versions[cache_key] = self.pipeline_version
             if size <= self.max_vram_bytes and not _cuda_low_free_memory():
                 self._hot_kv[cache_key] = rec
                 self._hot_bytes += size
@@ -277,6 +328,7 @@ class TieredIntrinsicStore:
         """Return tier counts, byte usage, eviction telemetry, and registered models."""
         with self._lock:
             return {
+                "pipeline_version": self.pipeline_version,
                 "hot_kv_count": len(self._hot_kv),
                 "warm_kv_count": len(self._warm_kv),
                 "hot_bytes": self._hot_bytes,

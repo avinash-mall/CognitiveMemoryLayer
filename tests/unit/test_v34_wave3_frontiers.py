@@ -17,8 +17,13 @@ from src.consolidation import (
 )
 from src.core.enums import MemoryType
 from src.forgetting import TombstoneLateReplayGuard
+from src.intrinsic import TieredIntrinsicStore
 from src.memory.hippocampal.write_gate import WriteDecision, WriteGate
 from src.memory.working.models import ChunkType, SemanticChunk
+from src.retrieval import (
+    PipelineManifestStamp,
+    PipelineVersionedVerdictStore,
+)
 
 # ---------------------------------------------------------------------------
 # Item 23: tombstone-guarded-late-replay-dedup-windows-must-not
@@ -678,3 +683,142 @@ def test_item26_chain_liveness_audit_flags_dead_epoch_citations_until_superseded
     assert final_audit["sequence_valid"] is True
     assert final_audit["provisional_dead_epoch_entry_ids"] == []
     assert len(final_audit["authoritative_entry_ids"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Item 27: pipeline-version-verdict-expiry-with-re-baselining
+# ---------------------------------------------------------------------------
+
+
+def test_item27_verdict_stamped_and_expired_on_pipeline_upgrade_preserving_historical_family() -> (
+    None
+):
+    """Pipeline upgrade downgrades stale verdicts to stale_verdict_reverify and queues probes without erasing history."""
+    stamp_v33 = PipelineManifestStamp(
+        pipeline_version="v3.3.0",
+        embedding_model_version="nomic-v1.5",
+        reranker_version="ce-v1",
+        calibrator_fingerprint="cal-fp-01",
+    )
+    store = PipelineVersionedVerdictStore(stamp_v33)
+    recorded = store.record_verdict(
+        "mem-27-1",
+        verdict_kind="verification",
+        verdict_status="verified",
+        score=0.94,
+    )
+    assert recorded.stamp.manifest_fingerprint == stamp_v33.manifest_fingerprint
+
+    # Current-version lookup succeeds cleanly
+    cur_hit = store.lookup_verdict("mem-27-1", verdict_kind="verification")
+    assert cur_hit.found is True
+    assert cur_hit.expired_by_pipeline_upgrade is False
+    assert cur_hit.effective_status == "verified"
+
+    # Upgrade pipeline -> queues rebaseline probe and downgrades cross-version lookup
+    stamp_v34 = PipelineManifestStamp(
+        pipeline_version="v3.4.0",
+        embedding_model_version="nomic-v2-moe",
+        reranker_version="ce-v2",
+        calibrator_fingerprint="cal-fp-02",
+    )
+    queued_count = store.upgrade_pipeline(stamp_v34)
+    assert queued_count == 1
+
+    upgraded_hit = store.lookup_verdict("mem-27-1", verdict_kind="verification")
+    assert upgraded_hit.found is True
+    assert upgraded_hit.expired_by_pipeline_upgrade is True
+    assert upgraded_hit.effective_status == "stale_verdict_reverify"
+
+    # Historical family verdict remains intact and never overwritten
+    hist = store.get_historical_verdict("mem-27-1", "verification", stamp_v33)
+    assert hist is not None
+    assert hist.verdict_status == "verified"
+    assert hist.score == 0.94
+
+    probes = store.drain_rebaseline_probes()
+    assert len(probes) == 1
+    assert probes[0].memory_id == "mem-27-1"
+    assert probes[0].old_manifest_fingerprint == stamp_v33.manifest_fingerprint
+    assert probes[0].new_manifest_fingerprint == stamp_v34.manifest_fingerprint
+
+
+def test_item27_resolved_identity_drift_alarm_on_silent_backend_change_under_same_route_label() -> (
+    None
+):
+    """Unchanged declared_route_label with shifted resolved manifest emits resolved_identity_drift_alarm."""
+    stamp_a = PipelineManifestStamp(
+        pipeline_version="v3.4.0",
+        calibrator_fingerprint="fp16-cuda",
+        declared_route_label="prod-hybrid",
+    )
+    stamp_b = PipelineManifestStamp(
+        pipeline_version="v3.4.0",
+        calibrator_fingerprint="fp32-cpu-fallback",
+        declared_route_label="prod-hybrid",
+    )
+    store = PipelineVersionedVerdictStore(stamp_a)
+    store.record_verdict("mem-27-drift", verdict_kind="active_cml_calibration")
+
+    outcome = store.lookup_verdict(
+        "mem-27-drift",
+        verdict_kind="active_cml_calibration",
+        current_stamp=stamp_b,
+    )
+    assert outcome.expired_by_pipeline_upgrade is True
+    assert outcome.resolved_identity_drift_alarm is True
+    assert outcome.rebaseline_probe_queued is True
+    assert len(store.identity_drift_alarms) == 1
+
+
+def test_item27_cross_version_comparability_claim_requires_rotating_canary_rebaseline() -> None:
+    """Cross-version metric comparability claims fail closed until a rotating-canary rebaseline is recorded."""
+    old_s = PipelineManifestStamp(pipeline_version="v3.3.2", index_version="hnsw-m16")
+    new_s = PipelineManifestStamp(pipeline_version="v3.4.0", index_version="hnsw-m32")
+    store = PipelineVersionedVerdictStore(old_s)
+
+    ok_before, reason_before = store.validate_comparability_claim(old_s, new_s)
+    assert ok_before is False
+    assert reason_before == "missing_rebaseline_across_pipeline_boundary"
+
+    live_queries = [
+        "what is our prod deploy freeze policy?",
+        "who owns billing ledger reconciliation?",
+        "which region hosts failover redis?",
+        "when does HSM signing key expire?",
+    ]
+    rbl = store.run_rebaseline_canaries(
+        old_s,
+        new_s,
+        live_queries,
+        evaluator_fn=lambda st, _q: 0.78 if st.pipeline_version == "v3.3.2" else 0.86,
+        sample_size=3,
+        rotation_offset=1,
+    )
+    assert rbl.canary_count == 3
+    assert len(rbl.canary_batch_hash) == 16
+    assert round(rbl.mean_score_delta, 4) == 0.08
+
+    ok_after, reason_after = store.validate_comparability_claim(
+        old_s,
+        new_s,
+        cited_rebaseline_id=rbl.rebaseline_id,
+    )
+    assert ok_after is True
+    assert reason_after == f"rebaselined:{rbl.rebaseline_id}"
+
+
+def test_item27_tiered_intrinsic_store_auto_expires_stale_pipeline_version_artifacts() -> None:
+    """TieredIntrinsicStore stamps pipeline_version on calibration artifacts and expires them on upgrade."""
+    tiered = TieredIntrinsicStore(pipeline_version="v3.3")
+    tiered.put_steering_vector("llama-3", "tenant-1", {12: [0.1, 0.2, 0.3]})
+    tiered.put_kv_cache("llama-3", "pfx-hash-1", {"kv": "cached"}, byte_size=128)
+
+    assert tiered.get_steering_vector("llama-3", "tenant-1") == {12: [0.1, 0.2, 0.3]}
+    assert tiered.get_kv_cache("llama-3", "pfx-hash-1") == {"kv": "cached"}
+
+    expired_count = tiered.upgrade_pipeline_version("v3.4")
+    assert expired_count == 2
+    assert tiered.stats()["pipeline_version"] == "v3.4"
+    assert tiered.get_steering_vector("llama-3", "tenant-1") is None
+    assert tiered.get_kv_cache("llama-3", "pfx-hash-1") is None
