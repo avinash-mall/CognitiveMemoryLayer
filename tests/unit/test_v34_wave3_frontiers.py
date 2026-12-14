@@ -12,6 +12,8 @@ from uuid import uuid4
 import pytest
 
 from src.consolidation import (
+    AtomicDigestPair,
+    AtomicPairCommitGate,
     CompactionAwareReleaseDrill,
     ConsolidationGenerationFence,
     ConsolidationWorkerLeaseRegistry,
@@ -21,10 +23,13 @@ from src.consolidation import (
     RecheckDemotionTracker,
     ReleaseHoldSpec,
     TrustTier,
+    compute_context_seal_digest,
     downgrade_only_merge,
     mint_fetch_provenance,
+    validate_atomic_digest_pair,
     validate_downgrade_only_propagation,
 )
+from src.consolidation.windowed_consolidator import WindowedMicroSleepConsolidator
 from src.core.enums import MemorySource, MemoryType
 from src.core.schemas import MemoryRecord, Provenance, RetrievedMemory
 from src.forgetting import (
@@ -1597,3 +1602,149 @@ async def test_item32_orchestrator_forget_and_packet_builder_surface_premise_inv
     assert served.metadata["premise_invalidated"] is True
     assert any("Premise invalidated [unpriceable_with_trigger]" in q for q in packet.open_questions)
     assert (packet.retrieval_meta or {})["provenance_trust"]["packet_trust_floor"] == "advisory"
+
+
+# ---------------------------------------------------------------------------
+# Item 33: atomic-pair-commit-derived-counters-and-rolling
+# ---------------------------------------------------------------------------
+
+
+def test_item33_atomic_digest_pair_seals_count_rolling_digest_and_source_ids_checksum() -> None:
+    """AtomicDigestPair seals item_count, rolling_sha256_digest, and source_ids_checksum atomically."""
+    src_ids = ["ep-1", "ep-2", "ep-3"]
+    texts = ["Turn one text", "Turn two text", "Turn three text"]
+
+    pair = AtomicDigestPair.from_window(
+        src_ids,
+        texts,
+        prompt_version="v3.4",
+        model_id="gpt-4o-mini",
+        sampling_params={"temperature": 0.0},
+    )
+    assert pair.item_count == 3
+    assert len(pair.rolling_sha256_digest) == 64
+    assert len(pair.source_ids_checksum) == 64
+    assert len(pair.envelope_checksum) == 64
+
+    verdict = validate_atomic_digest_pair(
+        pair,
+        expected_source_ids=src_ids,
+        expected_content_texts_or_hashes=texts,
+    )
+    assert verdict.valid is True
+    assert verdict.status == "valid"
+    assert verdict.quarantined is False
+
+
+def test_item33_torn_write_counter_or_digest_mismatch_fails_closed_as_digest_counter_mismatch() -> (
+    None
+):
+    """Torn writes where item_count and rolling_sha256_digest disagree quarantine as digest_counter_mismatch."""
+    src_ids = ["ep-10", "ep-11"]
+    texts = ["Alpha event", "Beta event"]
+    valid_pair = AtomicDigestPair.from_window(src_ids, texts)
+
+    # Torn write fault 1: item_count incremented to 3 while rolling digest stays at 2 items
+    torn_dict = valid_pair.to_dict()
+    torn_dict["item_count"] = 3
+
+    gate = AtomicPairCommitGate()
+    res_torn = gate.verify_or_quarantine_batch(
+        "batch-torn-1",
+        torn_dict,
+        source_ids=src_ids,
+        content_texts_or_hashes=texts,
+    )
+    assert res_torn.valid is False
+    assert res_torn.status == "digest_counter_mismatch"
+    assert res_torn.quarantined is True
+    assert "envelope_checksum" in res_torn.mismatched_fields
+    assert "item_count" in res_torn.mismatched_fields
+
+    # Torn write fault 2: envelope checksum matches 2 items, but window actually has 3 items
+    res_drift = gate.verify_or_quarantine_batch(
+        "batch-torn-2",
+        valid_pair,
+        source_ids=["ep-10", "ep-11", "ep-12"],
+        content_texts_or_hashes=["Alpha event", "Beta event", "Gamma event"],
+    )
+    assert res_drift.valid is False
+    assert res_drift.status == "digest_counter_mismatch"
+    assert res_drift.quarantined is True
+    assert gate.stats() == {
+        "committed_batches": 0,
+        "quarantined_batches": 2,
+        "silent_arbitrations": 0,
+    }
+
+
+def test_item33_context_seal_detects_write_vs_read_execution_context_drift() -> None:
+    """Read-time context seal mismatch flags context_drift_detected and quarantines consumption."""
+    src_ids = ["ep-20"]
+    texts = ["Critical configuration invariant"]
+    pair = AtomicDigestPair.from_window(
+        src_ids,
+        texts,
+        prompt_version="v3.1",
+        model_id="qwen-2.5-14b",
+    )
+
+    drifted_seal = compute_context_seal_digest(
+        prompt_version="v3.2",
+        model_id="qwen-2.5-14b",
+        source_ids_checksum=pair.source_ids_checksum,
+    )
+    verdict = validate_atomic_digest_pair(
+        pair,
+        expected_source_ids=src_ids,
+        expected_content_texts_or_hashes=texts,
+        expected_context_seal_digest=drifted_seal,
+    )
+    assert verdict.valid is False
+    assert verdict.status == "context_drift_detected"
+    assert verdict.quarantined is True
+    assert verdict.mismatched_fields == ("context_seal_digest",)
+
+
+def test_item33_windowed_consolidator_hook_commits_valid_pair_and_quarantines_drifted_batch() -> (
+    None
+):
+    """WindowedMicroSleepConsolidator seals valid window pairs and quarantines torn pairs fail-closed."""
+    gate = AtomicPairCommitGate()
+    consolidator = WindowedMicroSleepConsolidator(
+        episodic_store=MagicMock(),
+        neocortical_store=MagicMock(),
+        embedding_client=MagicMock(),
+        dmn_store=MagicMock(),
+        pair_commit_gate=gate,
+    )
+    win_records = [
+        MemoryRecord(
+            id=uuid4(),
+            tenant_id="t33",
+            context_tags=["conversation"],
+            type=MemoryType.EPISODIC_EVENT,
+            text=f"Window turn {idx} content",
+            provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        )
+        for idx in range(4)
+    ]
+
+    sealed_pair, ok_verdict = consolidator.verify_window_pair_commit("chapter:win-1", win_records)
+    assert ok_verdict.valid is True
+    assert sealed_pair.item_count == 4
+
+    # Fault-inject torn pair carrying drifted rolling digest
+    corrupted = sealed_pair.to_dict()
+    corrupted["rolling_sha256_digest"] = "0" * 64
+    _, bad_verdict = consolidator.verify_window_pair_commit(
+        "chapter:win-corrupt",
+        win_records,
+        candidate_pair=corrupted,
+    )
+    assert bad_verdict.valid is False
+    assert bad_verdict.status == "digest_counter_mismatch"
+    assert bad_verdict.quarantined is True
+    assert len(gate.quarantined_batches) == 1
+    assert gate.quarantined_batches[0].batch_id == "chapter:win-corrupt"
+    assert gate.stats()["silent_arbitrations"] == 0

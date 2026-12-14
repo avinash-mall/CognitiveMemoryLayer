@@ -31,6 +31,11 @@ from ..memory.dmn import PersistentDMNStore
 from ..memory.neocortical.hypergraph import CorticalHypergraphEngine, HyperedgeEngram
 from ..memory.prospective import ProspectiveMemoryEngine
 from ..utils.logging_config import get_logger
+from .atomic_pair_commit import (
+    AtomicDigestPair,
+    AtomicPairCommitGate,
+    AtomicPairValidationResult,
+)
 from .epistemic_fidelity import (
     detect_attempt_identity_collisions,
     evaluate_compaction_fidelity,
@@ -244,6 +249,7 @@ class WindowedMicroSleepConsolidator:
         window_size: int = 18,
         max_concurrency: int = 6,
         procedural_engine: Any | None = None,
+        pair_commit_gate: AtomicPairCommitGate | None = None,
     ) -> None:
         self.episodic_store = episodic_store
         self.neocortical_store = neocortical_store
@@ -252,12 +258,50 @@ class WindowedMicroSleepConsolidator:
         self.window_size = max(4, window_size)
         self.max_concurrency = max(1, max_concurrency)
         self.procedural_engine = procedural_engine
+        self.pair_commit_gate = pair_commit_gate or AtomicPairCommitGate()
         if dmn_store is not None:
             self.dmn_store = dmn_store
         else:
             pg_sf = getattr(episodic_store, "session_factory", None)
             sq_st = episodic_store if hasattr(episodic_store, "save_dmn_profile") else None
             self.dmn_store = PersistentDMNStore(pg_session_factory=pg_sf, sqlite_store=sq_st)
+
+    def verify_window_pair_commit(
+        self,
+        batch_id: str,
+        window_records: list[MemoryRecord],
+        *,
+        candidate_pair: AtomicDigestPair | dict[str, Any] | None = None,
+        source_content_hashes: list[str] | None = None,
+    ) -> tuple[AtomicDigestPair, AtomicPairValidationResult]:
+        """Seal or verify `(item_count, rolling_sha256_digest, source_ids_checksum)` fail-closed."""
+        src_ids = [str(r.id) for r in window_records]
+        if source_content_hashes is not None:
+            items = list(source_content_hashes)
+            already_hashed = True
+        else:
+            items = [str(r.text or "") for r in window_records]
+            already_hashed = False
+
+        sealed = AtomicDigestPair.from_window(
+            src_ids,
+            items,
+            already_hashed=already_hashed,
+            prompt_version=_active_prompt()[0],
+        )
+        target = candidate_pair if candidate_pair is not None else sealed
+        gate = getattr(self, "pair_commit_gate", None) or AtomicPairCommitGate()
+        verdict = gate.verify_or_quarantine_batch(
+            batch_id,
+            target,
+            source_ids=src_ids,
+            content_texts_or_hashes=items,
+            already_hashed=already_hashed,
+        )
+        resolved_pair = (
+            target if isinstance(target, AtomicDigestPair) else AtomicDigestPair.from_dict(target)
+        )
+        return resolved_pair, verdict
 
     @staticmethod
     def _classify_proustian_axis(lesson: str, parent_text: str) -> str:
@@ -876,76 +920,99 @@ class WindowedMicroSleepConsolidator:
                         for r in win
                     )
                 )
-                chap_create = MemoryRecordCreate(
-                    tenant_id=tenant_id,
-                    context_tags=list(win[0].context_tags or ["conversation"]),
-                    source_session_id=win[0].source_session_id,
-                    namespace=win[0].namespace,
-                    type=MemoryType.SEMANTIC_FACT,
-                    text=gist_text,
-                    key=chap_key[:190],
-                    timestamp=win[-1].timestamp,
-                    confidence=chap_fidelity["confidence_ceiling"],
-                    importance=0.78,
-                    entities=[
-                        EntityMention(text=p, normalized=p, entity_type="PERSON") for p in parts[:4]
-                    ],
-                    metadata={
-                        "conway_tier": "chapter_gist",
-                        "child_episode_ids": [str(r.id) for r in win],
-                        "participants": parts,
-                        "date_span": span,
-                        "source_namespaces": win_namespaces,
-                        "loss_profile": chap_fidelity["loss_profile"],
-                        "advisory_only": chap_fidelity["advisory_only"],
-                        "confidence_ceiling": chap_fidelity["confidence_ceiling"],
-                        "preserved_decision_spans": chap_fidelity["preserved_decision_spans"],
-                        "compaction_lineage": chap_fidelity["compaction_lineage"],
-                        "fidelity_watermark": chap_fidelity["fidelity_watermark"],
-                        "claim_pointers": chap_fidelity["claim_pointers"],
-                        "source_content_hashes": chap_fidelity["source_content_hashes"],
-                        "inherited_modality": chap_fidelity["inherited_modality"],
-                        **(
-                            {"conflation_stubs": chap_fidelity["conflation_stubs"]}
-                            if chap_fidelity.get("conflation_stubs")
-                            else {}
-                        ),
-                        **(
-                            {"cost_anchors": chap_fidelity["cost_anchors"]}
-                            if chap_fidelity.get("cost_anchors")
-                            else {}
-                        ),
-                        **({"cost_stripped": True} if chap_fidelity.get("cost_stripped") else {}),
-                        **(
-                            {"provenance_kind": "reconstructed"}
-                            if chap_fidelity.get("provenance_kind") == "reconstructed"
-                            else {}
-                        ),
-                        **({"cross_scope_taint": True} if cross_scope_taint else {}),
-                        **({"source_trust": "untrusted_external"} if win_has_untrusted else {}),
-                        **({"epistemic_state": "pending"} if win_has_pending else {}),
-                        **(
-                            {
-                                "trajectory_id": next(iter(win_tids)),
-                                "lme_kind": "consolidated_gist",
-                            }
-                            if len(
-                                win_tids := {
-                                    str((r.metadata or {}).get("trajectory_id") or "")
-                                    for r in win
-                                    if (r.metadata or {}).get("trajectory_id")
-                                }
-                            )
-                            == 1
-                            else {}
-                        ),
-                    },
-                    provenance=Provenance(
-                        source=MemorySource.CONSOLIDATION,
-                        evidence_refs=[str(r.id) for r in win[:6]],
-                    ),
+                atomic_pair, pair_verdict = self.verify_window_pair_commit(
+                    chap_key,
+                    win,
+                    candidate_pair=gist.get("atomic_digest_pair"),
+                    source_content_hashes=list(chap_fidelity["source_content_hashes"]),
                 )
-                new_records_pending_embed.append((gist_text, chap_create))
+                if not pair_verdict.valid:
+                    logger.warning(
+                        "windowed_consolidation_pair_commit_quarantined",
+                        extra={
+                            "tenant_id": tenant_id,
+                            "chapter_key": chap_key,
+                            "status": pair_verdict.status,
+                            "mismatched_fields": list(pair_verdict.mismatched_fields),
+                        },
+                    )
+                else:
+                    chap_create = MemoryRecordCreate(
+                        tenant_id=tenant_id,
+                        context_tags=list(win[0].context_tags or ["conversation"]),
+                        source_session_id=win[0].source_session_id,
+                        namespace=win[0].namespace,
+                        type=MemoryType.SEMANTIC_FACT,
+                        text=gist_text,
+                        key=chap_key[:190],
+                        timestamp=win[-1].timestamp,
+                        confidence=chap_fidelity["confidence_ceiling"],
+                        importance=0.78,
+                        entities=[
+                            EntityMention(text=p, normalized=p, entity_type="PERSON")
+                            for p in parts[:4]
+                        ],
+                        metadata={
+                            "conway_tier": "chapter_gist",
+                            "child_episode_ids": [str(r.id) for r in win],
+                            "atomic_digest_pair": atomic_pair.to_dict(),
+                            "participants": parts,
+                            "date_span": span,
+                            "source_namespaces": win_namespaces,
+                            "loss_profile": chap_fidelity["loss_profile"],
+                            "advisory_only": chap_fidelity["advisory_only"],
+                            "confidence_ceiling": chap_fidelity["confidence_ceiling"],
+                            "preserved_decision_spans": chap_fidelity["preserved_decision_spans"],
+                            "compaction_lineage": chap_fidelity["compaction_lineage"],
+                            "fidelity_watermark": chap_fidelity["fidelity_watermark"],
+                            "claim_pointers": chap_fidelity["claim_pointers"],
+                            "source_content_hashes": chap_fidelity["source_content_hashes"],
+                            "inherited_modality": chap_fidelity["inherited_modality"],
+                            **(
+                                {"conflation_stubs": chap_fidelity["conflation_stubs"]}
+                                if chap_fidelity.get("conflation_stubs")
+                                else {}
+                            ),
+                            **(
+                                {"cost_anchors": chap_fidelity["cost_anchors"]}
+                                if chap_fidelity.get("cost_anchors")
+                                else {}
+                            ),
+                            **(
+                                {"cost_stripped": True}
+                                if chap_fidelity.get("cost_stripped")
+                                else {}
+                            ),
+                            **(
+                                {"provenance_kind": "reconstructed"}
+                                if chap_fidelity.get("provenance_kind") == "reconstructed"
+                                else {}
+                            ),
+                            **({"cross_scope_taint": True} if cross_scope_taint else {}),
+                            **({"source_trust": "untrusted_external"} if win_has_untrusted else {}),
+                            **({"epistemic_state": "pending"} if win_has_pending else {}),
+                            **(
+                                {
+                                    "trajectory_id": next(iter(win_tids)),
+                                    "lme_kind": "consolidated_gist",
+                                }
+                                if len(
+                                    win_tids := {
+                                        str((r.metadata or {}).get("trajectory_id") or "")
+                                        for r in win
+                                        if (r.metadata or {}).get("trajectory_id")
+                                    }
+                                )
+                                == 1
+                                else {}
+                            ),
+                        },
+                        provenance=Provenance(
+                            source=MemorySource.CONSOLIDATION,
+                            evidence_refs=[str(r.id) for r in win[:6]],
+                        ),
+                    )
+                    new_records_pending_embed.append((gist_text, chap_create))
 
             # 6. Conway Tier-3 DMN Conceptual-Self Deltas
             if not win_has_untrusted and not win_has_pending:

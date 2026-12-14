@@ -4,6 +4,9 @@ __all__ = [
     "CANONICAL_STAGE_ORDER",
     "COMPACTION_SCHEMA_VERSION",
     "AggregateScopeVerdict",
+    "AtomicDigestPair",
+    "AtomicPairCommitGate",
+    "AtomicPairValidationResult",
     "BudgetedVerificationScheduler",
     "CausalAnchorRecord",
     "CausalAnchorStore",
@@ -41,6 +44,7 @@ __all__ = [
     "LinkDisagreement",
     "LinkProvenanceChain",
     "QuarantinedLeaseWrite",
+    "QuarantinedPairBatch",
     "QuorumVoterEvidence",
     "RecheckDemotionTracker",
     "ReleaseHoldSpec",
@@ -55,8 +59,11 @@ __all__ = [
     "VerificationReceipt",
     "VerificationSchedulePlan",
     "WorkerLease",
+    "compute_context_seal_digest",
     "compute_episodic_budget_adjustment",
     "compute_independent_quorum",
+    "compute_rolling_sha256_digest",
+    "compute_source_ids_checksum",
     "compute_stage_payload_hash",
     "downgrade_only_merge",
     "evaluate_aggregate_scope_match",
@@ -64,6 +71,7 @@ __all__ = [
     "extract_resume_tokens",
     "mint_fetch_provenance",
     "parse_trust_tier",
+    "validate_atomic_digest_pair",
     "validate_downgrade_only_propagation",
     "verify_compaction_aggregate_preservation",
 ]
@@ -364,5 +372,36 @@ def __getattr__(name: str):
             "mint_fetch_provenance": mint_fetch_provenance,
             "parse_trust_tier": parse_trust_tier,
             "validate_downgrade_only_propagation": validate_downgrade_only_propagation,
+        }[name]
+    if name in {
+        "AtomicDigestPair",
+        "AtomicPairCommitGate",
+        "AtomicPairValidationResult",
+        "QuarantinedPairBatch",
+        "compute_context_seal_digest",
+        "compute_rolling_sha256_digest",
+        "compute_source_ids_checksum",
+        "validate_atomic_digest_pair",
+    }:
+        from .atomic_pair_commit import (
+            AtomicDigestPair,
+            AtomicPairCommitGate,
+            AtomicPairValidationResult,
+            QuarantinedPairBatch,
+            compute_context_seal_digest,
+            compute_rolling_sha256_digest,
+            compute_source_ids_checksum,
+            validate_atomic_digest_pair,
+        )
+
+        return {
+            "AtomicDigestPair": AtomicDigestPair,
+            "AtomicPairCommitGate": AtomicPairCommitGate,
+            "AtomicPairValidationResult": AtomicPairValidationResult,
+            "QuarantinedPairBatch": QuarantinedPairBatch,
+            "compute_context_seal_digest": compute_context_seal_digest,
+            "compute_rolling_sha256_digest": compute_rolling_sha256_digest,
+            "compute_source_ids_checksum": compute_source_ids_checksum,
+            "validate_atomic_digest_pair": validate_atomic_digest_pair,
         }[name]
     raise AttributeError(name)
