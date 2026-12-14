@@ -28,6 +28,8 @@ class WriteGateResult:
     risk_flags: list[str]
     redaction_required: bool
     reason: str
+    sanitized_text: str | None = None
+    redaction_receipt: Any | None = None
 
 
 @dataclass
@@ -79,11 +81,13 @@ class WriteGate:
         known_facts_cache: set[str] | None = None,
         regrowth_ledger: Any | None = None,
         late_replay_guard: Any | None = None,
+        privacy_gate: Any | None = None,
     ) -> None:
         self.config = config or WriteGateConfig()
         self._known_facts = known_facts_cache or set()
         self.regrowth_ledger = regrowth_ledger
         self.late_replay_guard = late_replay_guard
+        self.privacy_gate = privacy_gate
         self._secret_patterns = [re.compile(p, re.I) for p in self.config.secret_patterns]
         self._pii_patterns = [re.compile(p, re.I) for p in self.config.pii_patterns]
 
@@ -98,8 +102,46 @@ class WriteGate:
     ) -> WriteGateResult:
         risk_flags: list[str] = []
         settings = get_settings().features
+        sanitized_text: str | None = None
+        redaction_receipt: Any | None = None
+        pre_append_redacted = False
 
-        if self._check_secrets(chunk.text):
+        if self.privacy_gate is not None:
+            chunk_meta = getattr(chunk, "metadata", None) or {}
+            t_id = str(
+                (context or {}).get("tenant_id") or chunk_meta.get("tenant_id") or "default"
+            ).strip()
+            pg_out = self.privacy_gate.inspect_before_append(chunk.text, tenant_id=t_id)
+            sanitized_text = pg_out.sanitized_text
+            redaction_receipt = pg_out.receipt
+            if not pg_out.allow_append or pg_out.action == "quarantine":
+                risk_flags.append("pre_append_quarantined")
+                if pg_out.classification == "secret":
+                    risk_flags.append("contains_secrets")
+                elif pg_out.classification == "pii":
+                    risk_flags.append("contains_pii")
+                return WriteGateResult(
+                    decision=WriteDecision.SKIP,
+                    memory_types=[],
+                    importance=chunk.salience,
+                    novelty=0.0,
+                    risk_flags=risk_flags,
+                    redaction_required=False,
+                    reason="Quarantined by PreAppendPrivacyGate before append",
+                    sanitized_text=sanitized_text,
+                    redaction_receipt=redaction_receipt,
+                )
+            if pg_out.action == "redact":
+                pre_append_redacted = True
+                risk_flags.append("pre_append_redacted")
+                if pg_out.classification == "secret":
+                    risk_flags.append("contains_secrets")
+                elif pg_out.classification == "pii":
+                    risk_flags.append("contains_pii")
+
+        effective_text = sanitized_text if sanitized_text is not None else chunk.text
+
+        if self.privacy_gate is None and self._check_secrets(effective_text):
             risk_flags.append("contains_secrets")
             return WriteGateResult(
                 decision=WriteDecision.SKIP,
@@ -207,8 +249,10 @@ class WriteGate:
                 )
 
         redaction_required: bool
+        if pre_append_redacted:
+            redaction_required = True
         # Master PII switch: when disabled, skip all PII detection (eval mode)
-        if not settings.pii_redaction_enabled:
+        elif not settings.pii_redaction_enabled:
             redaction_required = False
         elif settings.use_llm_enabled and unified_result is not None:
             redaction_required = bool(unified_result.pii_spans)
@@ -216,7 +260,9 @@ class WriteGate:
                 risk_flags.append("contains_pii")
         else:
             has_pii = (
-                precomputed_pii if precomputed_pii is not None else self._predict_pii(chunk.text)
+                precomputed_pii
+                if precomputed_pii is not None
+                else self._predict_pii(effective_text)
             )
             if has_pii:
                 risk_flags.append("contains_pii")
@@ -291,6 +337,8 @@ class WriteGate:
             risk_flags=risk_flags,
             redaction_required=redaction_required,
             reason=f"Score: {combined_score:.2f}, importance: {importance:.2f}, novelty: {novelty:.2f}",
+            sanitized_text=sanitized_text,
+            redaction_receipt=redaction_receipt,
         )
 
     def _check_secrets(self, text: str) -> bool:

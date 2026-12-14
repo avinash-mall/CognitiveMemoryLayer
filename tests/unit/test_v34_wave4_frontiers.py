@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ast
+import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -41,9 +44,13 @@ from src.memory.hippocampal import (
     SCHEME_ED25519,
     SCHEME_HMAC_SUBKEY,
     AgentWitnessSigner,
+    PreAppendPrivacyGate,
+    PrivacyAction,
     WitnessTokenVerifier,
 )
+from src.memory.hippocampal.write_gate import WriteDecision, WriteGate
 from src.memory.neocortical.schemas import FactCategory
+from src.memory.working.models import ChunkType, SemanticChunk
 from src.retrieval import (
     GraphEdge,
     MultiHopQueryProbe,
@@ -1859,3 +1866,142 @@ def test_item43_retrieved_memory_integration_and_registration_validation() -> No
     res = verifier.verify_readback(rm, expected_principal_id="agent-z")
     assert res.evidence_class == EVIDENCE_UNATTESTED
     assert res.reason == "missing_witness_token"
+
+
+# ---------------------------------------------------------------------------
+# Item 44: pre-append-privacy-gate-redaction-is-a-write-time
+# ---------------------------------------------------------------------------
+
+
+def test_item44_linear_zero_regex_pii_redaction_and_zero_plaintext_receipts() -> None:
+    """privacy_gate.py uses zero regexes (CodeQL ReDoS-immune) and redacts PII before append."""
+    gate_src = Path("src/memory/hippocampal/privacy_gate.py").read_text(encoding="utf-8")
+    tree = ast.parse(gate_src)
+    imported_modules = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    } | {node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    assert "re" not in imported_modules
+
+    gate = PreAppendPrivacyGate(
+        pii_action=PrivacyAction.REDACT,
+        secret_action=PrivacyAction.QUARANTINE,
+    )
+    # Pathological adversarial strings execute in O(N) without backtracking blowup
+    adv_out = gate.inspect_before_append(("a.b@" * 1500) + " " + ("9" * 4000))
+    assert adv_out.allow_append is True
+
+    raw_pii = (
+        "Customer jane.doe@acme.org SSN 123-45-6789 card 4111-1111-1111-1111 "
+        "phone +1 (415) 555-0199 requested invoice."
+    )
+    out = gate.inspect_before_append(raw_pii, tenant_id="tenant-priv")
+    assert out.allow_append is True
+    assert out.action == "redact"
+    assert out.classification == "pii"
+    assert set(out.receipt.detected_categories) == {"email", "ssn", "credit_card", "phone"}
+
+    # Zero raw PII survives in sanitized_text or serialized receipt
+    receipt_json = json.dumps(out.receipt.to_dict())
+    for forbidden in ("jane.doe@acme.org", "123-45-6789", "4111-1111-1111-1111", "555-0199"):
+        assert forbidden not in out.sanitized_text
+        assert forbidden not in receipt_json
+
+
+def test_item44_secret_quarantine_and_zero_plaintext_quarantine_pointers() -> None:
+    """Secrets are diverted to quarantine before WAL append with zero-plaintext pointer digests."""
+    with pytest.raises(ValueError, match="16 bytes"):
+        PreAppendPrivacyGate(salt_bytes=b"too_short")
+
+    gate = PreAppendPrivacyGate(
+        pii_action=PrivacyAction.REDACT,
+        secret_action=PrivacyAction.QUARANTINE,
+    )
+    secret_samples = [
+        "Exported OPENAI token sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz123456 in debug trace",
+        "GitHub token ghp_1234567890abcdefghijklmnopqrstuv leaked",
+        "AWS key AKIAIOSFODNN7EXAMPLE in env dump",
+        "DB config password = 'SuperSecretProdPassword99!'",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAL...\n-----END RSA PRIVATE KEY-----",
+    ]
+
+    for sample in secret_samples:
+        out = gate.inspect_before_append(sample, tenant_id="tenant-sec")
+        assert out.allow_append is False
+        assert out.action == "quarantine"
+        assert out.classification == "secret"
+        assert out.receipt.quarantine_pointer is not None
+        q_ptr = gate.get_quarantine_pointer(out.receipt.quarantine_pointer)
+        assert q_ptr is not None
+        assert q_ptr.payload_salted_digest == out.receipt.pre_append_salted_digest
+        assert "[QUARANTINED:ptr=" in out.sanitized_text
+
+
+def test_item44_no_post_hoc_redaction_warning_and_offline_wal_batch_audit() -> None:
+    """Post-hoc UPDATE rewrites emit warnings; offline WAL audit catches gate bypasses."""
+    gate = PreAppendPrivacyGate(
+        pii_action=PrivacyAction.REDACT,
+        secret_action=PrivacyAction.QUARANTINE,
+    )
+    warn = gate.flag_post_hoc_rewrite_attempt("rec-wal-77", tenant_id="t-audit")
+    assert warn.record_id == "rec-wal-77"
+    assert gate.gate_stats["post_hoc_warning_count"] == 1
+
+    # Clean WAL batch containing only pre-gate sanitized outputs passes audit
+    clean_out = gate.inspect_before_append("Contact ops@company.io for escalation.")
+    clean_audit = gate.audit_appended_batch(["Routine metric CPU=42%", clean_out.sanitized_text])
+    assert clean_audit.passed is True
+    assert clean_audit.leak_count == 0
+
+    # Bypassed unredacted row in replication/WAL batch triggers zero-plaintext anomaly
+    dirty_audit = gate.audit_appended_batch(
+        [
+            "Routine metric CPU=42%",
+            "Bypassed raw write bob@corp.com and api_key=sk-live-9876543210abcdefghij",
+        ]
+    )
+    assert dirty_audit.passed is False
+    assert dirty_audit.leak_count == 1
+    assert dirty_audit.anomalies[0].batch_index == 1
+    assert dirty_audit.anomalies[0].classification == "secret"
+    assert "bob@corp.com" not in str(dirty_audit.anomalies[0])
+
+
+def test_item44_write_gate_pre_append_privacy_hook_integration() -> None:
+    """WriteGate enforces PreAppendPrivacyGate quarantine/redaction before persistence."""
+    pg = PreAppendPrivacyGate(
+        pii_action=PrivacyAction.REDACT,
+        secret_action=PrivacyAction.QUARANTINE,
+    )
+    wg = WriteGate(privacy_gate=pg)
+
+    # 1. Secret chunk is quarantined (SKIP) with zero-plaintext quarantine receipt
+    sec_chunk = SemanticChunk(
+        id="c-sec",
+        text="Service token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 active",
+        chunk_type=ChunkType.FACT,
+        salience=0.9,
+    )
+    sec_res = wg.evaluate(sec_chunk, context={"tenant_id": "t-wg"})
+    assert sec_res.decision == WriteDecision.SKIP
+    assert "pre_append_quarantined" in sec_res.risk_flags
+    assert "contains_secrets" in sec_res.risk_flags
+    assert sec_res.redaction_receipt is not None
+    assert sec_res.redaction_receipt.quarantine_pointer is not None
+
+    # 2. PII chunk is pre-redacted (REDACT_AND_STORE) with sanitized_text ready for WAL
+    pii_chunk = SemanticChunk(
+        id="c-pii",
+        text="Primary on-call engineer is alice.smith@example.org for database incidents.",
+        chunk_type=ChunkType.FACT,
+        salience=0.85,
+    )
+    pii_res = wg.evaluate(pii_chunk, context={"tenant_id": "t-wg"})
+    assert pii_res.decision == WriteDecision.REDACT_AND_STORE
+    assert pii_res.redaction_required is True
+    assert "pre_append_redacted" in pii_res.risk_flags
+    assert pii_res.sanitized_text is not None
+    assert "alice.smith@example.org" not in pii_res.sanitized_text
+    assert "[REDACTED:EMAIL:" in pii_res.sanitized_text
