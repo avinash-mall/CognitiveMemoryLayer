@@ -14,12 +14,16 @@ from src.consolidation import (
     DECISION_ALLOW_DIRECT_UPDATE,
     DECISION_PROMOTE_RULE_CHANGE,
     DECISION_SCOPED_EPISODIC_EXCEPTION,
+    POLICY_RECORD_OPTIMIZING,
+    POLICY_SUBSTANCE_PRESERVING,
     STATE_HEALTHY,
     STATE_IDLE,
     STATE_STALE_UNKNOWN,
     TAG_PROXY_HEARTBEAT,
+    ConsolidatedWindowSample,
     ConsolidationWorker,
     ContradictionRecurrenceAdjudicator,
+    LedgerRecallDivergenceAuditor,
     StreamLivenessMonitor,
 )
 from src.consolidation.migrator import ConsolidationMigrator
@@ -41,6 +45,7 @@ from src.forgetting import (
     STAGE_PROPAGATION_VERIFIED,
     DeleteGenerationBarrier,
     ForgettingWorker,
+    PrunePolicyFalsificationLedger,
 )
 from src.intrinsic import (
     CORE_CONFIRM_DIMENSIONS,
@@ -1355,3 +1360,153 @@ def test_item51_write_gate_quarantines_poisoned_untrusted_external_payload_and_a
     assert res_good.decision == WriteDecision.STORE
     assert res_good.decoder_outcome is not None
     assert res_good.decoder_outcome.state == STATE_DECODE_OK
+
+
+# ---------------------------------------------------------------------------
+# Item 52: ledger-recall-divergence-as-a-consolidation-health
+# ---------------------------------------------------------------------------
+
+
+def test_item52_hollow_consolidated_ledger_flags_record_optimizing_divergence_alert() -> None:
+    """Hollow gists over 'consolidated': True episodes trigger substance_divergence_rate alert."""
+    auditor = LedgerRecallDivergenceAuditor(divergence_alert_threshold=0.35)
+
+    ep_w1 = _make_record(
+        "Alice vetoed Redis eviction migration because replication lag spiked to 900ms",
+        metadata={"consolidated": True},
+    )
+    ep_w2 = _make_record(
+        "Decided to switch billing ledger to Postgres serializable isolation because deadlock rate jumped",
+        metadata={"consolidated": True},
+    )
+    ep_w3 = _make_record(
+        "Elena mandated hardware FIDO2 keys for production bastion access",
+        metadata={"consolidated": True},
+    )
+
+    windows = [
+        ConsolidatedWindowSample(
+            window_id="win-1",
+            episodes=(ep_w1,),
+            consolidated_artifacts=(
+                "Alice vetoed the Redis eviction migration because replication lag spiked to 900ms",
+            ),
+        ),
+        ConsolidatedWindowSample(
+            window_id="win-2",
+            episodes=(ep_w2,),
+            consolidated_artifacts=("Team had a general infrastructure meeting on Tuesday",),
+        ),
+        ConsolidatedWindowSample(
+            window_id="win-3",
+            episodes=(ep_w3,),
+            consolidated_artifacts=("Engaged in security thread and reviewed items",),
+        ),
+    ]
+
+    report = auditor.audit_windows("tenant-52", windows)
+    assert report.ledger_claimed_count == 3
+    assert report.substance_provable_count == 1
+    assert report.substance_divergence_rate == pytest.approx(2 / 3)
+    assert report.policy_classification == POLICY_RECORD_OPTIMIZING
+    assert report.health_alert_triggered is True
+    assert str(ep_w2.id) in report.reingest_queue_episode_ids
+    assert str(ep_w3.id) in report.reingest_queue_episode_ids
+    assert str(ep_w1.id) not in report.reingest_queue_episode_ids
+
+
+def test_item52_passive_voice_initiator_erasure_and_polarity_flip_fail_substance_probe() -> None:
+    """Dropping initiator or inverting prohibition polarity fails substance verification."""
+    auditor = LedgerRecallDivergenceAuditor()
+    ep = _make_record(
+        "Marcus forbade disabling mTLS client certificates on gateway routers",
+        metadata={"consolidated": True},
+    )
+
+    erased_win = ConsolidatedWindowSample(
+        window_id="win-erased",
+        episodes=(ep,),
+        consolidated_artifacts=("mTLS client certificates on gateway routers were enabled",),
+    )
+    res_bad = auditor.probe_window("tenant-52", erased_win)
+    assert res_bad.substance_retained is False
+
+    faithful_win = ConsolidatedWindowSample(
+        window_id="win-faithful",
+        episodes=(ep,),
+        consolidated_artifacts=(
+            "Marcus forbade disabling mTLS client certificates on gateway routers",
+        ),
+    )
+    res_ok = auditor.probe_window("tenant-52", faithful_win)
+    assert res_ok.substance_retained is True
+    assert res_ok.substance_score == pytest.approx(1.0)
+
+
+def test_item52_failed_substance_probes_cross_link_to_prune_falsification_ledger() -> None:
+    """Failed substance probes query PrunePolicyFalsificationLedger to log near-hits on pruned items."""
+    fals_ledger = PrunePolicyFalsificationLedger(near_hit_threshold=0.25)
+    ep = _make_record(
+        "Decided to abort canary rollout because payment webhook latency exceeded 4000ms",
+        metadata={"consolidated": True},
+    )
+    fals_ledger.record_pruned(
+        "tenant-52",
+        str(ep.id),
+        ep.text,
+        action="archive",
+        prune_reason="post_consolidation_compression",
+        prune_score_snapshot=0.12,
+    )
+
+    auditor = LedgerRecallDivergenceAuditor(falsification_ledger=fals_ledger)
+    hollow_win = ConsolidatedWindowSample(
+        window_id="win-pruned",
+        episodes=(ep,),
+        consolidated_artifacts=("Weekly release sync completed",),
+    )
+    auditor.audit_windows("tenant-52", [hollow_win])
+
+    f_report = fals_ledger.compute_report("tenant-52")
+    assert f_report.near_hit_event_count >= 1
+    assert f_report.falsified_tombstone_count == 1
+
+
+def test_item52_audit_store_records_auto_pairs_consolidated_episodes_gists_and_facts() -> None:
+    """audit_store_records pairs consolidated episodes with chapter_gists and SemanticFacts."""
+    auditor = LedgerRecallDivergenceAuditor(divergence_alert_threshold=0.35)
+
+    ep1 = _make_record(
+        "Priya approved migrating vector index to HNSW because recall latency dropped by 60 percent",
+        metadata={"consolidated": True, "consolidation_window_id": "cw-10"},
+    )
+    chapter_gist = _make_record(
+        "Chapter gist: Priya approved migrating the vector index to HNSW because recall latency dropped 60 percent",
+        metadata={
+            "conway_tier": "chapter_gist",
+            "consolidation_window_id": "cw-10",
+            "source_episode_ids": [str(ep1.id)],
+        },
+    )
+    sem_fact = SemanticFact(
+        id="sf-52-1",
+        tenant_id="tenant-52",
+        category=FactCategory.CAUSAL,
+        key="arch:vector:hnsw",
+        subject="Priya",
+        predicate="approved_migration",
+        value="Migrated vector index to HNSW because recall latency dropped 60 percent",
+        value_type="string",
+        evidence_ids=[str(ep1.id)],
+    )
+
+    report = auditor.audit_store_records(
+        "tenant-52",
+        episodic_records=[ep1, chapter_gist],
+        semantic_facts=[sem_fact],
+    )
+    assert report.ledger_claimed_count == 1
+    assert report.substance_provable_count == 1
+    assert report.substance_divergence_rate == pytest.approx(0.0)
+    assert report.policy_classification == POLICY_SUBSTANCE_PRESERVING
+    assert report.health_alert_triggered is False
