@@ -3,18 +3,37 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
 
+from cml.storage.sqlite_store import SQLiteMemoryStore
 from src.core.enums import MemorySource, MemoryStatus, MemoryType
-from src.core.schemas import MemoryPacket, MemoryRecord, Provenance, RetrievedMemory
+from src.core.schemas import (
+    MemoryPacket,
+    MemoryRecord,
+    MemoryRecordCreate,
+    Provenance,
+    RetrievedMemory,
+)
+from src.forgetting import (
+    ACK_COMMITTED,
+    ACK_PENDING_REPLICATION,
+    STAGE_BARRIER_ENFORCED,
+    STAGE_PRIMARY_COMMITTED,
+    STAGE_PROPAGATION_VERIFIED,
+    DeleteGenerationBarrier,
+)
 from src.memory.neocortical.schemas import FactCategory, SemanticFact
+from src.memory.orchestrator import MemoryOrchestrator
 from src.retrieval import (
     DisclosureBudgetAuditor,
     infer_attribute_category,
     infer_sensitivity_bucket,
 )
+from src.utils.embeddings import MockEmbeddingClient
 
 
 def _make_record(
@@ -237,3 +256,223 @@ def test_item45_render_fairness_budget_caps_never_paneled_attributes() -> None:
     )
     assert len(accepted) == 3
     assert capped_ids == [str(hidden_d.id)]
+
+
+# ---------------------------------------------------------------------------
+# Item 46: delete-ack-generation-barrier-in-flight-retrievals
+# ---------------------------------------------------------------------------
+
+
+def test_item46_staged_deletion_lifecycle_and_zero_overhead_when_gen_unchanged() -> None:
+    """DeleteGenerationBarrier advances monotonically through 3 stages and skips revalidation when gen unchanged."""
+    t0 = datetime(2026, 8, 5, 10, 0, 0, tzinfo=UTC)
+    barrier = DeleteGenerationBarrier()
+
+    assert barrier.current_generation("tenant-a") == 0
+
+    rec1 = barrier.record_primary_commit("tenant-a", ["mem-1", "mem-2"], action="delete", now=t0)
+    assert rec1.delete_gen == 1
+    assert rec1.stage == STAGE_PRIMARY_COMMITTED
+    assert rec1.stage_history == [STAGE_PRIMARY_COMMITTED]
+
+    barrier.enforce_barrier("tenant-a", 1, now=t0 + timedelta(milliseconds=5))
+    assert rec1.stage == STAGE_BARRIER_ENFORCED
+    assert rec1.stage_history == [STAGE_PRIMARY_COMMITTED, STAGE_BARRIER_ENFORCED]
+
+    barrier.mark_propagation_verified(
+        "tenant-a",
+        1,
+        verified_stores=["hippocampal_store", "semantic_facts"],
+        now=t0 + timedelta(milliseconds=12),
+    )
+    assert rec1.stage == STAGE_PROPAGATION_VERIFIED
+    assert rec1.stage_history == [
+        STAGE_PRIMARY_COMMITTED,
+        STAGE_BARRIER_ENFORCED,
+        STAGE_PROPAGATION_VERIFIED,
+    ]
+    assert barrier.forgotten_ids_by_generation("tenant-a")[1] == frozenset({"mem-1", "mem-2"})
+
+    # Regressing stage is forbidden
+    with pytest.raises(ValueError, match="Cannot regress"):
+        rec1.advance_stage(STAGE_PRIMARY_COMMITTED)
+
+    # Zero-overhead fast path when read_start_gen == current_generation
+    keep_mem = RetrievedMemory(
+        record=_make_record("Still active", tenant_id="tenant-a"),
+        relevance_score=0.9,
+        retrieval_source="vector",
+    )
+    fast = barrier.revalidate_candidates(
+        "tenant-a",
+        read_start_gen=1,
+        active_candidates=[keep_mem],
+    )
+    assert fast.revalidated is False
+    assert fast.newly_hidden_tombstones == 0
+    assert len(fast.active_candidates) == 1
+
+
+@pytest.mark.asyncio
+async def test_item46_in_flight_retrieval_revalidates_and_preserves_population_conserved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-flight retrieval whose read_start_gen < serve_delete_gen scrubs newly forgotten records and conserves population."""
+    store = SQLiteMemoryStore(db_path=str(tmp_path / "item46_inflight.db"))
+    await store.initialize()
+    try:
+        emb = MockEmbeddingClient(dimensions=384)
+        orch = await MemoryOrchestrator.create_lite(store, emb, None)
+        tenant = "tenant-inflight-46"
+
+        txt_secret = "Project Helios launch abort code is 9941-OMEGA"
+        txt_safe = "Project Helios status meeting is every Tuesday morning"
+        ep_secret = await store.upsert(
+            MemoryRecordCreate(
+                tenant_id=tenant,
+                type=MemoryType.EPISODIC_EVENT,
+                text=txt_secret,
+                embedding=(await emb.embed(txt_secret)).embedding,
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        ep_safe = await store.upsert(
+            MemoryRecordCreate(
+                tenant_id=tenant,
+                type=MemoryType.EPISODIC_EVENT,
+                text=txt_safe,
+                embedding=(await emb.embed(txt_safe)).embedding,
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        # Also store a derived summary referencing ep_secret in source_episode_ids
+        txt_derived = "Project Helios summary referencing launch abort protocol"
+        ep_derived = await store.upsert(
+            MemoryRecordCreate(
+                tenant_id=tenant,
+                type=MemoryType.EPISODIC_EVENT,
+                text=txt_derived,
+                embedding=(await emb.embed(txt_derived)).embedding,
+                provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+                metadata={"source_episode_ids": [str(ep_secret.id)]},
+            )
+        )
+
+        # Simulate concurrent delete committing AFTER HybridRetriever fetched raw_results
+        orig_rerank = orch.retriever.reranker.rerank
+        fired = {"done": False}
+
+        async def _rerank_with_concurrent_delete(*args: Any, **kwargs: Any) -> Any:
+            out = await orig_rerank(*args, **kwargs)
+            if not fired["done"]:
+                fired["done"] = True
+                orch.delete_generation_barrier.commit_and_enforce(
+                    tenant, [str(ep_secret.id)], action="delete"
+                )
+            return out
+
+        monkeypatch.setattr(orch.retriever.reranker, "rerank", _rerank_with_concurrent_delete)
+
+        packet = await orch.retriever.retrieve(
+            tenant,
+            query="Project Helios launch abort status",
+            max_results=10,
+            skip_llm_probing=True,
+        )
+
+        served_ids = {str(m.record.id) for m in packet.all_memories}
+        assert str(ep_secret.id) not in served_ids
+        assert str(ep_derived.id) not in served_ids
+        assert str(ep_safe.id) in served_ids
+
+        barrier_meta = packet.retrieval_meta["delete_generation_barrier"]
+        assert barrier_meta["read_start_gen"] == 0
+        assert barrier_meta["serve_gen"] == 1
+        assert barrier_meta["revalidated"] is True
+        assert str(ep_secret.id) in barrier_meta["scrubbed_ids"]
+
+        manifest = packet.retrieval_meta["completeness_manifest"]
+        assert manifest["population_conserved"] is True
+        assert manifest["tombstones_hidden"] >= 1
+        assert set(packet.retrieval_meta["exclusion_summary"].keys()) == {
+            "candidates_considered",
+            "quarantined",
+            "injected",
+            "dropped_by_budget_or_rank",
+        }
+    finally:
+        await store.close()
+
+
+def test_item46_replica_lag_degrades_ack_and_blocks_stale_failover_promotion() -> None:
+    """Lagging read replicas degrade delete ack to pending_replication and cannot be promoted on failover."""
+    t0 = datetime(2026, 8, 5, 12, 0, 0, tzinfo=UTC)
+    barrier = DeleteGenerationBarrier(default_lag_budget_seconds=5.0)
+    barrier.register_replica("replica-1", observed_gen=0, lag_budget_seconds=5.0, now=t0)
+    barrier.register_replica("replica-2", observed_gen=0, lag_budget_seconds=5.0, now=t0)
+
+    rec = barrier.commit_and_enforce("tenant-ha", ["mem-secret-1"], action="delete", now=t0)
+    barrier.mark_propagation_verified(
+        "tenant-ha", rec.delete_gen, verified_stores=["hippocampal_store"], now=t0
+    )
+
+    # Replica-1 catches up, Replica-2 lags behind at gen 0
+    barrier.update_replica_observed_gen("replica-1", 1, now=t0 + timedelta(seconds=1))
+    ack_lagging = barrier.evaluate_delete_ack(
+        "tenant-ha", rec.delete_gen, now=t0 + timedelta(seconds=6)
+    )
+    assert ack_lagging.ack_status == ACK_PENDING_REPLICATION
+    assert ack_lagging.lagging_replicas == ("replica-2",)
+    assert ack_lagging.page_if_exceeded is True
+
+    # Failover promotion refuses stale replica-2, allows caught-up replica-1
+    promo_stale = barrier.can_promote_replica("replica-2", tenant_id="tenant-ha")
+    assert promo_stale.allowed is False
+    assert promo_stale.gen_deficit == 1
+    assert barrier.can_promote_replica("replica-1", tenant_id="tenant-ha").allowed is True
+
+    # Once replica-2 catches up to gen 1, ack becomes committed and promotion succeeds
+    barrier.update_replica_observed_gen("replica-2", 1, now=t0 + timedelta(seconds=7))
+    ack_ok = barrier.evaluate_delete_ack("tenant-ha", rec.delete_gen, now=t0 + timedelta(seconds=7))
+    assert ack_ok.ack_status == ACK_COMMITTED
+    assert ack_ok.all_replicas_caught_up is True
+    assert barrier.can_promote_replica("replica-2", tenant_id="tenant-ha").allowed is True
+
+
+@pytest.mark.asyncio
+async def test_item46_orchestrator_forget_advances_generation_and_records_staged_ack(
+    tmp_path: Path,
+) -> None:
+    """MemoryOrchestrator.forget stamps delete_gen and full stage progression in deletion_ack."""
+    store = SQLiteMemoryStore(db_path=str(tmp_path / "item46_orch.db"))
+    await store.initialize()
+    try:
+        emb = MockEmbeddingClient(dimensions=384)
+        orch = await MemoryOrchestrator.create_lite(store, emb, None)
+        tenant = "tenant-orch-46"
+
+        ep = await store.upsert(
+            MemoryRecordCreate(
+                tenant_id=tenant,
+                type=MemoryType.EPISODIC_EVENT,
+                text="Temporary API rotation pin 8812",
+                embedding=(await emb.embed("Temporary API rotation pin 8812")).embedding,
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+        assert orch.retriever.delete_generation_barrier is orch.delete_generation_barrier
+
+        res = await orch.forget(tenant, memory_ids=[ep.id], action="delete")
+        ack = res["deletion_ack"]
+        assert ack["delete_gen"] == 1
+        assert ack["deletion_stage"] == STAGE_PROPAGATION_VERIFIED
+        assert ack["deletion_stage_history"] == [
+            STAGE_PRIMARY_COMMITTED,
+            STAGE_BARRIER_ENFORCED,
+            STAGE_PROPAGATION_VERIFIED,
+        ]
+        assert ack["barrier_ack"] == ACK_COMMITTED
+        assert orch.delete_generation_barrier.current_generation(tenant) == 1
+    finally:
+        await store.close()

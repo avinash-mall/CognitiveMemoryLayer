@@ -344,6 +344,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         procedural_engine: Any | None = None,
         recall_floor_monitor: Any | None = None,
         recall_drift_ledger: Any | None = None,
+        delete_generation_barrier: Any | None = None,
     ):
         self.classifier = QueryClassifier(llm_client)
         self.planner = RetrievalPlanner()
@@ -356,6 +357,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         self.procedural_engine = procedural_engine
         self.recall_floor_monitor = recall_floor_monitor
         self.recall_drift_ledger = recall_drift_ledger
+        self.delete_generation_barrier = delete_generation_barrier
         from .associative_adapter import AssociativeResidualAdapter
 
         self.associative_adapter = AssociativeResidualAdapter()
@@ -657,6 +659,10 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         filters: dict[str, Any] | None = None,
     ) -> MemoryPacket:
         """Retrieve relevant memories across all Whole-Brain pathways. Holistic: tenant-only."""
+        _del_barrier = getattr(self, "delete_generation_barrier", None)
+        read_start_gen = (
+            int(_del_barrier.current_generation(tenant_id)) if _del_barrier is not None else 0
+        )
         clean_filters = dict(filters) if filters else None
         include_from_filters = (
             bool(clean_filters.pop("include_pending", False)) if clean_filters else False
@@ -1804,6 +1810,28 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 proc_lines = await proc_task
                 if proc_lines:
                     retrieval_meta["procedural_skills"] = proc_lines
+
+            if _del_barrier is not None:
+                serve_delete_gen = int(_del_barrier.current_generation(tenant_id))
+                if serve_delete_gen > read_start_gen:
+                    reval = _del_barrier.revalidate_candidates(
+                        tenant_id,
+                        read_start_gen=read_start_gen,
+                        active_candidates=active_candidates,
+                        reranked_candidates=reranked,
+                        quarantined_candidates=quarantined_candidates,
+                        include_pending=effective_include_pending,
+                    )
+                    active_candidates = reval.active_candidates
+                    reranked = reval.reranked_candidates
+                    quarantined_candidates = reval.quarantined_candidates
+                    quarantined_count = len(quarantined_candidates)
+                    tombstones_hidden += reval.newly_hidden_tombstones
+                    retrieval_meta["quarantine"] = {
+                        "excluded_count": quarantined_count,
+                        "include_pending": effective_include_pending,
+                    }
+                    retrieval_meta["delete_generation_barrier"] = reval.to_dict()
 
             if reranked:
                 try:

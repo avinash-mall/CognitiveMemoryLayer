@@ -1,5 +1,18 @@
 """Forgetting: decay, interference, and active forgetting."""
 
+from .delete_generation_barrier import (
+    ACK_COMMITTED,
+    ACK_PENDING_REPLICATION,
+    STAGE_BARRIER_ENFORCED,
+    STAGE_PRIMARY_COMMITTED,
+    STAGE_PROPAGATION_VERIFIED,
+    BarrierRevalidationResult,
+    DeleteAckEvaluation,
+    DeleteGenerationBarrier,
+    DeletionGenerationRecord,
+    FailoverPromotionVerdict,
+    ReplicaWatermark,
+)
 from .invalidation_fence import (
     InvalidationFence,
     InvalidationFenceReceipt,
@@ -57,11 +70,21 @@ from .structured_falsifiers import (
 from .worker import ForgettingReport, ForgettingWorker
 
 __all__ = [
+    "ACK_COMMITTED",
+    "ACK_PENDING_REPLICATION",
+    "STAGE_BARRIER_ENFORCED",
+    "STAGE_PRIMARY_COMMITTED",
+    "STAGE_PROPAGATION_VERIFIED",
     "SUPPORTED_FALSIFIER_OPERATORS",
     "ArchivePageFaultEvent",
+    "BarrierRevalidationResult",
     "CrossRuleComparisonSummary",
     "CrossRuleVersionMismatchError",
     "DedupWindowRecord",
+    "DeleteAckEvaluation",
+    "DeleteGenerationBarrier",
+    "DeletionGenerationRecord",
+    "FailoverPromotionVerdict",
     "FalsifierEvaluationVerdict",
     "ForgettingReport",
     "ForgettingWorker",
@@ -79,6 +102,7 @@ __all__ = [
     "PrunedTombstoneSketch",
     "RegradeCohortReport",
     "RegrowthCheckVerdict",
+    "ReplicaWatermark",
     "ReuseHorizonEstimator",
     "ReuseHorizonPinDecision",
     "RuleStamp",

@@ -11,6 +11,7 @@ from ..consolidation.worker import ConsolidationWorker
 from ..core.enums import MemoryStatus, MemoryType
 from ..core.exceptions import MemoryAccessDenied, MemoryNotFoundError
 from ..core.schemas import MemoryPacket
+from ..forgetting.delete_generation_barrier import DeleteGenerationBarrier
 from ..forgetting.worker import ForgettingWorker
 from ..memory.hippocampal.store import HippocampalStore
 from ..memory.neocortical.store import NeocorticalStore
@@ -81,6 +82,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         preplay_simulator: Any | None = None,
         invalidation_fence: Any | None = None,
         premise_ledger: Any | None = None,
+        delete_generation_barrier: Any | None = None,
     ):
         self.working_memory = working_memory
         self.hippocampal = hippocampal
@@ -96,6 +98,20 @@ class MemoryOrchestrator(WritePipelineMixin):
         self.preplay_simulator = preplay_simulator
         self.invalidation_fence = invalidation_fence
         self.premise_ledger = premise_ledger
+        self.delete_generation_barrier = (
+            delete_generation_barrier
+            if delete_generation_barrier is not None
+            else DeleteGenerationBarrier()
+        )
+        if (
+            self.retriever is not None
+            and not isinstance(self.retriever, MagicMock)
+            and getattr(self.retriever, "delete_generation_barrier", None) is None
+        ):
+            try:
+                self.retriever.delete_generation_barrier = self.delete_generation_barrier
+            except Exception:
+                pass
 
     @classmethod
     async def create(cls, db_manager: DatabaseManager) -> "MemoryOrchestrator":
@@ -1095,6 +1111,15 @@ class MemoryOrchestrator(WritePipelineMixin):
                 },
             }
 
+        del_barrier = getattr(self, "delete_generation_barrier", None)
+        barrier_rec = None
+        if del_barrier is not None:
+            barrier_rec = del_barrier.commit_and_enforce(
+                tenant_id,
+                [str(tid) for tid in target_ids],
+                action=action,
+            )
+
         detail = await self._propagate_tombstones_detailed(
             tenant_id, list(target_ids), action=action
         )
@@ -1111,6 +1136,18 @@ class MemoryOrchestrator(WritePipelineMixin):
                 else "fully_propagated"
             ),
         }
+        if del_barrier is not None and barrier_rec is not None:
+            if not detail["failed_or_unverifiable_stores"]:
+                del_barrier.mark_propagation_verified(
+                    tenant_id,
+                    barrier_rec.delete_gen,
+                    verified_stores=detail["verified_stores"],
+                )
+            ack_eval = del_barrier.evaluate_delete_ack(tenant_id, barrier_rec.delete_gen)
+            ack["delete_gen"] = barrier_rec.delete_gen
+            ack["deletion_stage"] = barrier_rec.stage
+            ack["deletion_stage_history"] = list(barrier_rec.stage_history)
+            ack["barrier_ack"] = ack_eval.ack_status
         inv_fence = getattr(self, "invalidation_fence", None)
         if inv_fence is not None:
             ack["invalidation_generations"] = inv_fence.bump_many(
@@ -1270,13 +1307,21 @@ class MemoryOrchestrator(WritePipelineMixin):
         if hasattr(self.working_memory, "clear_tenant"):
             await self.working_memory.clear_tenant(tenant_id)
         affected = 0
+        deleted_ids: list[str] = []
         while True:
             records = await self.hippocampal.store.scan(tenant_id, limit=1000)
             if not records:
                 break
             for r in records:
                 await self.hippocampal.store.delete(r.id, hard=True)
+                deleted_ids.append(str(r.id))
                 affected += 1
+        del_barrier = getattr(self, "delete_generation_barrier", None)
+        if del_barrier is not None and deleted_ids:
+            rec_b = del_barrier.commit_and_enforce(tenant_id, deleted_ids, action="delete_all")
+            del_barrier.mark_propagation_verified(
+                tenant_id, rec_b.delete_gen, verified_stores=["hippocampal_store"]
+            )
         _invalidate_subconscious_cache(tenant_id)
         return affected
 
