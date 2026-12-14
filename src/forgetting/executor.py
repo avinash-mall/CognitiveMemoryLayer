@@ -69,12 +69,33 @@ class ForgettingExecutor:
         compression_llm_client: LLMClient | None = None,
         compression_max_chars: int = 100,
         regrowth_ledger: Any | None = None,
+        falsification_ledger: Any | None = None,
     ) -> None:
         self.store = store
         self.archive_store = archive_store
         self.compression_llm_client = compression_llm_client
         self.compression_max_chars = compression_max_chars
         self.regrowth_ledger = regrowth_ledger
+        self.falsification_ledger = falsification_ledger
+
+    def _record_falsification_tombstone(
+        self,
+        record: MemoryRecord,
+        op: ForgettingOperation,
+    ) -> None:
+        """Record bounded pre-prune sketch in falsification ledger when attached."""
+        if self.falsification_ledger is None:
+            return
+        self.falsification_ledger.record_pruned(
+            record.tenant_id,
+            str(record.id),
+            record.text,
+            action=op.action.value,
+            namespace=record.namespace or "",
+            prune_reason=op.reason or f"active_forgetting_{op.action.value}",
+            prune_score_snapshot=op.relevance_score,
+            embedding=record.embedding,
+        )
 
     async def execute(
         self,
@@ -172,6 +193,8 @@ class ForgettingExecutor:
         }
         patch: dict[str, object] = {"status": MemoryStatus.SILENT.value, "metadata": merged_meta}
         result = await self.store.update(op.memory_id, patch)
+        if result is not None:
+            self._record_falsification_tombstone(record, op)
         return result is not None
 
     async def _execute_compress(self, op: ForgettingOperation) -> bool:
@@ -233,6 +256,8 @@ class ForgettingExecutor:
         if fidelity["advisory_only"]:
             patch["confidence"] = fidelity["confidence_ceiling"]
         result = await self.store.update(op.memory_id, patch)
+        if result is not None:
+            self._record_falsification_tombstone(record, op)
         return result is not None
 
     @staticmethod
@@ -289,15 +314,17 @@ class ForgettingExecutor:
                 "metadata": merged_meta,
             }
             result = await self.store.update(op.memory_id, patch)
-            if result is not None and self.regrowth_ledger is not None:
-                self.regrowth_ledger.record_deletion(
-                    record.tenant_id,
-                    record.text,
-                    memory_id=str(record.id),
-                    namespace=record.namespace or "",
-                    op="archive",
-                    rationale=op.reason or "active_forgetting_archive",
-                )
+            if result is not None:
+                self._record_falsification_tombstone(record, op)
+                if self.regrowth_ledger is not None:
+                    self.regrowth_ledger.record_deletion(
+                        record.tenant_id,
+                        record.text,
+                        memory_id=str(record.id),
+                        namespace=record.namespace or "",
+                        op="archive",
+                        rationale=op.reason or "active_forgetting_archive",
+                    )
             return result is not None
 
         # Phase 1: mark ARCHIVED in primary so failure after this doesn't lose data
@@ -309,6 +336,7 @@ class ForgettingExecutor:
         await self.archive_store.upsert(self._record_to_create_schema(record))
         # Phase 3: hard delete from primary
         await self.store.delete(op.memory_id, hard=True)
+        self._record_falsification_tombstone(record, op)
         if self.regrowth_ledger is not None:
             self.regrowth_ledger.record_deletion(
                 record.tenant_id,
@@ -328,19 +356,20 @@ class ForgettingExecutor:
                 False,
                 f"Skipped delete {op.memory_id}: {ref_count} dependency(ies)",
             )
-        prior_rec = (
-            await self.store.get_by_id(op.memory_id) if self.regrowth_ledger is not None else None
-        )
+        need_prior = self.regrowth_ledger is not None or self.falsification_ledger is not None
+        prior_rec = await self.store.get_by_id(op.memory_id) if need_prior else None
         ok = await self.store.delete(op.memory_id, hard=False)
-        if ok and prior_rec is not None and self.regrowth_ledger is not None:
-            self.regrowth_ledger.record_deletion(
-                prior_rec.tenant_id,
-                prior_rec.text,
-                memory_id=str(prior_rec.id),
-                namespace=prior_rec.namespace or "",
-                op="delete",
-                rationale=op.reason or "active_forgetting_delete",
-            )
+        if ok and prior_rec is not None:
+            self._record_falsification_tombstone(prior_rec, op)
+            if self.regrowth_ledger is not None:
+                self.regrowth_ledger.record_deletion(
+                    prior_rec.tenant_id,
+                    prior_rec.text,
+                    memory_id=str(prior_rec.id),
+                    namespace=prior_rec.namespace or "",
+                    op="delete",
+                    rationale=op.reason or "active_forgetting_delete",
+                )
         return (ok, None)
 
     def _count_action(self, result: ForgettingResult, action: ForgettingAction) -> None:
