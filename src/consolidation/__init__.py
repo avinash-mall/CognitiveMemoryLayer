@@ -7,8 +7,10 @@ __all__ = [
     "BudgetedVerificationScheduler",
     "CausalAnchorRecord",
     "CausalAnchorStore",
+    "CompactionAwareReleaseDrill",
     "CompactionCycleAudit",
     "CompactionDropAuditEntry",
+    "CompactionReleaseDrillReport",
     "CompactionSurvivalDrillRunner",
     "ConsolidationDebtLedger",
     "ConsolidationDebtSnapshot",
@@ -17,6 +19,7 @@ __all__ = [
     "ConsolidationRunLease",
     "ConsolidationWorker",
     "CycleLivenessRecord",
+    "DelegationHandoffAudit",
     "FreshnessConsolidationDecayer",
     "FreshnessDecayReport",
     "FreshnessScopedQualifier",
@@ -28,6 +31,7 @@ __all__ = [
     "LinkDisagreement",
     "LinkProvenanceChain",
     "QuorumVoterEvidence",
+    "ReleaseHoldSpec",
     "ScopedAggregateFact",
     "StageLink",
     "StaleGenerationReceipt",
@@ -244,5 +248,24 @@ def __getattr__(name: str):
             "IndependentQuorumResult": IndependentQuorumResult,
             "QuorumVoterEvidence": QuorumVoterEvidence,
             "compute_independent_quorum": compute_independent_quorum,
+        }[name]
+    if name in {
+        "CompactionAwareReleaseDrill",
+        "CompactionReleaseDrillReport",
+        "DelegationHandoffAudit",
+        "ReleaseHoldSpec",
+    }:
+        from .compaction_release_drill import (
+            CompactionAwareReleaseDrill,
+            CompactionReleaseDrillReport,
+            DelegationHandoffAudit,
+            ReleaseHoldSpec,
+        )
+
+        return {
+            "CompactionAwareReleaseDrill": CompactionAwareReleaseDrill,
+            "CompactionReleaseDrillReport": CompactionReleaseDrillReport,
+            "DelegationHandoffAudit": DelegationHandoffAudit,
+            "ReleaseHoldSpec": ReleaseHoldSpec,
         }[name]
     raise AttributeError(name)
