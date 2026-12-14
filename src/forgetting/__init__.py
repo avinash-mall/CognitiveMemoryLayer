@@ -6,6 +6,13 @@ from .invalidation_fence import (
     InvalidationFenceRefusalError,
     extract_generation_tags,
 )
+from .late_replay_guard import (
+    DedupWindowRecord,
+    LateReplayBlockEvent,
+    LateReplayGuardVerdict,
+    TombstoneLateReplayGuard,
+    TombstoneWatermark,
+)
 from .regrowth_ledger import (
     GovernanceAttestation,
     RegrowthCheckVerdict,
@@ -16,13 +23,18 @@ from .regrowth_ledger import (
 from .worker import ForgettingReport, ForgettingWorker
 
 __all__ = [
+    "DedupWindowRecord",
     "ForgettingReport",
     "ForgettingWorker",
     "GovernanceAttestation",
     "InvalidationFence",
     "InvalidationFenceReceipt",
     "InvalidationFenceRefusalError",
+    "LateReplayBlockEvent",
+    "LateReplayGuardVerdict",
     "RegrowthCheckVerdict",
+    "TombstoneLateReplayGuard",
+    "TombstoneWatermark",
     "WriteLedgerEntry",
     "WriteRegrowthLedger",
     "compute_content_digest",

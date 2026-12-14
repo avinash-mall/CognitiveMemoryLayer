@@ -78,10 +78,12 @@ class WriteGate:
         config: WriteGateConfig | None = None,
         known_facts_cache: set[str] | None = None,
         regrowth_ledger: Any | None = None,
+        late_replay_guard: Any | None = None,
     ) -> None:
         self.config = config or WriteGateConfig()
         self._known_facts = known_facts_cache or set()
         self.regrowth_ledger = regrowth_ledger
+        self.late_replay_guard = late_replay_guard
         self._secret_patterns = [re.compile(p, re.I) for p in self.config.secret_patterns]
         self._pii_patterns = [re.compile(p, re.I) for p in self.config.pii_patterns]
 
@@ -125,6 +127,54 @@ class WriteGate:
             or (getattr(chunk, "metadata", None) or {}).get("attempt_id")
             or ""
         ).strip()
+
+        if self.late_replay_guard is not None:
+            chunk_meta = getattr(chunk, "metadata", None) or {}
+            ctx = context or {}
+            tenant_id = str(ctx.get("tenant_id") or chunk_meta.get("tenant_id") or "").strip()
+            namespace = str(ctx.get("namespace") or chunk_meta.get("namespace") or "").strip()
+            logical_id = (
+                ctx.get("logical_id")
+                or ctx.get("memory_id")
+                or chunk_meta.get("logical_id")
+                or chunk_meta.get("memory_id")
+            )
+            idempotency_key = (
+                ctx.get("idempotency_key")
+                or chunk_meta.get("idempotency_key")
+                or (attempt_id if attempt_id else None)
+            )
+            write_timestamp = ctx.get("write_timestamp") or chunk_meta.get("write_timestamp")
+            retry_horizon_raw = (
+                ctx.get("retry_horizon_seconds")
+                if ctx.get("retry_horizon_seconds") is not None
+                else chunk_meta.get("retry_horizon_seconds")
+            )
+            retry_horizon_seconds = (
+                float(retry_horizon_raw) if retry_horizon_raw is not None else None
+            )
+            replay_verdict = self.late_replay_guard.check_write(
+                tenant_id,
+                chunk.text,
+                logical_id=str(logical_id) if logical_id is not None else None,
+                idempotency_key=str(idempotency_key) if idempotency_key is not None else None,
+                namespace=namespace,
+                write_intent=write_intent,
+                write_timestamp=write_timestamp,
+                retry_horizon_seconds=retry_horizon_seconds,
+                now=ctx.get("now"),
+            )
+            if not replay_verdict.allowed:
+                risk_flags.append(replay_verdict.status)
+                return WriteGateResult(
+                    decision=WriteDecision.SKIP,
+                    memory_types=[],
+                    importance=chunk.salience,
+                    novelty=0.0,
+                    risk_flags=risk_flags,
+                    redaction_required=False,
+                    reason=replay_verdict.reason,
+                )
 
         if self.regrowth_ledger is not None:
             chunk_meta = getattr(chunk, "metadata", None) or {}
