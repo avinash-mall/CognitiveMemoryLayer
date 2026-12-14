@@ -10,10 +10,15 @@ import pytest
 
 from src.consolidation import (
     AppendOnlyRawEpisodeLog,
+    CaringSubjectAnchor,
     ContinuityFabricationAuditor,
     CorrectionEventSubstrate,
     CorrectionEventType,
+    evaluate_caring_subject_fidelity,
+    extract_caring_subject_anchors,
+    resolve_summary_or_anchor_stub,
 )
+from src.consolidation.epistemic_fidelity import evaluate_compaction_fidelity
 from src.core.enums import MemorySource, MemoryStatus, MemoryType
 from src.core.schemas import MemoryRecord, Provenance
 from src.forgetting import (
@@ -781,3 +786,153 @@ def test_item37_relevance_scorer_integration_stamps_scores_and_logs_ledger() -> 
     stale_after = ledger.identify_regrade_cohort(scorer_v2.rule_stamp, tenant_id="tenant-score")
     assert stale_after.stale_row_ids == ()
     assert len(ledger.history_for_row(str(rec.id), rule_id="relevance_scorer")) == 2
+
+
+# ---------------------------------------------------------------------------
+# Item 38: compression-fidelity-checks-must-preserve-the-caring
+# ---------------------------------------------------------------------------
+
+
+def test_item38_multi_anchor_caring_subject_and_beneficiary_loss_detection() -> None:
+    """Fact-preserving compaction that strips caring_subject/beneficiary flags identity drift."""
+    sources = [
+        "Dr. Maya Lin committed to zero plaintext telemetry retention to protect pediatric-patients."
+    ]
+    meta = [
+        {
+            "actor": "Dr. Maya Lin",
+            "caring_subject": "Dr. Maya Lin",
+            "beneficiary": "pediatric-patients",
+            "deontic_stake": "zero plaintext telemetry retention",
+            "anchor_class": "salience",
+            "salience_weight": 0.95,
+        }
+    ]
+
+    # Anonymous fact-only summary drops both Dr. Maya Lin and pediatric-patients
+    anon_verdict = evaluate_caring_subject_fidelity(
+        sources,
+        "Telemetry retention is configured for zero plaintext storage.",
+        source_ids=["ep-care-1"],
+        source_metadata=meta,
+    )
+    assert anon_verdict.identity_drift_detected is True
+    assert anon_verdict.identity_loss == "complete"
+    assert anon_verdict.authority_multiplier == pytest.approx(0.40)
+    assert set(anon_verdict.dropped_subjects) == {"Dr. Maya Lin", "pediatric-patients"}
+    assert len(anon_verdict.retained_anchor_stubs) == 1
+    assert "caring_subject=Dr. Maya Lin" in anon_verdict.retained_anchor_stubs[0]
+
+    # Partial preservation: keeps Dr. Maya Lin, drops beneficiary pediatric-patients
+    partial_verdict = evaluate_caring_subject_fidelity(
+        sources,
+        "Dr. Maya Lin configured zero plaintext telemetry storage.",
+        source_ids=["ep-care-1"],
+        source_metadata=meta,
+    )
+    assert partial_verdict.identity_drift_detected is True
+    assert partial_verdict.identity_loss == "partial"
+    assert partial_verdict.authority_multiplier == pytest.approx(0.65)
+    assert partial_verdict.dropped_subjects == ("pediatric-patients",)
+
+    # Full stakeholder preservation
+    intact_verdict = evaluate_caring_subject_fidelity(
+        sources,
+        "Dr. Maya Lin committed to zero plaintext telemetry storage for pediatric-patients.",
+        source_ids=["ep-care-1"],
+        source_metadata=meta,
+    )
+    assert intact_verdict.identity_drift_detected is False
+    assert intact_verdict.identity_loss == "none"
+    assert intact_verdict.authority_multiplier == 1.0
+
+
+def test_item38_prose_extraction_salience_floor_and_pronoun_immunity() -> None:
+    """Linear prose extraction captures named caring subjects while ignoring generic pronouns."""
+    prose_sources = [
+        "We fixed bugs yesterday.",
+        "@elviradark cares deeply about multi-anchor identity continuity on behalf of long-lived agents.",
+    ]
+    anchors = extract_caring_subject_anchors(prose_sources, extract_from_prose=True)
+    assert len(anchors) == 1
+    assert anchors[0].caring_subject == "@elviradark"
+    assert anchors[0].beneficiary == "long-lived agents"
+
+    # Low-salience anchor below min_salience_weight=0.5 is ignored
+    low_sal = CaringSubjectAnchor(
+        anchor_id="low-1",
+        episode_id="ep-2",
+        actor="Bob",
+        caring_subject="Bob",
+        salience_weight=0.2,
+    )
+    v = evaluate_caring_subject_fidelity(
+        ["Bob noted minor formatting preference."],
+        "Formatting preference noted.",
+        explicit_anchors=[low_sal],
+        min_salience_weight=0.5,
+    )
+    assert v.identity_drift_detected is False
+    assert v.anchors_evaluated == ()
+
+
+def test_item38_repair_on_retrieval_serves_anchor_stub_on_identity_drift() -> None:
+    """resolve_summary_or_anchor_stub restores caring-subject anchor stubs at retrieval time."""
+    drifted_meta = {
+        "identity_drift": True,
+        "identity_loss": "partial",
+        "caring_anchor_stubs": [
+            "[CaringAnchor caring_subject=Alice Chen | beneficiary=accessibility-users | class=salience]"
+        ],
+    }
+    repaired = resolve_summary_or_anchor_stub(
+        "Keyboard navigation shortcuts remain mandatory.",
+        drifted_meta,
+    )
+    assert repaired["repaired_from_anchor_stub"] is True
+    assert repaired["needs_rederivation"] is True
+    assert repaired["identity_loss"] == "partial"
+    assert "Alice Chen" in repaired["served_text"]
+    assert "accessibility-users" in repaired["served_text"]
+
+    clean = resolve_summary_or_anchor_stub(
+        "Alice Chen ensured keyboard navigation shortcuts for accessibility-users.",
+        {"identity_drift": False},
+    )
+    assert clean["repaired_from_anchor_stub"] is False
+    assert clean["needs_rederivation"] is False
+
+
+def test_item38_evaluate_compaction_fidelity_hook_preserves_caring_subject() -> None:
+    """evaluate_compaction_fidelity flags CARING_SUBJECT_ERASED when metadata stakeholder is dropped."""
+    src = ["Elena Rostova insisted on manual approval before key deletion."]
+    anon_target = "Manual approval is required before key deletion."
+    src_meta = [{"actor": "Elena Rostova", "beneficiary": "security-compliance"}]
+
+    res = evaluate_compaction_fidelity(
+        src,
+        anon_target,
+        source_ids=["ep-elena"],
+        source_confidences=[0.90],
+        source_metadata=src_meta,
+    )
+    assert res["advisory_only"] is True
+    assert res["identity_drift"] is True
+    assert res["loss_profile"]["caring_subject_dropped"] is True
+    assert "CARING_SUBJECT_ERASED" in res["loss_profile"]["drift_polarities"]
+    assert res["confidence_ceiling"] < 0.90
+    assert any(
+        span["modality"] == "caring_subject_anchor" and "Elena Rostova" in span["verbatim_text"]
+        for span in res["preserved_decision_spans"]
+    )
+
+    # Disabling check_caring_subject=False skips the stakeholder penalty cleanly
+    res_disabled = evaluate_compaction_fidelity(
+        src,
+        anon_target,
+        source_ids=["ep-elena"],
+        source_confidences=[0.90],
+        source_metadata=src_meta,
+        check_caring_subject=False,
+    )
+    assert res_disabled["loss_profile"]["caring_subject_dropped"] is False

@@ -638,6 +638,7 @@ def evaluate_compaction_fidelity(
     prior_stage_links: list[dict[str, Any]] | None = None,
     author_agent: str | None = None,
     session_id: str | None = None,
+    check_caring_subject: bool = True,
 ) -> dict[str, Any]:
     """Evaluate epistemic and deontic fidelity of a compacted/consolidated target text."""
     clean_sources = [s for s in source_texts if isinstance(s, str) and s]
@@ -1230,6 +1231,29 @@ def evaluate_compaction_fidelity(
     causal_corruption_suspect = bool(causal_audit["corruption_suspect"])
     causal_anchor_spans: list[str] = list(causal_audit["causal_anchor_spans"])
 
+    # Multi-anchor caring-subject & stakeholder attribution check (v3.4+ frontier 38/66)
+    caring_subject_dropped = False
+    dropped_caring_subjects: list[str] = []
+    caring_anchor_stubs: list[str] = []
+    caring_identity_loss = "none"
+    if check_caring_subject and source_metadata:
+        from .caring_subject_fidelity import (
+            evaluate_caring_subject_fidelity,
+            has_structured_caring_metadata,
+        )
+
+        if has_structured_caring_metadata(source_metadata):
+            caring_verdict = evaluate_caring_subject_fidelity(
+                clean_sources,
+                tgt_str,
+                source_ids=source_ids,
+                source_metadata=source_metadata,
+            )
+            caring_subject_dropped = caring_verdict.identity_drift_detected
+            dropped_caring_subjects = list(caring_verdict.dropped_subjects)
+            caring_anchor_stubs = list(caring_verdict.retained_anchor_stubs)
+            caring_identity_loss = caring_verdict.identity_loss
+
     advisory_only = (
         dropped_negations > 0
         or dropped_deontic_holds > 0
@@ -1255,6 +1279,7 @@ def evaluate_compaction_fidelity(
         or passive_initiator_erasure
         or bool(dropped_resume_tokens)
         or causal_corruption_suspect
+        or caring_subject_dropped
     )
 
     max_src = max(source_confidences) if source_confidences else base_target_confidence
@@ -1286,7 +1311,8 @@ def evaluate_compaction_fidelity(
         + 0.18 * bool(promoted_scoped_overrides)
         + 0.20 * bool(synthesized_collapsed_numbers)
         + 0.18 * bool(passive_initiator_erasure or causal_corruption_suspect)
-        + 0.15 * bool(dropped_resume_tokens),
+        + 0.15 * bool(dropped_resume_tokens)
+        + 0.15 * bool(caring_subject_dropped),
     )
     confidence_ceiling = round(
         max(
@@ -1338,6 +1364,11 @@ def evaluate_compaction_fidelity(
         if s_low not in seen_clauses and s_low not in tgt_lower:
             seen_clauses.add(s_low)
             candidates.append((0, span_txt, "causal_anchor"))
+    for span_txt in caring_anchor_stubs:
+        s_low = span_txt.lower()
+        if s_low not in seen_clauses and s_low not in tgt_lower:
+            seen_clauses.add(s_low)
+            candidates.append((0, span_txt, "caring_subject_anchor"))
     for span_txt in scoped_negative_spans:
         s_low = span_txt.lower()
         if s_low not in seen_clauses and s_low not in tgt_lower:
@@ -1477,6 +1508,8 @@ def evaluate_compaction_fidelity(
         drift_polarities.append("CAUSAL_INITIATOR_ERASED")
     if dropped_resume_tokens and "DROPPED_RESUME_CURSOR" not in drift_polarities:
         drift_polarities.append("DROPPED_RESUME_CURSOR")
+    if caring_subject_dropped and "CARING_SUBJECT_ERASED" not in drift_polarities:
+        drift_polarities.append("CARING_SUBJECT_ERASED")
 
     loss_profile: dict[str, Any] = {
         "dropped_negations": dropped_negations,
@@ -1493,6 +1526,9 @@ def evaluate_compaction_fidelity(
         "erased_initiators": erased_initiators,
         "dropped_resume_tokens": dropped_resume_tokens,
         "corruption_suspect": causal_corruption_suspect,
+        "caring_subject_dropped": caring_subject_dropped,
+        "dropped_caring_subjects": dropped_caring_subjects,
+        "identity_loss": caring_identity_loss,
         "modality_inversions": modality_inversions,
         "hint_degradations": hint_degradations,
         "constraint_survival_rate": constraint_survival_rate,
@@ -1613,6 +1649,10 @@ def evaluate_compaction_fidelity(
         "choice_sets_preserved": choice_sets_preserved,
         "causal_anchors": causal_audit["anchors"],
     }
+    if caring_anchor_stubs:
+        out["caring_anchor_stubs"] = caring_anchor_stubs
+        out["identity_drift"] = True
+        out["identity_loss"] = caring_identity_loss
     if is_reconstructed_provenance:
         out["provenance_kind"] = "reconstructed"
     return out
