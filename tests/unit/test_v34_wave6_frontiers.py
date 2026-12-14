@@ -8,12 +8,23 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from src.consolidation import (
+    CLAIM_TYPE_CAVEAT,
+    CLAIM_TYPE_COUNT,
+    CLAIM_TYPE_OFFSET,
+    CLAIM_TYPE_REJECTED_ALTERNATIVE,
     DRIFT_OPPOSITE_COUNTING,
     DRIFT_PAIRWISE_CONTRADICTION,
     DRIFT_TRANSITIVE_CYCLE,
     DRIFT_UNIT_CONVENTION,
     EPISTEMIC_QUARANTINED,
+    FIDELITY_HIGH,
+    FIDELITY_LOW_REVIEW_REQUIRED,
+    LIFECYCLE_AGING,
+    LIFECYCLE_DEFERRED_NOT_NOW,
+    LIFECYCLE_SETTLED_DECLINED,
     ContextBankRotAuditor,
+    OmissionLedger,
+    RefillCalibrationTrial,
 )
 from src.intrinsic import (
     STRONG_OUT_OF_LOOP,
@@ -315,3 +326,130 @@ def test_57_rot_audit_clean_bank_and_boolean_contradiction() -> None:
     mixed_report = ContextBankRotAuditor().audit_bank(mixed, bank_id="bank-mixed")
     assert mixed_report.quarantined_entry_ids == ("m3",)
     assert any(p.drift_type == DRIFT_PAIRWISE_CONTRADICTION for p in mixed_report.pairwise_findings)
+
+
+# ---------------------------------------------------------------------------
+# Item 58: omission-ledger-with-aging-vs-settled-exclusion
+# ---------------------------------------------------------------------------
+
+
+def test_58_omission_ledger_aging_resurfacing_and_settled_revalidation() -> None:
+    t0 = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+    ledger = OmissionLedger(aging_pass_threshold=2, max_unrevalidated_days=30.0)
+
+    entry = ledger.record_omission(
+        fact_id="omit-1",
+        claim_text="deprecated cache caveat",
+        claim_type=CLAIM_TYPE_CAVEAT,
+        reason="superseded_by_v2_cache",
+        retirement_condition="recheck if v1 cache is re-enabled",
+        lifecycle=LIFECYCLE_AGING,
+        recorded_at=t0,
+    )
+    assert entry.lifecycle == LIFECYCLE_AGING
+
+    due_pass1 = ledger.advance_consolidation_pass(as_of=t0 + timedelta(days=1))
+    assert due_pass1 == ()
+
+    due_pass2 = ledger.advance_consolidation_pass(as_of=t0 + timedelta(days=2))
+    assert len(due_pass2) == 1
+    assert due_pass2[0].fact_id == "omit-1"
+
+    settled = ledger.revalidate_omission(
+        "omit-1",
+        new_lifecycle=LIFECYCLE_SETTLED_DECLINED,
+        at=t0 + timedelta(days=3),
+    )
+    assert settled.lifecycle == LIFECYCLE_SETTLED_DECLINED
+    assert settled.unobserved_passes == 0
+
+    # After 30+ days unobserved, settled line re-opens into aging review
+    reopened = ledger.advance_consolidation_pass(as_of=t0 + timedelta(days=35))
+    assert len(reopened) == 1
+    assert reopened[0].lifecycle == LIFECYCLE_AGING
+
+
+def test_58_pre_regeneration_consultation_blocks_declined_resurrection() -> None:
+    ledger = OmissionLedger(aging_pass_threshold=2)
+    ledger.record_omission(
+        fact_id="declined-1",
+        claim_text="rejected route B",
+        claim_type=CLAIM_TYPE_REJECTED_ALTERNATIVE,
+        reason="failed latency SLO",
+        retirement_condition="reopen only if latency < 50ms",
+        lifecycle=LIFECYCLE_SETTLED_DECLINED,
+    )
+    ledger.record_omission(
+        fact_id="deferred-1",
+        claim_text="batch offset 400",
+        claim_type=CLAIM_TYPE_OFFSET,
+        reason="deferred until phase 2",
+        retirement_condition="phase 2 kickoff",
+        lifecycle=LIFECYCLE_DEFERRED_NOT_NOW,
+    )
+    ledger.record_omission(
+        fact_id="retired-1",
+        claim_text="old count 10",
+        claim_type=CLAIM_TYPE_COUNT,
+        reason="obsolete",
+        retirement_condition="new census published",
+    )
+    ledger.revalidate_omission(
+        "retired-1",
+        new_lifecycle=LIFECYCLE_SETTLED_DECLINED,
+        retirement_condition_met=True,
+    )
+
+    verdict = ledger.consult_before_regeneration(
+        ["declined-1", "deferred-1", "retired-1", "fresh-1"]
+    )
+    assert verdict.allowed_ids == ("retired-1", "fresh-1")
+    assert verdict.blocked_ids == ("declined-1", "deferred-1")
+    assert "settled_declined" in verdict.blocked_reasons["declined-1"]
+
+
+def test_58_population_conservation_detects_accidental_holes() -> None:
+    ledger = OmissionLedger()
+    ledger.record_omission(
+        fact_id="f-excluded",
+        claim_text="low-signal caveat",
+        claim_type=CLAIM_TYPE_CAVEAT,
+        reason="deliberately pruned",
+        retirement_condition="manual restore",
+        lifecycle=LIFECYCLE_SETTLED_DECLINED,
+    )
+    audit = ledger.audit_population_conservation(
+        expected_fact_ids={"f-live", "f-excluded", "f-missing-hole"},
+        live_fact_ids={"f-live"},
+    )
+    assert audit.population_conserved is True
+    assert audit.live_ids == ("f-live",)
+    assert audit.excluded_ids == ("f-excluded",)
+    assert audit.accidental_hole_ids == ("f-missing-hole",)
+
+
+def test_58_placebo_controlled_refill_flip_rate_calibration() -> None:
+    # Treated flip rate = 1/10 (0.10), placebo flip rate = 1/10 (0.10) => net 0.0 => HIGH
+    high_cal = OmissionLedger.calibrate_fidelity_tier(
+        [RefillCalibrationTrial(f"t{i}", flipped=(i == 0), is_placebo=False) for i in range(10)]
+        + [RefillCalibrationTrial(f"p{i}", flipped=(i == 0), is_placebo=True) for i in range(10)]
+    )
+    assert high_cal.refill_flip_rate == 0.0
+    assert high_cal.recommended_tier == FIDELITY_HIGH
+
+    # Treated flip rate = 0.40, placebo = 0.05 => net 0.35 => LOW_REVIEW_REQUIRED
+    low_cal = OmissionLedger.calibrate_fidelity_tier(
+        [RefillCalibrationTrial(f"t{i}", flipped=(i < 4), is_placebo=False) for i in range(10)]
+        + [RefillCalibrationTrial(f"p{i}", flipped=(i == 0), is_placebo=True) for i in range(20)]
+    )
+    assert low_cal.refill_flip_rate == pytest.approx(0.35)
+    assert low_cal.recommended_tier == FIDELITY_LOW_REVIEW_REQUIRED
+
+    with pytest.raises(ValueError, match="Invalid claim_type"):
+        OmissionLedger().record_omission(
+            fact_id="bad",
+            claim_text="x",
+            claim_type="unknown_kind",
+            reason="r",
+            retirement_condition="c",
+        )
