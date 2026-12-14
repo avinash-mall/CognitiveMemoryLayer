@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from src.consolidation import (
     CompactionAwareReleaseDrill,
+    ConsolidationWorkerLeaseRegistry,
+    LeaseConflictError,
     ReleaseHoldSpec,
 )
 from src.core.enums import MemoryType
@@ -338,3 +342,165 @@ def test_item24_delegation_handoff_detects_reason_stripped_and_pending_stripped_
     kpis = faulty_drill.durability_kpis()
     assert kpis["overall_green"] is False
     assert kpis["failed_holds"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Item 25: lease-enforced-memory-write-sink-with-partition-safe
+# ---------------------------------------------------------------------------
+
+
+def test_item25_dead_worker_without_cancel_event_fails_apply_time_lease_check() -> None:
+    """OOM-killed worker with no explicit cancel event cannot flush queued writes post-expiry."""
+    t0 = datetime(2026, 6, 2, 10, 0, 0, tzinfo=UTC)
+    registry = ConsolidationWorkerLeaseRegistry(
+        default_ttl_seconds=30.0,
+        grace_period_seconds=5.0,
+    )
+
+    lease = registry.acquire_lease("tenant-25", "worker-oom", now=t0)
+    assert lease.lease_epoch == 1
+
+    ok_receipt = registry.validate_write_commit(
+        "tenant-25",
+        "worker-oom",
+        lease.lease_epoch,
+        now=t0 + timedelta(seconds=15),
+    )
+    assert ok_receipt.allowed is True
+    assert ok_receipt.decision == "committed"
+
+    # Worker dies ungracefully (no cancel bump); queued write lands at t0 + 40s (> grace)
+    late_receipt = registry.validate_write_commit(
+        "tenant-25",
+        "worker-oom",
+        lease.lease_epoch,
+        now=t0 + timedelta(seconds=40),
+    )
+    assert late_receipt.allowed is False
+    assert late_receipt.decision == "rejected_expired_lease"
+
+
+def test_item25_partitioned_worker_resuming_after_takeover_fenced_out_by_lease_epoch() -> None:
+    """Partitioned worker resuming after takeover is fenced out by lease_epoch without corrupting active worker."""
+    t0 = datetime(2026, 6, 2, 11, 0, 0, tzinfo=UTC)
+    registry = ConsolidationWorkerLeaseRegistry(
+        default_ttl_seconds=20.0,
+        grace_period_seconds=5.0,
+    )
+
+    lease_w1 = registry.acquire_lease("tenant-25b", "worker-1", now=t0)
+    assert lease_w1.lease_epoch == 1
+
+    # Premature takeover while worker-1 lease is active must fail
+    with pytest.raises(LeaseConflictError):
+        registry.acquire_lease("tenant-25b", "worker-2", now=t0 + timedelta(seconds=10))
+
+    # After expiry + grace, worker-2 legitimately takes over at epoch 2
+    lease_w2 = registry.acquire_lease("tenant-25b", "worker-2", now=t0 + timedelta(seconds=30))
+    assert lease_w2.lease_epoch == 2
+
+    # Partitioned worker-1 wakes up and tries to renew & commit under epoch 1 -> fenced!
+    renew_w1 = registry.renew_lease(
+        "tenant-25b",
+        "worker-1",
+        lease_w1.lease_epoch,
+        now=t0 + timedelta(seconds=32),
+    )
+    assert renew_w1.renewed is False
+    assert "fenced_superseded_epoch" in renew_w1.reason
+
+    fenced_commit = registry.validate_write_commit(
+        "tenant-25b",
+        "worker-1",
+        lease_w1.lease_epoch,
+        now=t0 + timedelta(seconds=32),
+    )
+    assert fenced_commit.allowed is False
+    assert fenced_commit.decision == "fenced_superseded_epoch"
+    assert fenced_commit.active_epoch == 2
+
+    # Active worker-2 state remains completely intact and commits cleanly
+    active_commit = registry.validate_write_commit(
+        "tenant-25b",
+        "worker-2",
+        lease_w2.lease_epoch,
+        now=t0 + timedelta(seconds=35),
+    )
+    assert active_commit.allowed is True
+    assert active_commit.decision == "committed"
+    assert registry.current_lease("tenant-25b") == lease_w2
+
+
+def test_item25_partition_safe_grace_window_avoids_false_death_and_parks_unreachable_quorum() -> (
+    None
+):
+    """Grace window consults liveness authority to prevent false death and parks writes when unreachable."""
+    t0 = datetime(2026, 6, 2, 12, 0, 0, tzinfo=UTC)
+    quorum_state = {"probe": "alive"}
+    registry = ConsolidationWorkerLeaseRegistry(
+        default_ttl_seconds=20.0,
+        grace_period_seconds=15.0,
+        liveness_authority=lambda _tenant, _worker: quorum_state["probe"],
+    )
+
+    lease = registry.acquire_lease("tenant-25c", "worker-live", now=t0)
+
+    # Missed heartbeat at t0 + 25s (inside grace window), quorum reports worker is ALIVE
+    grace_ok = registry.validate_write_commit(
+        "tenant-25c",
+        "worker-live",
+        lease.lease_epoch,
+        now=t0 + timedelta(seconds=25),
+    )
+    assert grace_ok.allowed is True
+    assert grace_ok.decision == "committed_in_grace"
+
+    # Another worker cannot steal the lease during grace while liveness authority says alive
+    with pytest.raises(LeaseConflictError):
+        registry.acquire_lease("tenant-25c", "worker-stealer", now=t0 + timedelta(seconds=26))
+
+    # Network partition makes liveness authority unreachable -> write parked in quarantine
+    quorum_state["probe"] = "unreachable"
+    parked = registry.validate_write_commit(
+        "tenant-25c",
+        "worker-live",
+        lease.lease_epoch,
+        payload={"gist": "chapter-4"},
+        now=t0 + timedelta(seconds=28),
+    )
+    assert parked.allowed is False
+    assert parked.decision == "quarantined_partition"
+    assert len(registry.quarantined_writes) == 1
+
+    # Partition heals within grace: worker-live renews epoch 1 and promotes its parked write
+    quorum_state["probe"] = "alive"
+    renewed = registry.renew_lease(
+        "tenant-25c",
+        "worker-live",
+        lease.lease_epoch,
+        now=t0 + timedelta(seconds=30),
+    )
+    assert renewed.renewed is True
+    promoted = registry.promote_quarantined_for_active_lease(
+        "tenant-25c",
+        now=t0 + timedelta(seconds=31),
+    )
+    assert len(promoted) == 1
+    assert promoted[0].payload == {"gist": "chapter-4"}
+    assert len(registry.quarantined_writes) == 0
+
+
+def test_item25_embedded_single_process_mode_is_zero_overhead_lease_free() -> None:
+    """Embedded single-process SQLite mode stays completely lease-free with zero tracking overhead."""
+    t0 = datetime(2026, 6, 2, 13, 0, 0, tzinfo=UTC)
+    embedded = ConsolidationWorkerLeaseRegistry(embedded_mode=True)
+
+    lease = embedded.acquire_lease("local-sqlite", "inproc", now=t0)
+    assert lease.status == "embedded_bypass"
+    assert lease.lease_epoch == 0
+    assert embedded.current_lease("local-sqlite") is None
+
+    receipt = embedded.validate_write_commit("local-sqlite", "inproc", 0, now=t0)
+    assert receipt.allowed is True
+    assert receipt.decision == "embedded_bypass"
+    assert len(embedded.receipts) == 0

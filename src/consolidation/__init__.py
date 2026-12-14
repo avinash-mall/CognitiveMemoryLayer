@@ -18,6 +18,7 @@ __all__ = [
     "ConsolidationReport",
     "ConsolidationRunLease",
     "ConsolidationWorker",
+    "ConsolidationWorkerLeaseRegistry",
     "CycleLivenessRecord",
     "DelegationHandoffAudit",
     "FreshnessConsolidationDecayer",
@@ -28,8 +29,12 @@ __all__ = [
     "HoldDrillResult",
     "HoldSurvivalDrillHarness",
     "IndependentQuorumResult",
+    "LeaseConflictError",
+    "LeaseRenewalResult",
+    "LeaseWriteReceipt",
     "LinkDisagreement",
     "LinkProvenanceChain",
+    "QuarantinedLeaseWrite",
     "QuorumVoterEvidence",
     "ReleaseHoldSpec",
     "ScopedAggregateFact",
@@ -40,6 +45,7 @@ __all__ = [
     "VerificationCandidate",
     "VerificationReceipt",
     "VerificationSchedulePlan",
+    "WorkerLease",
     "compute_episodic_budget_adjustment",
     "compute_independent_quorum",
     "compute_stage_payload_hash",
@@ -267,5 +273,30 @@ def __getattr__(name: str):
             "CompactionReleaseDrillReport": CompactionReleaseDrillReport,
             "DelegationHandoffAudit": DelegationHandoffAudit,
             "ReleaseHoldSpec": ReleaseHoldSpec,
+        }[name]
+    if name in {
+        "ConsolidationWorkerLeaseRegistry",
+        "LeaseConflictError",
+        "LeaseRenewalResult",
+        "LeaseWriteReceipt",
+        "QuarantinedLeaseWrite",
+        "WorkerLease",
+    }:
+        from .worker_lease import (
+            ConsolidationWorkerLeaseRegistry,
+            LeaseConflictError,
+            LeaseRenewalResult,
+            LeaseWriteReceipt,
+            QuarantinedLeaseWrite,
+            WorkerLease,
+        )
+
+        return {
+            "ConsolidationWorkerLeaseRegistry": ConsolidationWorkerLeaseRegistry,
+            "LeaseConflictError": LeaseConflictError,
+            "LeaseRenewalResult": LeaseRenewalResult,
+            "LeaseWriteReceipt": LeaseWriteReceipt,
+            "QuarantinedLeaseWrite": QuarantinedLeaseWrite,
+            "WorkerLease": WorkerLease,
         }[name]
     raise AttributeError(name)
