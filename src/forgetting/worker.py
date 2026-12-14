@@ -5,6 +5,11 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
+from ..consolidation.liveness_expiry import (
+    STATE_HEALTHY,
+    STATE_IDLE,
+    StreamLivenessMonitor,
+)
 from ..core.enums import MemoryStatus
 from ..storage.base import MemoryStoreBase
 from ..utils.llm import LLMClient
@@ -48,6 +53,8 @@ class ForgettingWorker:
         archive_store: MemoryStoreBase | None = None,
         compression_llm_client: LLMClient | None = None,
         compression_max_chars: int = 100,
+        liveness_monitor: StreamLivenessMonitor | None = None,
+        liveness_ttl_seconds: float = 900.0,
     ) -> None:
         self.store = store
         self.scorer = RelevanceScorer(scorer_config)
@@ -61,6 +68,30 @@ class ForgettingWorker:
             compression_max_chars=compression_max_chars,
         )
         self.interference = InterferenceDetector()
+        self.runs_completed = 0
+        self.worker_id = f"forgetting-{id(self):x}"
+        self.liveness_stream_id = "forgetting_worker"
+        self.liveness_monitor = liveness_monitor or StreamLivenessMonitor(
+            default_ttl_seconds=liveness_ttl_seconds
+        )
+        self.liveness_monitor.register_stream(
+            self.liveness_stream_id,
+            self.worker_id,
+            initial_state=STATE_IDLE,
+            ttl_seconds=liveness_ttl_seconds,
+            progress_detail="initialized",
+        )
+
+    def liveness_status(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Resolve expiring stream liveness status (degrades to ``stale_unknown`` on stall)."""
+        return self.liveness_monitor.read_status(self.liveness_stream_id, now=now).to_dict()
+
+    @property
+    def status(self) -> dict[str, Any]:
+        return {
+            "runs_completed": self.runs_completed,
+            "liveness": self.liveness_status(),
+        }
 
     async def run_forgetting(
         self,
@@ -72,6 +103,13 @@ class ForgettingWorker:
     ) -> ForgettingReport:
         """Run forgetting process for a user."""
         started = datetime.now(UTC)
+        self.liveness_monitor.renew(
+            self.liveness_stream_id,
+            caller_worker_id=self.worker_id,
+            state=STATE_HEALTHY,
+            progress_detail=f"running_forgetting:{tenant_id}",
+            now=started,
+        )
         memories = await self.store.scan(
             tenant_id,
             filters={"status": MemoryStatus.ACTIVE.value},
@@ -79,11 +117,20 @@ class ForgettingWorker:
         )
 
         if not memories:
+            done_empty = datetime.now(UTC)
+            self.runs_completed += 1
+            self.liveness_monitor.renew(
+                self.liveness_stream_id,
+                caller_worker_id=self.worker_id,
+                state=STATE_IDLE,
+                progress_detail=f"idle_no_memories:{tenant_id}",
+                now=done_empty,
+            )
             return ForgettingReport(
                 tenant_id=tenant_id,
                 user_id=user_id,
                 started_at=started,
-                completed_at=datetime.now(UTC),
+                completed_at=done_empty,
                 memories_scanned=0,
                 memories_scored=0,
                 result=ForgettingResult(0, 0),
@@ -118,6 +165,14 @@ class ForgettingWorker:
             coverage_attestation=coverage_attestation,
         )
         completed = datetime.now(UTC)
+        self.runs_completed += 1
+        self.liveness_monitor.renew(
+            self.liveness_stream_id,
+            caller_worker_id=self.worker_id,
+            state=STATE_HEALTHY,
+            progress_detail=f"completed:{tenant_id}:scanned={len(memories)}",
+            now=completed,
+        )
 
         return ForgettingReport(
             tenant_id=tenant_id,

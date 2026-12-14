@@ -5,6 +5,7 @@ import contextlib
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 from ..core.config import get_settings
 from ..memory.neocortical.store import NeocorticalStore
@@ -12,6 +13,13 @@ from ..storage.base import MemoryStoreBase
 from ..utils.llm import LLMClient
 from ..utils.logging_config import get_logger
 from .clusterer import EpisodeCluster, SemanticClusterer
+from .liveness_expiry import (
+    STATE_CONSOLIDATED,
+    STATE_HEALTHY,
+    STATE_IDLE,
+    STATE_STOPPED,
+    StreamLivenessMonitor,
+)
 from .migrator import ConsolidationMigrator, MigrationResult
 from .sampler import EpisodeSampler
 from .schema_aligner import SchemaAligner
@@ -70,6 +78,8 @@ class ConsolidationWorker:
         llm_client: LLMClient | None,
         scheduler: ConsolidationScheduler | None = None,
         verification_scheduler: object | None = None,
+        liveness_monitor: StreamLivenessMonitor | None = None,
+        liveness_ttl_seconds: float = 900.0,
     ):
         self.episodic_store = episodic_store
         self.sampler = EpisodeSampler(episodic_store)
@@ -82,6 +92,19 @@ class ConsolidationWorker:
         self.scheduler = scheduler or ConsolidationScheduler()
         self.verification_scheduler = verification_scheduler
 
+        self.worker_id = f"consolidation-{id(self):x}"
+        self.liveness_stream_id = "consolidation_worker"
+        self.liveness_monitor = liveness_monitor or StreamLivenessMonitor(
+            default_ttl_seconds=liveness_ttl_seconds
+        )
+        self.liveness_monitor.register_stream(
+            self.liveness_stream_id,
+            self.worker_id,
+            initial_state=STATE_IDLE,
+            ttl_seconds=liveness_ttl_seconds,
+            progress_detail="initialized",
+        )
+
         self._running = False
         self._worker_task: asyncio.Task | None = None
         self._sweep_task: asyncio.Task | None = None
@@ -93,8 +116,12 @@ class ConsolidationWorker:
         self.tasks_enqueued = 0
         self.consolidations_run = 0
 
+    def liveness_status(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Resolve expiring stream liveness status (degrades to ``stale_unknown`` on stall)."""
+        return self.liveness_monitor.read_status(self.liveness_stream_id, now=now).to_dict()
+
     @property
-    def status(self) -> dict:
+    def status(self) -> dict[str, Any]:
         """Whether the scheduler is actually firing. Surfaced by the admin route."""
         return {
             "running": self._running,
@@ -102,6 +129,7 @@ class ConsolidationWorker:
             "tasks_enqueued": self.tasks_enqueued,
             "consolidations_run": self.consolidations_run,
             "pending_tasks": self.scheduler.pending_count(),
+            "liveness": self.liveness_status(),
         }
 
     async def consolidate(
@@ -112,16 +140,31 @@ class ConsolidationWorker:
     ) -> ConsolidationReport:
         """Run full consolidation for a user."""
         started = datetime.now(UTC)
+        self.liveness_monitor.renew(
+            self.liveness_stream_id,
+            caller_worker_id=self.worker_id,
+            state=STATE_HEALTHY,
+            progress_detail=f"consolidating:{tenant_id}",
+            now=started,
+        )
 
         episode_limit = task.episode_limit if task else 200
         episodes = await self.sampler.sample(tenant_id, max_episodes=episode_limit)
 
         if not episodes:
+            done_empty = datetime.now(UTC)
+            self.liveness_monitor.renew(
+                self.liveness_stream_id,
+                caller_worker_id=self.worker_id,
+                state=STATE_IDLE,
+                progress_detail=f"idle_no_episodes:{tenant_id}",
+                now=done_empty,
+            )
             return ConsolidationReport(
                 tenant_id=tenant_id,
                 user_id=user_id,
                 started_at=started,
-                completed_at=datetime.now(UTC),
+                completed_at=done_empty,
                 episodes_sampled=0,
                 clusters_formed=0,
                 gists_extracted=0,
@@ -269,6 +312,13 @@ class ConsolidationWorker:
             v_deferred = len(v_plan.deferred_backlog)
 
         completed = datetime.now(UTC)
+        self.liveness_monitor.renew(
+            self.liveness_stream_id,
+            caller_worker_id=self.worker_id,
+            state=STATE_CONSOLIDATED,
+            progress_detail=f"consolidated:{tenant_id}:gists={len(gists)}",
+            now=completed,
+        )
         return ConsolidationReport(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -352,6 +402,12 @@ class ConsolidationWorker:
         if self._running:
             return
         self._running = True
+        self.liveness_monitor.renew(
+            self.liveness_stream_id,
+            caller_worker_id=self.worker_id,
+            state=STATE_HEALTHY,
+            progress_detail="background_worker_started",
+        )
         self._worker_task = asyncio.create_task(self._worker_loop())
         self._sweep_task = asyncio.create_task(self._sweep_loop())
 
@@ -365,6 +421,12 @@ class ConsolidationWorker:
                     await task
         self._worker_task = None
         self._sweep_task = None
+        self.liveness_monitor.renew(
+            self.liveness_stream_id,
+            caller_worker_id=self.worker_id,
+            state=STATE_STOPPED,
+            progress_detail="background_worker_stopped",
+        )
 
     async def sweep_once(self) -> int:
         """Enqueue consolidation for every tenant over the episode quota.
@@ -374,6 +436,12 @@ class ConsolidationWorker:
         how this subsystem went unverified for so long.
         """
         self.sweeps_run += 1
+        self.liveness_monitor.renew(
+            self.liveness_stream_id,
+            caller_worker_id=self.worker_id,
+            state=STATE_HEALTHY,
+            progress_detail=f"sweep:{self.sweeps_run}",
+        )
         candidates = await self.episodic_store.unconsolidated_counts_by_tenant(
             min_count=self.scheduler.quota_episodes,
         )

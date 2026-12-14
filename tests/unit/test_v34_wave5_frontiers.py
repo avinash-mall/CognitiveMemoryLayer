@@ -10,6 +10,14 @@ from uuid import uuid4
 import pytest
 
 from cml.storage.sqlite_store import SQLiteMemoryStore
+from src.consolidation import (
+    STATE_HEALTHY,
+    STATE_IDLE,
+    STATE_STALE_UNKNOWN,
+    TAG_PROXY_HEARTBEAT,
+    ConsolidationWorker,
+    StreamLivenessMonitor,
+)
 from src.core.enums import MemorySource, MemoryStatus, MemoryType
 from src.core.schemas import (
     MemoryPacket,
@@ -25,6 +33,7 @@ from src.forgetting import (
     STAGE_PRIMARY_COMMITTED,
     STAGE_PROPAGATION_VERIFIED,
     DeleteGenerationBarrier,
+    ForgettingWorker,
 )
 from src.intrinsic import (
     CORE_CONFIRM_DIMENSIONS,
@@ -636,5 +645,143 @@ async def test_item47_retriever_explain_surfaces_receipt_trust_diagnostics(
         row = explained["results"][0]
         assert row["receipt_trust_boundary"]["persistence_durable"] is False
         assert row["discounted_confidence"] < row["confidence"]
+    finally:
+        await store.close()
+
+
+# ---------------------------------------------------------------------------
+# Item 48: liveness-expiry-change-only-state-streams-must
+# ---------------------------------------------------------------------------
+
+
+def test_item48_silent_stream_degrades_from_healthy_to_stale_unknown_after_expiry() -> None:
+    """Change-only stream with no new events degrades from healthy to stale_unknown past liveness_expiry_at."""
+    t0 = datetime(2026, 8, 6, 8, 0, 0, tzinfo=UTC)
+    monitor = StreamLivenessMonitor(default_ttl_seconds=60.0, clock_skew_tolerance_seconds=2.0)
+
+    lease = monitor.register_stream(
+        "consolidation_worker",
+        "worker-loop-1",
+        initial_state=STATE_HEALTHY,
+        now=t0,
+    )
+    assert lease.state_seq == 1
+    assert lease.liveness_expiry_at == t0 + timedelta(seconds=60)
+
+    # Fresh at t0 + 30s
+    v_fresh = monitor.read_status("consolidation_worker", now=t0 + timedelta(seconds=30))
+    assert v_fresh.effective_state == STATE_HEALTHY
+    assert v_fresh.is_expired is False
+    assert v_fresh.is_healthy_for_gate is True
+
+    # Within 2s clock-skew tolerance at t0 + 61.5s
+    v_skew = monitor.read_status("consolidation_worker", now=t0 + timedelta(seconds=61.5))
+    assert v_skew.effective_state == STATE_HEALTHY
+    assert v_skew.is_expired is False
+
+    # Past expiry + tolerance at t0 + 63s -> silence degrades to stale_unknown
+    v_stale = monitor.read_status("consolidation_worker", now=t0 + timedelta(seconds=63))
+    assert v_stale.effective_state == STATE_STALE_UNKNOWN
+    assert v_stale.emitted_state == STATE_HEALTHY
+    assert v_stale.is_expired is True
+    assert v_stale.is_healthy_for_gate is False
+    assert v_stale.degradation_reason == "liveness_lease_expired"
+
+
+def test_item48_proxy_and_mismatched_worker_renewals_rejected_without_extending_lease() -> None:
+    """Sidecar/proxy pings and wrong-owner renewals cannot extend liveness_expiry_at or state_seq."""
+    t0 = datetime(2026, 8, 6, 9, 0, 0, tzinfo=UTC)
+    monitor = StreamLivenessMonitor(default_ttl_seconds=60.0, clock_skew_tolerance_seconds=0.0)
+    initial = monitor.register_stream(
+        "forgetting_worker", "owner-loop-a", initial_state=STATE_HEALTHY, now=t0
+    )
+
+    # Proxy sidecar tries to keep dead worker green at t0 + 50s
+    proxy_out = monitor.renew(
+        "forgetting_worker",
+        caller_worker_id="owner-loop-a",
+        is_proxy=True,
+        now=t0 + timedelta(seconds=50),
+    )
+    assert proxy_out.accepted is False
+    assert proxy_out.tag == TAG_PROXY_HEARTBEAT
+    assert proxy_out.lease is not None
+    assert proxy_out.lease.liveness_expiry_at == initial.liveness_expiry_at
+    assert proxy_out.lease.state_seq == 1
+
+    # Different worker ID tries to renew
+    wrong_out = monitor.renew(
+        "forgetting_worker",
+        caller_worker_id="rogue-sidecar-b",
+        now=t0 + timedelta(seconds=55),
+    )
+    assert wrong_out.accepted is False
+    assert wrong_out.tag == TAG_PROXY_HEARTBEAT
+    assert len(monitor.rejections) == 2
+
+    # At t0 + 61s the stream still expires to stale_unknown
+    assert (
+        monitor.read_status("forgetting_worker", now=t0 + timedelta(seconds=61)).effective_state
+        == STATE_STALE_UNKNOWN
+    )
+
+
+def test_item48_expired_streams_surface_as_consolidation_debt_items() -> None:
+    """Expired streams and never-emitted streams never masquerade as healthy and surface debt."""
+    t0 = datetime(2026, 8, 6, 10, 0, 0, tzinfo=UTC)
+    monitor = StreamLivenessMonitor(default_ttl_seconds=30.0, clock_skew_tolerance_seconds=1.0)
+
+    never = monitor.read_status("unregistered_stream", now=t0)
+    assert never.effective_state == STATE_STALE_UNKNOWN
+    assert never.degradation_reason == "never_emitted"
+
+    monitor.register_stream("stream_stalled", "w-1", initial_state=STATE_IDLE, now=t0)
+    monitor.register_stream("stream_alive", "w-2", initial_state=STATE_HEALTHY, now=t0)
+    monitor.renew("stream_alive", caller_worker_id="w-2", now=t0 + timedelta(seconds=25))
+
+    debt = monitor.collect_expired_stream_debt(now=t0 + timedelta(seconds=40))
+    assert len(debt) == 1
+    assert debt[0]["stream_id"] == "stream_stalled"
+    assert debt[0]["effective_state"] == STATE_STALE_UNKNOWN
+    assert debt[0]["debt_reason"] == "liveness_lease_expired"
+    assert debt[0]["expired_seconds"] == pytest.approx(10.0)
+
+
+@pytest.mark.asyncio
+async def test_item48_consolidation_and_forgetting_workers_attach_and_expire_liveness_leases(
+    tmp_path: Path,
+) -> None:
+    """ConsolidationWorker and ForgettingWorker renew leases on work ticks and expire to stale_unknown on silence."""
+    store = SQLiteMemoryStore(db_path=str(tmp_path / "item48_workers.db"))
+    await store.initialize()
+    try:
+        emb = MockEmbeddingClient(dimensions=384)
+        orch = await MemoryOrchestrator.create_lite(store, emb, None)
+
+        c_worker = ConsolidationWorker(
+            episodic_store=store,
+            neocortical_store=orch.neocortical,
+            llm_client=None,
+            liveness_ttl_seconds=30.0,
+        )
+        f_worker = ForgettingWorker(
+            store=store,
+            liveness_ttl_seconds=30.0,
+        )
+
+        init_c_seq = c_worker.status["liveness"]["state_seq"]
+        await c_worker.sweep_once()
+        assert c_worker.status["liveness"]["state_seq"] == init_c_seq + 1
+        assert c_worker.status["liveness"]["effective_state"] == STATE_HEALTHY
+
+        init_f_seq = f_worker.status["liveness"]["state_seq"]
+        await f_worker.run_forgetting("tenant-48", "user-48")
+        assert f_worker.status["liveness"]["state_seq"] > init_f_seq
+        assert f_worker.status["liveness"]["effective_state"] in {STATE_IDLE, STATE_HEALTHY}
+
+        # After 60 seconds of worker silence (> 30s TTL), both degrade to stale_unknown
+        future = datetime.now(UTC) + timedelta(seconds=60)
+        assert c_worker.liveness_status(now=future)["effective_state"] == STATE_STALE_UNKNOWN
+        assert f_worker.liveness_status(now=future)["effective_state"] == STATE_STALE_UNKNOWN
     finally:
         await store.close()
