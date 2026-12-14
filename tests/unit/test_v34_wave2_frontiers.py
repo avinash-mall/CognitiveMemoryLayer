@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+
+from cml.storage.sqlite_neocortical import SQLiteFactStore
+from cml.storage.sqlite_store import SQLiteMemoryStore
 from src.consolidation import (
     CANONICAL_STAGE_ORDER,
     LinkProvenanceChain,
@@ -9,6 +17,13 @@ from src.consolidation import (
     compute_stage_payload_hash,
 )
 from src.consolidation.epistemic_fidelity import evaluate_compaction_fidelity
+from src.core.enums import MemorySource, MemoryType
+from src.core.schemas import MemoryRecord, Provenance
+from src.forgetting import (
+    InvalidationFence,
+    InvalidationFenceRefusalError,
+)
+from src.memory.orchestrator import MemoryOrchestrator
 
 # ---------------------------------------------------------------------------
 # Item 12: link-level-provenance-per-stage-authorship-with
@@ -176,3 +191,160 @@ def test_item12_evaluate_compaction_fidelity_stage_link_integration() -> None:
     assert len(lineage["link_disagreements"]) == 1
     assert lineage["needs_reconsolidation"] is True
     assert with_links["confidence_ceiling"] < baseline["confidence_ceiling"]
+
+
+# ---------------------------------------------------------------------------
+# Item 13: commit-point-generation-fence-invalidation-must-be
+# ---------------------------------------------------------------------------
+
+
+def test_item13_invalidation_fence_refuses_stale_write_generation_and_zero_overhead_untagged() -> (
+    None
+):
+    """Monotonic generation watermarks refuse stale write_generation < invalidated_generation."""
+    fence = InvalidationFence()
+    token_t0 = fence.mint_write_token("tenant-1", "user:preference:db")
+    assert token_t0 == 0
+
+    # Zero-overhead fast path when no generation token is passed
+    ok_fast, rec_fast = fence.validate_write("tenant-1", "user:preference:db")
+    assert ok_fast is True and rec_fast is None
+
+    # Forget / invalidate bumps target watermark to 1
+    inv_gen = fence.bump_invalidation("tenant-1", "user:preference:db", reason="forget_delete")
+    assert inv_gen == 1
+
+    # Stale in-flight worker carrying write_generation=0 is refused at commit sink
+    allowed, receipt = fence.validate_write(
+        "tenant-1",
+        "user:preference:db",
+        write_generation=token_t0,
+        operation="upsert_fact",
+    )
+    assert allowed is False
+    assert receipt is not None
+    assert receipt.status == "refused_by_invalidation_fence"
+    assert receipt.reason == "stale_write_generation"
+    assert receipt.invalidated_generation == 1
+
+    # Rebased writer carrying current generation=1 succeeds
+    rebased_ok, rebased_rec = fence.validate_write(
+        "tenant-1",
+        "user:preference:db",
+        write_generation=1,
+        operation="upsert_fact",
+    )
+    assert rebased_ok is True and rebased_rec is None
+
+
+def test_item13_plan_generation_pinning_blocks_retry_laundering() -> None:
+    """Refreshed write_generation at retry time cannot launder a stale plan_generation."""
+    fence = InvalidationFence()
+    plan_gen = fence.mint_write_token("tenant-1", "deploy:policy:canary")
+    fence.bump_invalidation("tenant-1", "deploy:policy:canary", reason="policy_revoked")
+    refreshed_write_gen = fence.mint_write_token("tenant-1", "deploy:policy:canary")
+    assert refreshed_write_gen == 1
+
+    allowed, receipt = fence.validate_write(
+        "tenant-1",
+        "deploy:policy:canary",
+        write_generation=refreshed_write_gen,
+        plan_generation=plan_gen,
+        operation="reconsolidate",
+    )
+    assert allowed is False
+    assert receipt is not None
+    assert receipt.reason == "stale_plan_generation_target_moved"
+
+
+@pytest.mark.asyncio
+async def test_item13_sqlite_fact_store_commit_sink_refuses_resurrection_after_invalidate() -> None:
+    """SQLiteFactStore bumps fence on invalidate_fact and refuses stale in-flight upsert_fact."""
+    mem_store = SQLiteMemoryStore()
+    await mem_store.initialize()
+    fence = InvalidationFence()
+    fact_store = SQLiteFactStore(mem_store, invalidation_fence=fence)
+
+    stale_token = fence.mint_write_token("tenant-1", "user:preference:theme")
+    await fact_store.upsert_fact("tenant-1", "user:preference:theme", "dark")
+    invalidated = await fact_store.invalidate_fact(
+        "tenant-1", "user:preference:theme", reason="user_forgot"
+    )
+    assert invalidated is True
+    assert fence.current_generation("tenant-1", "user:preference:theme") == 1
+
+    # Stale consolidation worker tries to resurrect invalidated fact (explicit kwarg and tag)
+    with pytest.raises(InvalidationFenceRefusalError) as exc_info:
+        await fact_store.upsert_fact(
+            "tenant-1",
+            "user:preference:theme",
+            "dark",
+            write_generation=stale_token,
+        )
+    assert exc_info.value.receipt.status == "refused_by_invalidation_fence"
+
+    with pytest.raises(InvalidationFenceRefusalError):
+        await fact_store.upsert_fact(
+            "tenant-1",
+            "user:preference:theme",
+            "dark",
+            context_tags=["write_gen:0"],
+        )
+
+    assert await fact_store.get_fact("tenant-1", "user:preference:theme") is None
+    await mem_store.close()
+
+
+@pytest.mark.asyncio
+async def test_item13_orchestrator_forget_bumps_fence_and_blocks_stale_inflight_write() -> None:
+    """MemoryOrchestrator.forget advances invalidation fence and write() refuses stale target writes."""
+    fence = InvalidationFence()
+    rec_id = uuid4()
+    rec = MemoryRecord(
+        id=rec_id,
+        tenant_id="tenant-1",
+        context_tags=[],
+        type=MemoryType.EPISODIC_EVENT,
+        text="Temporary credential token XYZ",
+        confidence=0.9,
+        importance=0.8,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        timestamp=datetime.now(UTC),
+        metadata={},
+    )
+
+    hippocampal = MagicMock()
+    hippocampal.store.get_by_ids_batch = AsyncMock(return_value=[rec])
+    hippocampal.store.delete = AsyncMock(return_value=True)
+    hippocampal.store.scan = AsyncMock(return_value=[])
+    neocortical = MagicMock()
+    neocortical.facts = MagicMock()
+    neocortical.facts.propagate_tombstones = AsyncMock(return_value=0)
+    neocortical.graph = MagicMock()
+    neocortical.graph.delete_orphan_entities = AsyncMock(return_value=0)
+
+    orch = MemoryOrchestrator(
+        working_memory=MagicMock(),
+        hippocampal=hippocampal,
+        neocortical=neocortical,
+        retriever=MagicMock(),
+        reconsolidation=MagicMock(),
+        consolidation=MagicMock(),
+        forgetting=MagicMock(),
+        invalidation_fence=fence,
+    )
+
+    forget_res = await orch.forget("tenant-1", memory_ids=[rec_id], action="delete")
+    assert forget_res["affected_count"] == 1
+    assert forget_res["deletion_ack"]["invalidation_generations"][str(rec_id)] == 1
+
+    # In-flight resumed session attempting write minted at write_generation=0 is refused
+    write_res = await orch.write(
+        "tenant-1",
+        "Resurrected credential token XYZ",
+        metadata={"target_id": str(rec_id), "write_generation": 0},
+        eval_mode=True,
+    )
+    assert write_res["status"] == "refused_by_invalidation_fence"
+    assert write_res["chunks_created"] == 0
+    assert write_res["eval_outcome"] == "skipped"

@@ -79,6 +79,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         windowed_consolidator: Any | None = None,
         dopamine_rpe: Any | None = None,
         preplay_simulator: Any | None = None,
+        invalidation_fence: Any | None = None,
     ):
         self.working_memory = working_memory
         self.hippocampal = hippocampal
@@ -92,6 +93,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         self.windowed_consolidator = windowed_consolidator
         self.dopamine_rpe = dopamine_rpe
         self.preplay_simulator = preplay_simulator
+        self.invalidation_fence = invalidation_fence
 
     @classmethod
     async def create(cls, db_manager: DatabaseManager) -> "MemoryOrchestrator":
@@ -386,6 +388,31 @@ class MemoryOrchestrator(WritePipelineMixin):
         import time as _time
 
         _t0 = _time.perf_counter()
+
+        if self.invalidation_fence is not None and isinstance(metadata, dict):
+            fence_target = metadata.get("target_key_or_id") or metadata.get("target_id")
+            w_gen = metadata.get("write_generation")
+            p_gen = metadata.get("plan_generation")
+            if fence_target and (w_gen is not None or p_gen is not None):
+                allowed, receipt = self.invalidation_fence.validate_write(
+                    tenant_id,
+                    str(fence_target),
+                    write_generation=int(w_gen) if w_gen is not None else None,
+                    plan_generation=int(p_gen) if p_gen is not None else None,
+                    operation="orchestrator_write",
+                )
+                if not allowed and receipt is not None:
+                    refused_resp: dict[str, Any] = {
+                        "memory_id": None,
+                        "chunks_created": 0,
+                        "message": "Write refused by commit-point invalidation fence",
+                        "status": "refused_by_invalidation_fence",
+                        "invalidation_fence_receipt": receipt.to_dict(),
+                    }
+                    if eval_mode:
+                        refused_resp["eval_outcome"] = "skipped"
+                        refused_resp["eval_reason"] = "refused_by_invalidation_fence"
+                    return refused_resp
 
         raw_media = media or ((metadata or {}).get("media") if isinstance(metadata, dict) else None)
         if raw_media and isinstance(raw_media, list):
@@ -1052,21 +1079,28 @@ class MemoryOrchestrator(WritePipelineMixin):
         detail = await self._propagate_tombstones_detailed(
             tenant_id, list(target_ids), action=action
         )
+        ack: dict[str, Any] = {
+            "action": action,
+            "affected_count": len(target_ids),
+            "target_ids": [str(tid) for tid in target_ids],
+            "verified_stores": detail["verified_stores"],
+            "failed_or_unverifiable_stores": detail["failed_or_unverifiable_stores"],
+            "propagation_counts": detail["counts"],
+            "scoped_status": (
+                "partial_unverified"
+                if detail["failed_or_unverifiable_stores"]
+                else "fully_propagated"
+            ),
+        }
+        if self.invalidation_fence is not None:
+            ack["invalidation_generations"] = self.invalidation_fence.bump_many(
+                tenant_id,
+                [str(tid) for tid in target_ids],
+                reason=f"forget:{action}",
+            )
         return {
             "affected_count": len(target_ids),
-            "deletion_ack": {
-                "action": action,
-                "affected_count": len(target_ids),
-                "target_ids": [str(tid) for tid in target_ids],
-                "verified_stores": detail["verified_stores"],
-                "failed_or_unverifiable_stores": detail["failed_or_unverifiable_stores"],
-                "propagation_counts": detail["counts"],
-                "scoped_status": (
-                    "partial_unverified"
-                    if detail["failed_or_unverifiable_stores"]
-                    else "fully_propagated"
-                ),
-            },
+            "deletion_ack": ack,
         }
 
     async def get_session_context(

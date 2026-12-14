@@ -52,6 +52,24 @@ def _extract_fact_qualifiers(tags: list[str] | None) -> tuple[str | None, str | 
     return scope, axis, explicit_composes
 
 
+def _extract_generation_tags(tags: list[str] | None) -> tuple[int | None, int | None]:
+    if not tags:
+        return None, None
+    write_gen: int | None = None
+    plan_gen: int | None = None
+    for raw_tag in tags:
+        t_low = str(raw_tag or "").strip().lower()
+        if t_low.startswith("write_gen:") and write_gen is None:
+            val = t_low[10:].strip()
+            if val.isdigit():
+                write_gen = int(val)
+        elif t_low.startswith("plan_gen:") and plan_gen is None:
+            val = t_low[9:].strip()
+            if val.isdigit():
+                plan_gen = int(val)
+    return write_gen, plan_gen
+
+
 def _append_unique_tag(tags: list[str] | None, tag: str) -> list[str]:
     out = [str(t) for t in (tags or []) if t]
     if tag not in out:
@@ -76,8 +94,14 @@ def _infer_category_subject_predicate(key: str) -> tuple[FactCategory, str, str]
 class SQLiteGraphStore(GraphStoreBase):
     """SQLite-backed knowledge graph with fast in-memory Personalized PageRank."""
 
-    def __init__(self, sqlite_memory_store: Any) -> None:
+    def __init__(
+        self,
+        sqlite_memory_store: Any,
+        *,
+        invalidation_fence: Any | None = None,
+    ) -> None:
         self._mem_store = sqlite_memory_store
+        self.invalidation_fence = invalidation_fence
 
     async def _db(self) -> aiosqlite.Connection:
         if self._mem_store._db is None:
@@ -388,8 +412,14 @@ class SQLiteGraphStore(GraphStoreBase):
 class SQLiteFactStore:
     """SQLite-backed SemanticFactStore with tokenized relevance search."""
 
-    def __init__(self, sqlite_memory_store: Any) -> None:
+    def __init__(
+        self,
+        sqlite_memory_store: Any,
+        *,
+        invalidation_fence: Any | None = None,
+    ) -> None:
         self._mem_store = sqlite_memory_store
+        self.invalidation_fence = invalidation_fence
 
     async def _db(self) -> aiosqlite.Connection:
         if self._mem_store._db is None:
@@ -447,7 +477,24 @@ class SQLiteFactStore:
         valid_from: datetime | None = None,
         context_tags: list[str] | None = None,
         valid_to: datetime | None = None,
+        *,
+        write_generation: int | None = None,
+        plan_generation: int | None = None,
     ) -> SemanticFact:
+        if self.invalidation_fence is not None:
+            tag_wgen, tag_pgen = _extract_generation_tags(context_tags)
+            eff_wgen = write_generation if write_generation is not None else tag_wgen
+            eff_pgen = plan_generation if plan_generation is not None else tag_pgen
+            if eff_wgen is not None or eff_pgen is not None:
+                allowed, receipt = self.invalidation_fence.validate_write(
+                    tenant_id,
+                    key,
+                    write_generation=eff_wgen,
+                    plan_generation=eff_pgen,
+                    operation="upsert_fact",
+                )
+                if not allowed and receipt is not None:
+                    raise receipt.as_error()
         db = await self._db()
         db.row_factory = aiosqlite.Row
         cat, subject, predicate = _infer_category_subject_predicate(key)
@@ -805,6 +852,8 @@ class SQLiteFactStore:
             (datetime.now(UTC).isoformat(), tenant_id, key),
         )
         await db.commit()
+        if self.invalidation_fence is not None:
+            self.invalidation_fence.bump_invalidation(tenant_id, key, reason=reason)
         return (cur.rowcount or 0) > 0
 
     async def propagate_tombstones(

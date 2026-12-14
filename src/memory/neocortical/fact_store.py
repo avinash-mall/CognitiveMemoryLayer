@@ -67,9 +67,16 @@ class SemanticFactStore:
     Handles versioning, temporal validity, and schema alignment.
     """
 
-    def __init__(self, session_factory: Any, schemas: dict[str, FactSchema] | None = None):
+    def __init__(
+        self,
+        session_factory: Any,
+        schemas: dict[str, FactSchema] | None = None,
+        *,
+        invalidation_fence: Any | None = None,
+    ):
         self.session_factory = session_factory
         self.schemas = schemas or DEFAULT_FACT_SCHEMAS
+        self.invalidation_fence = invalidation_fence
 
     async def upsert_fact(
         self,
@@ -81,8 +88,27 @@ class SemanticFactStore:
         valid_from: datetime | None = None,
         context_tags: list[str] | None = None,
         valid_to: datetime | None = None,
+        *,
+        write_generation: int | None = None,
+        plan_generation: int | None = None,
     ) -> SemanticFact:
         """Insert or update a semantic fact with typed-triple scoping and retirement."""
+        if self.invalidation_fence is not None:
+            from ...forgetting.invalidation_fence import extract_generation_tags
+
+            tag_wgen, tag_pgen = extract_generation_tags(context_tags)
+            eff_wgen = write_generation if write_generation is not None else tag_wgen
+            eff_pgen = plan_generation if plan_generation is not None else tag_pgen
+            if eff_wgen is not None or eff_pgen is not None:
+                allowed, receipt = self.invalidation_fence.validate_write(
+                    tenant_id,
+                    key,
+                    write_generation=eff_wgen,
+                    plan_generation=eff_pgen,
+                    operation="upsert_fact",
+                )
+                if not allowed and receipt is not None:
+                    raise receipt.as_error()
         async with self.session_factory() as session:
             category, predicate = self._parse_key(key)
             schema = self._get_schema(key)
@@ -606,6 +632,8 @@ class SemanticFactStore:
             )
             result = await session.execute(stmt)
             await session.commit()
+            if self.invalidation_fence is not None:
+                self.invalidation_fence.bump_invalidation(tenant_id, key, reason=reason)
             return result.rowcount > 0
 
     async def propagate_tombstones(
@@ -649,6 +677,12 @@ class SemanticFactStore:
                     fact.evidence_ids = []
                     fact.evidence_count = 0
                     fact.updated_at = now
+                    if self.invalidation_fence is not None:
+                        self.invalidation_fence.bump_invalidation(
+                            tenant_id,
+                            str(fact.key),
+                            reason=f"tombstone:{action}",
+                        )
                 else:
                     fact.evidence_ids = remaining_ev
                     fact.evidence_count = len(remaining_ev)
