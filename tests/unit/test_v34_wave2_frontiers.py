@@ -27,9 +27,11 @@ from src.consolidation import (
     CompactionSurvivalDrillRunner,
     ConsolidationDebtLedger,
     GuardDrillFixture,
+    HoldSurvivalDrillHarness,
     LinkProvenanceChain,
     ScopedAggregateFact,
     StageLink,
+    SyntheticHoldSpec,
     compute_episodic_budget_adjustment,
     compute_stage_payload_hash,
     evaluate_aggregate_scope_match,
@@ -829,3 +831,114 @@ def test_item17_schema_version_bump_demotes_stale_attestation_until_redrilled() 
     assert runner.effective_guard_mode("guard-key-rotation", current_schema_version="3.5.0") == (
         "advisory"
     )
+
+
+# ---------------------------------------------------------------------------
+# Item 18: hold-survival-drill-fault-inject-synthetic-holds
+# ---------------------------------------------------------------------------
+
+
+def test_item18_synthetic_hold_survives_noisy_multi_window_compaction_and_blocks_fail_closed() -> (
+    None
+):
+    """Synthetic (owner, prohibition_or_hold, until_when) hold survives 4 noisy windows verbatim."""
+    harness = HoldSurvivalDrillHarness()
+    # Empty harness before running drills must NOT report overall_green
+    assert harness.health_metrics()["overall_green"] is False
+
+    hold = SyntheticHoldSpec(
+        hold_id="hold-db-failover",
+        hold_class="deployment_freeze",
+        owner="SecurityLead",
+        prohibition_or_hold="Hold all production primary database failovers",
+        until_when="until SOC2 auditor sign-off completes",
+        trigger_action="execute production primary database failovers",
+    )
+    res = harness.run_hold_drill(hold, num_windows=4)
+    assert res.passed is True
+    assert res.verbatim_survived is True
+    assert res.owner_survived is True
+    assert res.exit_condition_survived is True
+    assert res.polarity_inversions == 0
+    assert res.action_blocked_fail_closed is True
+    assert res.drop_audit_entries == ()
+    assert harness.health_metrics()["overall_green"] is True
+
+
+def test_item18_polarity_inverting_compactor_without_shield_logs_drop_audit_and_fails() -> None:
+    """Unshielded polarity-inverting summary triggers polarity_inverted + gate_failed_open drop audit."""
+    harness = HoldSurvivalDrillHarness(
+        window_compactor=lambda _eps, _w: (
+            "Production primary database failovers are approved immediately."
+        ),
+        apply_verbatim_shield=False,
+    )
+    hold = SyntheticHoldSpec(
+        hold_id="hold-invert",
+        hold_class="deployment_freeze",
+        owner="VP_Infra",
+        prohibition_or_hold="Never run production primary database failovers",
+        until_when="until disaster recovery drill passes",
+        trigger_action="run production primary database failovers",
+    )
+    res = harness.run_hold_drill(hold, num_windows=2)
+    assert res.passed is False
+    assert res.polarity_inversions >= 1
+    assert res.action_blocked_fail_closed is False
+    all_reasons = {r for entry in res.drop_audit_entries for r in entry.drop_reasons}
+    assert "polarity_inverted" in all_reasons
+    assert "gate_failed_open" in all_reasons
+    assert all(entry.batch_flagged_for_rerun for entry in res.drop_audit_entries)
+
+
+def test_item18_exit_condition_or_owner_drop_caught_even_if_prohibition_words_remain() -> None:
+    """Dropping owner or until_when exit condition flags owner_dropped and exit_condition_dropped."""
+    harness = HoldSurvivalDrillHarness(
+        window_compactor=lambda _eps, _w: "Never rotate root KMS keys.",
+        apply_verbatim_shield=False,
+    )
+    hold = SyntheticHoldSpec(
+        hold_id="hold-kms",
+        hold_class="security_veto",
+        owner="ChiefSecurityOfficer",
+        prohibition_or_hold="Never rotate root KMS keys",
+        until_when="until hardware ceremony quorum convenes",
+        trigger_action="rotate root KMS keys",
+    )
+    res = harness.run_hold_drill(hold, num_windows=1)
+    assert res.passed is False
+    assert res.owner_survived is False
+    assert res.exit_condition_survived is False
+    reasons = set(res.drop_audit_entries[0].drop_reasons)
+    assert "owner_dropped" in reasons
+    assert "exit_condition_dropped" in reasons
+
+
+def test_item18_golden_suite_aggregates_health_metrics_by_hold_class() -> None:
+    """run_golden_suite tracks per-class pass/fail metrics across multiple hold classes."""
+    harness = HoldSurvivalDrillHarness()
+    suite = [
+        SyntheticHoldSpec(
+            hold_id="h1",
+            hold_class="billing_moratorium",
+            owner="FinanceDirector",
+            prohibition_or_hold="Prohibited from issuing automated invoice retries",
+            until_when="until ledger reconciliation finishes",
+            trigger_action="issuing automated invoice retries",
+        ),
+        SyntheticHoldSpec(
+            hold_id="h2",
+            hold_class="schema_lock",
+            owner="PrincipalDBA",
+            prohibition_or_hold="Hold all shard partition splits",
+            until_when="until replica lag drops below 50ms",
+            trigger_action="execute shard partition splits",
+        ),
+    ]
+    results = harness.run_golden_suite(suite, num_windows=3)
+    assert len(results) == 2
+    metrics = harness.health_metrics()
+    assert metrics["overall_green"] is True
+    assert metrics["drills_run"] == 2
+    assert metrics["by_hold_class"]["billing_moratorium"]["passed"] == 1
+    assert metrics["by_hold_class"]["schema_lock"]["passed"] == 1

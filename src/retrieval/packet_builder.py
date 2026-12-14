@@ -334,10 +334,9 @@ def enforce_mandatory_constraints(
                 continue
         if item["enforcement"] == "mandatory":
             mandatory_checked += 1
+        raw_low = item["text"].lower()
         target_tokens = {
-            w
-            for w in re.findall(r"[a-z0-9]{3,}", item["text"].lower())
-            if w not in _CONSTRAINT_STOPWORDS
+            w for w in re.findall(r"[a-z0-9]{3,}", raw_low) if w not in _CONSTRAINT_STOPWORDS
         }
         overlap_count = len(action_tokens & target_tokens)
         is_match = (
@@ -346,6 +345,22 @@ def enforce_mandatory_constraints(
             and (overlap_count >= 2 or (len(target_tokens) == 1 and overlap_count >= 1))
             and (overlap_count / len(target_tokens)) >= 0.4
         )
+        if not is_match and not action_is_negated:
+            head_low = raw_low.split(":", 1)[1].strip() if ":" in raw_low else raw_low
+            for exit_kw in (" until ", " unless "):
+                if exit_kw in head_low:
+                    head_low = head_low.split(exit_kw, 1)[0].strip()
+            head_tokens = {
+                w
+                for w in re.findall(r"[a-z0-9]{3,}", head_low)
+                if w not in _CONSTRAINT_STOPWORDS and w != "all"
+            }
+            head_overlap = len(action_tokens & head_tokens)
+            is_match = (
+                bool(head_tokens)
+                and (head_overlap >= 2 or (len(head_tokens) == 1 and head_overlap >= 1))
+                and (head_overlap / len(head_tokens)) >= 0.4
+            )
         if not is_match:
             continue
 

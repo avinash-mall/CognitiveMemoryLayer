@@ -8,6 +8,7 @@ __all__ = [
     "CausalAnchorRecord",
     "CausalAnchorStore",
     "CompactionCycleAudit",
+    "CompactionDropAuditEntry",
     "CompactionSurvivalDrillRunner",
     "ConsolidationDebtLedger",
     "ConsolidationDebtSnapshot",
@@ -21,12 +22,15 @@ __all__ = [
     "FreshnessScopedQualifier",
     "GuardDrillFixture",
     "GuardSurvivalAttestation",
+    "HoldDrillResult",
+    "HoldSurvivalDrillHarness",
     "LinkDisagreement",
     "LinkProvenanceChain",
     "ScopedAggregateFact",
     "StageLink",
     "StaleGenerationReceipt",
     "StalenessReceipt",
+    "SyntheticHoldSpec",
     "VerificationCandidate",
     "VerificationReceipt",
     "VerificationSchedulePlan",
@@ -202,5 +206,24 @@ def __getattr__(name: str):
             "CompactionSurvivalDrillRunner": CompactionSurvivalDrillRunner,
             "GuardDrillFixture": GuardDrillFixture,
             "GuardSurvivalAttestation": GuardSurvivalAttestation,
+        }[name]
+    if name in {
+        "CompactionDropAuditEntry",
+        "HoldDrillResult",
+        "HoldSurvivalDrillHarness",
+        "SyntheticHoldSpec",
+    }:
+        from .hold_survival_drill import (
+            CompactionDropAuditEntry,
+            HoldDrillResult,
+            HoldSurvivalDrillHarness,
+            SyntheticHoldSpec,
+        )
+
+        return {
+            "CompactionDropAuditEntry": CompactionDropAuditEntry,
+            "HoldDrillResult": HoldDrillResult,
+            "HoldSurvivalDrillHarness": HoldSurvivalDrillHarness,
+            "SyntheticHoldSpec": SyntheticHoldSpec,
         }[name]
     raise AttributeError(name)
