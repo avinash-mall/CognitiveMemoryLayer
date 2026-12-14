@@ -900,6 +900,9 @@ def _resolve_in_batch_supersession(memories: list[RetrievedMemory]) -> list[Retr
 class MemoryPacketBuilder:
     """Builds structured memory packets from retrieved memories."""
 
+    def __init__(self, *, demotion_tracker: Any | None = None) -> None:
+        self.demotion_tracker = demotion_tracker
+
     def build(
         self,
         memories: list[RetrievedMemory],
@@ -1164,6 +1167,32 @@ class MemoryPacketBuilder:
                 or m.retrieval_source == "facts"
                 for m in packet.all_memories
             ),
+        }
+        from ..consolidation.provenance_trust_floor import (
+            downgrade_only_merge,
+            mint_fetch_provenance,
+        )
+
+        minted_tokens = [
+            mint_fetch_provenance(
+                m,
+                query=query,
+                serve_status_marker=str(
+                    (getattr(m.record, "metadata", None) or {}).get("serve_status_marker") or ""
+                ),
+                demotion_tracker=self.demotion_tracker,
+            )
+            for m in packet.all_memories
+        ]
+        packet_floor = downgrade_only_merge([tok.trust_tier for tok in minted_tokens])
+        final_meta["provenance_trust"] = {
+            "packet_trust_floor": packet_floor.value,
+            "minted_by": "read_path",
+            "downgrade_only": True,
+            "self_assertions_clamped": sum(
+                1 for tok in minted_tokens if tok.self_assertion_clamped
+            ),
+            "per_memory_tiers": {tok.memory_id: tok.trust_tier.value for tok in minted_tokens},
         }
         packet.retrieval_meta = final_meta
         return packet

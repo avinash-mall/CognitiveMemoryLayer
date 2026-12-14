@@ -22,6 +22,7 @@ __all__ = [
     "ConsolidationWorkerLeaseRegistry",
     "CycleLivenessRecord",
     "DelegationHandoffAudit",
+    "FetchProvenanceToken",
     "FreshnessConsolidationDecayer",
     "FreshnessDecayReport",
     "FreshnessScopedQualifier",
@@ -41,12 +42,15 @@ __all__ = [
     "LinkProvenanceChain",
     "QuarantinedLeaseWrite",
     "QuorumVoterEvidence",
+    "RecheckDemotionTracker",
     "ReleaseHoldSpec",
     "ScopedAggregateFact",
     "StageLink",
     "StaleGenerationReceipt",
     "StalenessReceipt",
     "SyntheticHoldSpec",
+    "TrustPropagationVerdict",
+    "TrustTier",
     "VerificationCandidate",
     "VerificationReceipt",
     "VerificationSchedulePlan",
@@ -54,9 +58,13 @@ __all__ = [
     "compute_episodic_budget_adjustment",
     "compute_independent_quorum",
     "compute_stage_payload_hash",
+    "downgrade_only_merge",
     "evaluate_aggregate_scope_match",
     "extract_causal_anchor",
     "extract_resume_tokens",
+    "mint_fetch_provenance",
+    "parse_trust_tier",
+    "validate_downgrade_only_propagation",
     "verify_compaction_aggregate_preservation",
 ]
 
@@ -325,5 +333,36 @@ def __getattr__(name: str):
             "IntentFenceReceipt": IntentFenceReceipt,
             "IntentScopedWriteEnvelope": IntentScopedWriteEnvelope,
             "IntentScopedWriteFence": IntentScopedWriteFence,
+        }[name]
+    if name in {
+        "FetchProvenanceToken",
+        "RecheckDemotionTracker",
+        "TrustPropagationVerdict",
+        "TrustTier",
+        "downgrade_only_merge",
+        "mint_fetch_provenance",
+        "parse_trust_tier",
+        "validate_downgrade_only_propagation",
+    }:
+        from .provenance_trust_floor import (
+            FetchProvenanceToken,
+            RecheckDemotionTracker,
+            TrustPropagationVerdict,
+            TrustTier,
+            downgrade_only_merge,
+            mint_fetch_provenance,
+            parse_trust_tier,
+            validate_downgrade_only_propagation,
+        )
+
+        return {
+            "FetchProvenanceToken": FetchProvenanceToken,
+            "RecheckDemotionTracker": RecheckDemotionTracker,
+            "TrustPropagationVerdict": TrustPropagationVerdict,
+            "TrustTier": TrustTier,
+            "downgrade_only_merge": downgrade_only_merge,
+            "mint_fetch_provenance": mint_fetch_provenance,
+            "parse_trust_tier": parse_trust_tier,
+            "validate_downgrade_only_propagation": validate_downgrade_only_propagation,
         }[name]
     raise AttributeError(name)

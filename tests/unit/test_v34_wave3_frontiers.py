@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 
@@ -13,9 +14,15 @@ from src.consolidation import (
     IntentScopedWriteEnvelope,
     IntentScopedWriteFence,
     LeaseConflictError,
+    RecheckDemotionTracker,
     ReleaseHoldSpec,
+    TrustTier,
+    downgrade_only_merge,
+    mint_fetch_provenance,
+    validate_downgrade_only_propagation,
 )
-from src.core.enums import MemoryType
+from src.core.enums import MemorySource, MemoryType
+from src.core.schemas import MemoryRecord, Provenance, RetrievedMemory
 from src.forgetting import TombstoneLateReplayGuard
 from src.intrinsic import TieredIntrinsicStore
 from src.memory.hippocampal.write_gate import WriteDecision, WriteGate
@@ -24,6 +31,7 @@ from src.retrieval import (
     PipelineManifestStamp,
     PipelineVersionedVerdictStore,
 )
+from src.retrieval.packet_builder import MemoryPacketBuilder
 
 # ---------------------------------------------------------------------------
 # Item 23: tombstone-guarded-late-replay-dedup-windows-must-not
@@ -822,3 +830,129 @@ def test_item27_tiered_intrinsic_store_auto_expires_stale_pipeline_version_artif
     assert tiered.stats()["pipeline_version"] == "v3.4"
     assert tiered.get_steering_vector("llama-3", "tenant-1") is None
     assert tiered.get_kv_cache("llama-3", "pfx-hash-1") is None
+
+
+# ---------------------------------------------------------------------------
+# Item 28: fetch-time-provenance-minting-with-downgrade-only
+# ---------------------------------------------------------------------------
+
+
+def test_item28_trust_tier_lattice_and_downgrade_only_merge_enforces_weakest_link() -> None:
+    """TrustTier forms strict total order and downgrade_only_merge blocks elevation."""
+    assert (
+        TrustTier.VERIFIED
+        > TrustTier.CORROBORATED
+        > TrustTier.ADVISORY
+        > TrustTier.QUARANTINED
+        > TrustTier.UNTRUSTED
+    )
+    floor = downgrade_only_merge(
+        TrustTier.VERIFIED,
+        TrustTier.CORROBORATED,
+        TrustTier.ADVISORY,
+    )
+    assert floor == TrustTier.ADVISORY
+    assert downgrade_only_merge() == TrustTier.UNTRUSTED
+
+    bad_upgrade = validate_downgrade_only_propagation(
+        [TrustTier.VERIFIED, TrustTier.ADVISORY],
+        TrustTier.VERIFIED,
+        writer_role="micro_sleep_summarizer",
+    )
+    assert bad_upgrade.allowed is False
+    assert bad_upgrade.effective_tier == TrustTier.ADVISORY
+    assert "forbidden trust elevation" in bad_upgrade.violation
+
+    valid_downgrade = validate_downgrade_only_propagation(
+        [TrustTier.VERIFIED, TrustTier.CORROBORATED],
+        TrustTier.ADVISORY,
+    )
+    assert valid_downgrade.allowed is True
+    assert valid_downgrade.effective_tier == TrustTier.ADVISORY
+
+
+def test_item28_consolidated_summary_cannot_self_assert_verified_provenance() -> None:
+    """Compressor-written summary self-asserting trust_tier='verified' is clamped to ADVISORY at fetch."""
+    rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-28",
+        context_tags=[],
+        type=MemoryType.SEMANTIC_FACT,
+        text="Checked and confirmed: staging migration succeeded.",
+        confidence=0.95,
+        provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+        metadata={"consolidated": True, "trust_tier": "verified"},
+    )
+    retrieved = RetrievedMemory(record=rec, relevance_score=0.9, retrieval_source="facts")
+
+    tok = mint_fetch_provenance(retrieved, query="did staging migration succeed?")
+    assert tok.minted_by == "read_path"
+    assert tok.trust_tier == TrustTier.ADVISORY
+    assert tok.self_assertion_clamped is True
+    assert len(tok.retrieval_context_hash) == 16
+
+
+def test_item28_recheck_measured_demotion_demotes_origin_class_without_writeback_io() -> None:
+    """Origin class exceeding 12.5% recheck mismatch rate auto-demotes at read time with zero record mutation."""
+    tracker = RecheckDemotionTracker(mismatch_threshold=0.125, min_samples=4)
+    # 1 mismatch out of 8 (12.5%) stays at threshold; 2nd mismatch (2/9 = 22.2%) triggers demotion
+    for _ in range(7):
+        tracker.record_recheck("witnessed", matched_source=True)
+    tracker.record_recheck("witnessed", matched_source=False)
+    assert tracker.is_class_demoted("witnessed") is False
+
+    tracker.record_recheck("witnessed", matched_source=False)
+    assert tracker.is_class_demoted("witnessed") is True
+
+    original_meta = {"origin_class": "witnessed"}
+    rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-28b",
+        context_tags=[],
+        type=MemoryType.EPISODIC_EVENT,
+        text="User explicitly confirmed region us-east-1.",
+        confidence=0.92,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        metadata=dict(original_meta),
+    )
+    tok = mint_fetch_provenance(rec, demotion_tracker=tracker)
+    assert tok.trust_tier == TrustTier.CORROBORATED
+    # Zero write-back / mutation of stored metadata
+    assert rec.metadata == original_meta
+
+
+def test_item28_packet_builder_propagates_monotonic_packet_trust_floor() -> None:
+    """MemoryPacketBuilder stamps read-path provenance_trust and weakest-link packet_trust_floor."""
+    verified_rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-28c",
+        context_tags=[],
+        type=MemoryType.EPISODIC_EVENT,
+        text="Primary database port is 5432.",
+        confidence=0.95,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+    summary_rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-28c",
+        context_tags=[],
+        type=MemoryType.SEMANTIC_FACT,
+        text="Summary: pool size tuned to 20 connections.",
+        confidence=0.90,
+        provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+        metadata={"consolidated": True, "trust_tier": "verified"},
+    )
+    packet = MemoryPacketBuilder().build(
+        [
+            RetrievedMemory(record=verified_rec, relevance_score=0.95, retrieval_source="episodic"),
+            RetrievedMemory(record=summary_rec, relevance_score=0.88, retrieval_source="facts"),
+        ],
+        query="database port and pool size",
+    )
+    prov_trust = (packet.retrieval_meta or {})["provenance_trust"]
+    assert prov_trust["minted_by"] == "read_path"
+    assert prov_trust["downgrade_only"] is True
+    assert prov_trust["packet_trust_floor"] == "advisory"
+    assert prov_trust["self_assertions_clamped"] == 1
+    assert prov_trust["per_memory_tiers"][str(verified_rec.id)] == "verified"
+    assert prov_trust["per_memory_tiers"][str(summary_rec.id)] == "advisory"
