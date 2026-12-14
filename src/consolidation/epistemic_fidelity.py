@@ -633,6 +633,11 @@ def evaluate_compaction_fidelity(
     transform_type: str = "consolidate",
     generation: int = 1,
     max_preservation_token_share: float = 0.25,
+    stage_name: str | None = None,
+    stage_version: str | None = None,
+    prior_stage_links: list[dict[str, Any]] | None = None,
+    author_agent: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate epistemic and deontic fidelity of a compacted/consolidated target text."""
     clean_sources = [s for s in source_texts if isinstance(s, str) and s]
@@ -1558,6 +1563,32 @@ def evaluate_compaction_fidelity(
         "generation": generation,
         "timestamp": datetime.now(UTC).isoformat(),
     }
+
+    if stage_name is not None or prior_stage_links is not None:
+        from .link_provenance import LinkProvenanceChain, StageLink, dominant_stage_modality
+
+        chain = LinkProvenanceChain.from_lineage_metadata({"stage_links": prior_stage_links or []})
+        if stage_name is not None:
+            chain.append_link(
+                StageLink(
+                    stage_name=str(stage_name).strip().lower(),
+                    stage_version=str(stage_version or "v1").strip(),
+                    input_hash=pre_hash,
+                    output_hash=span_hash,
+                    input_modality=dominant_stage_modality(clean_sources),
+                    output_modality=target_modality,
+                    author_agent=str(author_agent or "system").strip(),
+                    session_id=str(session_id or "").strip(),
+                    decision="compress" if transform_type == "compress" else "keep",
+                )
+            )
+        chain_meta = chain.to_lineage_metadata()
+        compaction_lineage["stage_links"] = chain_meta["stage_links"]
+        compaction_lineage["link_disagreements"] = chain_meta["link_disagreements"]
+        compaction_lineage["needs_reconsolidation"] = chain_meta["needs_reconsolidation"]
+        if chain_meta["confidence_discount"] > 0.0:
+            confidence_ceiling = chain.apply_confidence_discount(confidence_ceiling)
+            compaction_lineage["confidence_delta"] = round(confidence_ceiling - avg_src, 4)
 
     fidelity_watermark: dict[str, Any] = {
         "tier": transform_type,

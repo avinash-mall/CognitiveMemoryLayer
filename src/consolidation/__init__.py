@@ -1,6 +1,7 @@
 """Consolidation: episodic to neocortical migration and summarization."""
 
 __all__ = [
+    "CANONICAL_STAGE_ORDER",
     "BudgetedVerificationScheduler",
     "CausalAnchorRecord",
     "CausalAnchorStore",
@@ -12,11 +13,15 @@ __all__ = [
     "FreshnessConsolidationDecayer",
     "FreshnessDecayReport",
     "FreshnessScopedQualifier",
+    "LinkDisagreement",
+    "LinkProvenanceChain",
+    "StageLink",
     "StaleGenerationReceipt",
     "StalenessReceipt",
     "VerificationCandidate",
     "VerificationReceipt",
     "VerificationSchedulePlan",
+    "compute_stage_payload_hash",
     "extract_causal_anchor",
     "extract_resume_tokens",
 ]
@@ -106,5 +111,27 @@ def __getattr__(name: str):
             "ConsolidationRunLease": ConsolidationRunLease,
             "CycleLivenessRecord": CycleLivenessRecord,
             "StaleGenerationReceipt": StaleGenerationReceipt,
+        }[name]
+    if name in {
+        "CANONICAL_STAGE_ORDER",
+        "LinkDisagreement",
+        "LinkProvenanceChain",
+        "StageLink",
+        "compute_stage_payload_hash",
+    }:
+        from .link_provenance import (
+            CANONICAL_STAGE_ORDER,
+            LinkDisagreement,
+            LinkProvenanceChain,
+            StageLink,
+            compute_stage_payload_hash,
+        )
+
+        return {
+            "CANONICAL_STAGE_ORDER": CANONICAL_STAGE_ORDER,
+            "LinkDisagreement": LinkDisagreement,
+            "LinkProvenanceChain": LinkProvenanceChain,
+            "StageLink": StageLink,
+            "compute_stage_payload_hash": compute_stage_payload_hash,
         }[name]
     raise AttributeError(name)
