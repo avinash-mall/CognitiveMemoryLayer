@@ -50,6 +50,17 @@ from .span_verification import (
     EvidenceSpanStore,
     compute_span_hash,
 )
+from .topology_serializer import (
+    GraphEdge,
+    MultiHopQueryProbe,
+    TopologyAblationCell,
+    TopologyAblationReport,
+    TopologyCluster,
+    TopologyPreservingSerializer,
+    TopologySerializationResult,
+    evaluate_topology_2x2_ablation,
+    extract_graph_edges_from_items,
+)
 
 __all__ = [
     "DRIFT_MISSING_FROM_INDEX",
@@ -65,11 +76,13 @@ __all__ = [
     "CrossVersionRebaselineRecord",
     "EvidenceSpanBinding",
     "EvidenceSpanStore",
+    "GraphEdge",
     "IndexDriftAttestation",
     "IndexDriftAuditor",
     "IndexDriftFinding",
     "IndexProjectionEntry",
     "MemoryRetriever",
+    "MultiHopQueryProbe",
     "PerRouteRecallEvaluator",
     "PipelineManifestStamp",
     "PipelineVersionedVerdictStore",
@@ -83,6 +96,11 @@ __all__ = [
     "ShadowBudgetDiffReport",
     "ShadowRetrievalBudgetDiffer",
     "StoreRecordSnapshot",
+    "TopologyAblationCell",
+    "TopologyAblationReport",
+    "TopologyCluster",
+    "TopologyPreservingSerializer",
+    "TopologySerializationResult",
     "VerdictLookupOutcome",
     "VersionedVerdictEntry",
     "compute_query_family_hash",
@@ -90,4 +108,6 @@ __all__ = [
     "compute_retrieval_config_fingerprint",
     "compute_span_hash",
     "compute_topk_jaccard_and_rank_drift",
+    "evaluate_topology_2x2_ablation",
+    "extract_graph_edges_from_items",
 ]

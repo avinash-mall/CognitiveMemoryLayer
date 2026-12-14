@@ -20,7 +20,7 @@ from src.consolidation import (
 )
 from src.consolidation.epistemic_fidelity import evaluate_compaction_fidelity
 from src.core.enums import MemorySource, MemoryStatus, MemoryType
-from src.core.schemas import MemoryRecord, Provenance
+from src.core.schemas import MemoryRecord, Provenance, Relation, RetrievedMemory
 from src.forgetting import (
     CrossRuleVersionMismatchError,
     PrunePolicyFalsificationLedger,
@@ -34,6 +34,12 @@ from src.forgetting.executor import ForgettingExecutor
 from src.forgetting.scorer import RelevanceScorer, ScorerConfig
 from src.intrinsic import CandidateFeatureReceipt, SelectorReceiptLedger
 from src.memory.neocortical.schemas import FactCategory
+from src.retrieval import (
+    GraphEdge,
+    MultiHopQueryProbe,
+    TopologyPreservingSerializer,
+    evaluate_topology_2x2_ablation,
+)
 
 # ---------------------------------------------------------------------------
 # Item 34: prune-policy-falsification-ledger-access-frequency
@@ -1329,3 +1335,137 @@ def test_item40_verified_read_recency_ordering_and_ring_buffer_bounds() -> None:
     # Adding a 3rd receipt evicts oldest receipt (rec1) from max_receipts=2 ring buffer
     ledger.record_retrieval("t-vr", "g3", "q3", [{"entry_id": "m3"}], timestamp=t0)
     assert ledger.get_receipt(rec1.receipt_id) is None
+
+
+# ---------------------------------------------------------------------------
+# Item 41: topology-preserving-memory-serialization-cluster
+# ---------------------------------------------------------------------------
+
+
+def test_item41_connected_component_clustering_and_adjacency_block_serialization() -> None:
+    """Multi-hop subgraphs cluster into [Cluster -> Edge -> Target] blocks with hop histograms."""
+    edges_and_orphans = [
+        GraphEdge("DeployJob", "mutated", "ConfigMap"),
+        GraphEdge("AuthGateway", "calls", "TokenVault"),
+        GraphEdge("ConfigMap", "reloaded", "WorkerPool"),
+        GraphEdge("WorkerPool", "exhausted", "ConnLimit"),
+    ]
+    orphan_rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="t-topo",
+        type=MemoryType.EPISODIC_EVENT,
+        text="Unconnected operator note about office maintenance.",
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+
+    ser = TopologyPreservingSerializer(min_edges_for_graph_shape=2)
+    res = ser.serialize([*edges_and_orphans, orphan_rec])
+    assert res.is_graph_shaped is True
+    assert len(res.clusters) == 2
+    assert res.clusters[0].cluster_id == "C1"
+    assert res.clusters[0].anchor_nodes == ("DeployJob",)
+    assert res.clusters[0].max_hop_depth == 3
+    assert res.hop_distance_histogram == {0: 2, 1: 2, 2: 1, 3: 1}
+    assert res.orphan_records == (str(orphan_rec.id),)
+    assert "[TopologyHeader clusters=2 edges=4" in res.serialized_text
+    assert "[C1 -> DeployJob --mutated--> ConfigMap]" in res.serialized_text
+    assert f"[Orphan {orphan_rec.id}]" in res.serialized_text
+
+
+def test_item41_2x2_length_matched_ablation_isolates_topology_gain() -> None:
+    """2x2 factorial ablation shows cluster_annotated beats flat_plain even at matched length."""
+    # Interleave 3 separate 3-hop causal chains so flat_list scatters hops far apart
+    interleaved: list[GraphEdge] = [
+        GraphEdge("AlphaRoot", "step1", "AlphaMid1"),
+        GraphEdge("BetaRoot", "step1", "BetaMid1"),
+        GraphEdge("GammaRoot", "step1", "GammaMid1"),
+        GraphEdge("DeltaNoise1", "obs", "DeltaNoise2"),
+        GraphEdge("AlphaMid1", "step2", "AlphaMid2"),
+        GraphEdge("BetaMid1", "step2", "BetaMid2"),
+        GraphEdge("GammaMid1", "step2", "GammaMid2"),
+        GraphEdge("EpsilonNoise1", "obs", "EpsilonNoise2"),
+        GraphEdge("AlphaMid2", "step3", "AlphaLeaf"),
+        GraphEdge("BetaMid2", "step3", "BetaLeaf"),
+        GraphEdge("GammaMid2", "step3", "GammaLeaf"),
+    ]
+    probes = [
+        MultiHopQueryProbe("q-alpha", ("AlphaRoot", "AlphaMid1", "AlphaMid2", "AlphaLeaf")),
+        MultiHopQueryProbe("q-beta", ("BetaRoot", "BetaMid1", "BetaMid2", "BetaLeaf")),
+        MultiHopQueryProbe("q-gamma", ("GammaRoot", "GammaMid1", "GammaMid2", "GammaLeaf")),
+    ]
+
+    report = evaluate_topology_2x2_ablation(interleaved, probes, match_character_length=True)
+    assert report.length_matched is True
+    assert set(report.cells.keys()) == {
+        "flat_plain",
+        "flat_annotated",
+        "cluster_plain",
+        "cluster_annotated",
+    }
+    # All 4 length-matched cells share identical character budget
+    lengths = {c.character_length for c in report.cells.values()}
+    assert len(lengths) == 1
+    assert (
+        report.cells["cluster_annotated"].mean_hop_span_distance
+        < report.cells["flat_plain"].mean_hop_span_distance
+    )
+    assert report.clustering_main_effect > 0.0
+    assert report.length_matched_topology_gain > 0.0
+
+
+def test_item41_cyclic_subgraph_hub_selection_and_non_graph_fallback() -> None:
+    """Cyclic subgraphs pick a deterministic hub anchor; < min_edges falls back to plain list."""
+    with pytest.raises(ValueError, match="min_edges_for_graph_shape"):
+        TopologyPreservingSerializer(min_edges_for_graph_shape=0)
+
+    ser = TopologyPreservingSerializer(min_edges_for_graph_shape=3)
+    with pytest.raises(ValueError, match="layout"):
+        ser.serialize([], layout="invalid_mode")
+
+    # Only 1 edge < min_edges_for_graph_shape=3 -> non-graph fallback
+    non_graph = ser.serialize([GraphEdge("N1", "rel", "N2")])
+    assert non_graph.is_graph_shaped is False
+    assert non_graph.clusters == ()
+
+    # Pure directed cycle A -> B -> C -> A (no in_degree == 0 node)
+    cycle_ser = TopologyPreservingSerializer(min_edges_for_graph_shape=2)
+    cyclic = cycle_ser.serialize(
+        [
+            GraphEdge("NodeA", "triggers", "NodeB"),
+            GraphEdge("NodeB", "triggers", "NodeC"),
+            GraphEdge("NodeC", "triggers", "NodeA"),
+        ]
+    )
+    assert cyclic.is_graph_shaped is True
+    assert len(cyclic.clusters) == 1
+    assert cyclic.clusters[0].anchor_nodes == ("NodeA",)
+
+
+def test_item41_retrieved_memory_relations_and_causal_anchor_metadata_integration() -> None:
+    """Serializer extracts edges from RetrievedMemory Relation triples and CausalAnchor metadata."""
+    rec1 = MemoryRecord(
+        id=uuid4(),
+        tenant_id="t-rm",
+        type=MemoryType.EPISODIC_EVENT,
+        text="Alice vetoed prod rollout.",
+        metadata={"initiator": "Alice", "action": "vetoed", "target": "ProdRollout"},
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+    rec2 = MemoryRecord(
+        id=uuid4(),
+        tenant_id="t-rm",
+        type=MemoryType.SEMANTIC_FACT,
+        text="ProdRollout depends on CanarySuite.",
+        relations=[Relation(subject="ProdRollout", predicate="depends_on", object="CanarySuite")],
+        provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+    )
+    rm1 = RetrievedMemory(record=rec1, relevance_score=0.92, retrieval_source="episodic")
+    rm2 = RetrievedMemory(record=rec2, relevance_score=0.88, retrieval_source="facts")
+
+    ser = TopologyPreservingSerializer()
+    out = ser.serialize([rm1, rm2])
+    assert out.is_graph_shaped is True
+    assert out.edge_count == 2
+    assert len(out.clusters) == 1
+    assert out.clusters[0].anchor_nodes == ("Alice",)
+    assert out.clusters[0].max_hop_depth == 2
