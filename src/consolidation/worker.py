@@ -50,6 +50,10 @@ class ConsolidationReport:
     details_recovered: int = 0
     #: Cross-episode associative links induced during Sharp-Wave Ripple (SWR) replay.
     swr_links_induced: int = 0
+    #: Unverified beliefs scheduled for budgeted verification during micro-sleep.
+    verification_scheduled: int = 0
+    #: Unverified beliefs deferred to backlog when cycle token/probe caps filled.
+    verification_deferred: int = 0
 
     @property
     def success(self) -> bool:
@@ -65,6 +69,7 @@ class ConsolidationWorker:
         neocortical_store: NeocorticalStore,
         llm_client: LLMClient | None,
         scheduler: ConsolidationScheduler | None = None,
+        verification_scheduler: object | None = None,
     ):
         self.episodic_store = episodic_store
         self.sampler = EpisodeSampler(episodic_store)
@@ -75,6 +80,7 @@ class ConsolidationWorker:
         self.llm = llm_client
 
         self.scheduler = scheduler or ConsolidationScheduler()
+        self.verification_scheduler = verification_scheduler
 
         self._running = False
         self._worker_task: asyncio.Task | None = None
@@ -253,6 +259,14 @@ class ConsolidationWorker:
             compress_episodes=False,
         )
         swr_links = await self._induce_swr_cross_episode_links(tenant_id, recurrent)
+        v_scheduled = 0
+        v_deferred = 0
+        if self.verification_scheduler is not None and hasattr(
+            self.verification_scheduler, "schedule_cycle"
+        ):
+            v_plan = self.verification_scheduler.schedule_cycle(episodes)
+            v_scheduled = len(v_plan.scheduled)
+            v_deferred = len(v_plan.deferred_backlog)
 
         completed = datetime.now(UTC)
         return ConsolidationReport(
@@ -266,6 +280,8 @@ class ConsolidationWorker:
             gists_extracted=len(gists),
             details_recovered=len(recovered),
             swr_links_induced=swr_links,
+            verification_scheduled=v_scheduled,
+            verification_deferred=v_deferred,
             migration=migration,
             elapsed_seconds=(completed - started).total_seconds(),
         )

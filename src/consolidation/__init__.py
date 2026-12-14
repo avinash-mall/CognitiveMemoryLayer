@@ -1,6 +1,7 @@
 """Consolidation: episodic to neocortical migration and summarization."""
 
 __all__ = [
+    "BudgetedVerificationScheduler",
     "CausalAnchorRecord",
     "CausalAnchorStore",
     "ConsolidationReport",
@@ -9,6 +10,9 @@ __all__ = [
     "FreshnessDecayReport",
     "FreshnessScopedQualifier",
     "StalenessReceipt",
+    "VerificationCandidate",
+    "VerificationReceipt",
+    "VerificationSchedulePlan",
     "extract_causal_anchor",
     "extract_resume_tokens",
 ]
@@ -60,5 +64,24 @@ def __getattr__(name: str):
             "CausalAnchorStore": CausalAnchorStore,
             "extract_causal_anchor": extract_causal_anchor,
             "extract_resume_tokens": extract_resume_tokens,
+        }[name]
+    if name in {
+        "BudgetedVerificationScheduler",
+        "VerificationCandidate",
+        "VerificationReceipt",
+        "VerificationSchedulePlan",
+    }:
+        from .verification_scheduler import (
+            BudgetedVerificationScheduler,
+            VerificationCandidate,
+            VerificationReceipt,
+            VerificationSchedulePlan,
+        )
+
+        return {
+            "BudgetedVerificationScheduler": BudgetedVerificationScheduler,
+            "VerificationCandidate": VerificationCandidate,
+            "VerificationReceipt": VerificationReceipt,
+            "VerificationSchedulePlan": VerificationSchedulePlan,
         }[name]
     raise AttributeError(name)

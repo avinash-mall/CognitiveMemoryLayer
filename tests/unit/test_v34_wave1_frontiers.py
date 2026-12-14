@@ -18,7 +18,9 @@ from src.consolidation.freshness_qualifiers import (
     FreshnessConsolidationDecayer,
     FreshnessScopedQualifier,
 )
+from src.consolidation.verification_scheduler import BudgetedVerificationScheduler
 from src.consolidation.windowed_consolidator import _is_pending_record
+from src.consolidation.worker import ConsolidationWorker
 from src.core.enums import MemorySource, MemoryType
 from src.core.schemas import MemoryRecord, Provenance, RetrievedMemory
 from src.forgetting.actions import ForgettingAction, ForgettingOperation
@@ -738,3 +740,164 @@ def test_item5_intrinsic_controller_attaches_manifest_and_discounts_diverged_con
     spec_fresh = controller.compute_spec(pkt_fresh, target_model="gpt-4o")
     assert "context_diverged_memory_ids" not in (spec_fresh.execution_manifest or {})
     assert spec_diverged.gate_strength < spec_fresh.gate_strength
+
+
+# ---------------------------------------------------------------------------
+# Item 6: budgeted-verification-scheduler-rank-unverified
+# ---------------------------------------------------------------------------
+
+
+def test_item6_scheduler_ranks_unverified_beliefs_by_impact_over_cost() -> None:
+    """`BudgetedVerificationScheduler` ignores verified records and ranks pending by `impact / cost`."""
+    scheduler = BudgetedVerificationScheduler(per_cycle_token_cap=1000, per_cycle_probe_cap=5)
+
+    cheap_constraint = _make_retrieved_memory(
+        "Pending safety gate hold on billing.",
+        metadata={
+            "epistemic_state": "pending",
+            "estimated_verification_cost": 50,
+            "retrieval_frequency": 12,
+            "gates_actions": True,
+        },
+    )
+    expensive_constraint = _make_retrieved_memory(
+        "Expensive full-cluster audit belief.",
+        metadata={
+            "epistemic_state": "unverified",
+            "estimated_verification_cost": 800,
+            "retrieval_frequency": 12,
+            "gates_actions": True,
+        },
+    )
+    already_verified = _make_retrieved_memory(
+        "Already verified fact.",
+        metadata={"epistemic_state": "verified", "estimated_verification_cost": 10},
+    )
+
+    plan = scheduler.schedule_cycle([expensive_constraint, already_verified, cheap_constraint])
+    assert len(plan.scheduled) == 2
+    assert plan.scheduled[0].belief_id == str(cheap_constraint.record.id)
+    assert plan.scheduled[1].belief_id == str(expensive_constraint.record.id)
+    assert plan.scheduled[0].priority_ratio > plan.scheduled[1].priority_ratio
+
+
+def test_item6_strict_token_and_probe_caps_emit_deferred_backlog_and_age_out_stale() -> None:
+    """Cycle token/probe caps strictly bound allocations and emit deferred backlog + aged expiry."""
+    now = datetime.now(UTC)
+    scheduler = BudgetedVerificationScheduler(
+        per_cycle_token_cap=200,
+        per_cycle_probe_cap=2,
+        max_unverified_age_hours=500.0,
+        expiry_priority_floor=0.005,
+    )
+
+    m1 = _make_retrieved_memory(
+        "Pending belief 1",
+        metadata={"epistemic_state": "pending", "estimated_verification_cost": 120},
+    )
+    m2 = _make_retrieved_memory(
+        "Pending belief 2",
+        metadata={"epistemic_state": "pending", "estimated_verification_cost": 120},
+    )
+    stale_low = _make_retrieved_memory(
+        "Ancient trivial rumor",
+        metadata={"epistemic_state": "unverified", "estimated_verification_cost": 600},
+    )
+    stale_low.record.importance = 0.05
+    stale_low.record.timestamp = now - timedelta(hours=900)
+
+    plan = scheduler.schedule_cycle([m1, m2, stale_low], now=now)
+    assert plan.tokens_allocated == 120
+    assert plan.tokens_allocated <= plan.token_budget
+    assert len(plan.scheduled) == 1
+    assert len(plan.deferred_backlog) == 1
+    assert plan.deferred_backlog[0]["reason"] == "token_budget_exhausted"
+    assert str(stale_low.record.id) in plan.aged_to_expiry_ids
+    assert stale_low.record.metadata["verification_aged_out"] is True
+
+
+def test_item6_reask_success_rate_split_by_answered_wrong_vs_unanswered_by_threshold() -> None:
+    """`metrics_report` splits `reask_success_rate` cleanly by `answered_wrong` vs `unanswered_by_threshold`."""
+    scheduler = BudgetedVerificationScheduler()
+    pending_mem = _make_retrieved_memory(
+        "Comment 881 verification status",
+        metadata={"epistemic_state": "pending"},
+    )
+
+    # 1 of 2 answered_wrong re-asks succeeds -> 0.5
+    scheduler.record_outcome(
+        "b-1",
+        outcome="answered_wrong",
+        prior_failure_mode="answered_wrong",
+        tokens_spent=80,
+    )
+    scheduler.record_outcome(
+        str(pending_mem.record.id),
+        outcome="verified",
+        prior_failure_mode="answered_wrong",
+        tokens_spent=90,
+        target_record=pending_mem,
+    )
+
+    # 3 of 4 unanswered_by_threshold re-asks succeed -> 0.75
+    for idx, out in enumerate(("verified", "verified", "verified", "unanswered_by_threshold")):
+        scheduler.record_outcome(
+            f"b-th-{idx}",
+            outcome=out,
+            prior_failure_mode="unanswered_by_threshold",
+            tokens_spent=60,
+        )
+
+    assert pending_mem.record.metadata["epistemic_state"] == "verified"
+    assert len(pending_mem.record.metadata["verification_receipts"]) == 1
+
+    metrics = scheduler.metrics_report()
+    by_mode = metrics["reask_success_rate"]["by_failure_mode"]
+    assert by_mode["answered_wrong"]["attempts"] == 2
+    assert by_mode["answered_wrong"]["reask_success_rate"] == pytest.approx(0.5)
+    assert by_mode["unanswered_by_threshold"]["attempts"] == 4
+    assert by_mode["unanswered_by_threshold"]["reask_success_rate"] == pytest.approx(0.75)
+
+
+@pytest.mark.asyncio
+async def test_item6_consolidation_worker_verification_scheduler_hook() -> None:
+    """`ConsolidationWorker.consolidate` invokes `verification_scheduler` during micro-sleep."""
+    scheduler = BudgetedVerificationScheduler(per_cycle_token_cap=150, per_cycle_probe_cap=5)
+    ep1 = _make_retrieved_memory(
+        "Pending claim A",
+        metadata={"epistemic_state": "pending", "estimated_verification_cost": 100},
+    ).record
+    ep2 = _make_retrieved_memory(
+        "Pending claim B",
+        metadata={"epistemic_state": "unverified", "estimated_verification_cost": 100},
+    ).record
+
+    episodic_store = MagicMock()
+    neocortical_store = MagicMock()
+    neocortical_store.facts = MagicMock()
+
+    worker = ConsolidationWorker(
+        episodic_store=episodic_store,
+        neocortical_store=neocortical_store,
+        llm_client=None,
+        verification_scheduler=scheduler,
+    )
+    worker.sampler = MagicMock()
+    worker.sampler.sample = AsyncMock(return_value=[ep1, ep2])
+    worker.clusterer = MagicMock()
+    worker.clusterer.cluster = MagicMock(return_value=[])
+    worker.extractor = MagicMock()
+    worker.extractor.extract_from_clusters = AsyncMock(return_value=[])
+    worker.extractor.recover_details = AsyncMock(return_value=[])
+    worker.aligner = MagicMock()
+    worker.aligner.align_batch = AsyncMock(return_value=[])
+    worker.migrator = MagicMock()
+    worker.migrator.semantic = MagicMock()
+    worker.migrator.semantic.store_relations_batch = None
+    from src.consolidation.migrator import MigrationResult
+
+    worker.migrator.migrate = AsyncMock(return_value=MigrationResult(0, 0, 0, 0, []))
+
+    report = await worker.consolidate("tenant-1", "user-1")
+    assert report.verification_scheduled == 1
+    assert report.verification_deferred == 1
