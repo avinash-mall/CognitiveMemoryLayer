@@ -8,6 +8,10 @@ from uuid import uuid4
 
 import pytest
 
+from src.consolidation import (
+    CorrectionEventSubstrate,
+    CorrectionEventType,
+)
 from src.core.enums import MemorySource, MemoryStatus, MemoryType
 from src.core.schemas import MemoryRecord, Provenance
 from src.forgetting import (
@@ -17,6 +21,7 @@ from src.forgetting import (
 )
 from src.forgetting.actions import ForgettingAction, ForgettingOperation
 from src.forgetting.executor import ForgettingExecutor
+from src.memory.neocortical.schemas import FactCategory
 
 # ---------------------------------------------------------------------------
 # Item 34: prune-policy-falsification-ledger-access-frequency
@@ -253,3 +258,201 @@ async def test_item34_forgetting_executor_integration_records_pruned_tombstones(
     assert len(hits) == 1
     assert hits[0].memory_id == str(mem_archive_id)
     assert hits[0].prune_score_snapshot == pytest.approx(0.16)
+
+
+# ---------------------------------------------------------------------------
+# Item 35: correction-event-substrate-persist-episodic
+# ---------------------------------------------------------------------------
+
+
+def test_item35_byte_identical_semantic_profile_rebuild_after_cache_wipe() -> None:
+    """Folding disposable SemanticFact preference profiles survives cache wipe byte-identically."""
+    t0 = datetime(2026, 7, 2, 10, 0, 0, tzinfo=UTC)
+    substrate = CorrectionEventSubstrate(half_life_seconds=86400.0 * 7)
+
+    substrate.append_event(
+        "tenant-pref",
+        "verbosity",
+        "concise_bullets",
+        event_type=CorrectionEventType.INTERRUPT.value,
+        scope="code_review",
+        observed_context_fingerprint="ctx:pr-diff-review",
+        token_position=140,
+        timestamp=t0,
+    )
+    substrate.append_event(
+        "tenant-pref",
+        "verbosity",
+        "concise_bullets",
+        event_type=CorrectionEventType.SKIPPED_SCAN.value,
+        scope="code_review",
+        observed_context_fingerprint="ctx:pr-diff-review-2",
+        token_position=95,
+        timestamp=t0 + timedelta(hours=4),
+    )
+    substrate.append_event(
+        "tenant-pref",
+        "verbosity",
+        "full_trace_with_logs",
+        event_type=CorrectionEventType.REREAD.value,
+        scope="incident_response",
+        observed_context_fingerprint="ctx:sev1-postmortem",
+        token_position=420,
+        timestamp=t0 + timedelta(hours=6),
+    )
+
+    assert substrate.verify_chain_integrity() is True
+    before_wipe = substrate.fold_profile("tenant-pref")
+    scoped_before = substrate.fold_profile("tenant-pref", scope="code_review")
+    assert substrate.cached_profile_count == 2
+    assert len(before_wipe.facts) == 2
+    assert len(scoped_before.facts) == 1
+    assert scoped_before.facts[0].category == FactCategory.PREFERENCE
+    assert scoped_before.facts[0].value == "concise_bullets"
+
+    # Wipe the disposable semantic cache completely and rebuild from scratch
+    evicted = substrate.wipe_disposable_cache()
+    assert evicted == 2
+    assert substrate.cached_profile_count == 0
+
+    after_wipe = substrate.fold_profile("tenant-pref")
+    scoped_after = substrate.fold_profile("tenant-pref", scope="code_review")
+
+    assert after_wipe.profile_bytes == before_wipe.profile_bytes
+    assert after_wipe.profile_digest == before_wipe.profile_digest
+    assert scoped_after.profile_bytes == scoped_before.profile_bytes
+    assert after_wipe.facts == before_wipe.facts
+
+
+def test_item35_revisions_recency_shift_and_retraction_boundaries() -> None:
+    """Preference shifts and retractions increment revisions without mutating episodic history."""
+    t0 = datetime(2026, 7, 1, 8, 0, 0, tzinfo=UTC)
+    substrate = CorrectionEventSubstrate(half_life_seconds=86400.0 * 2)
+
+    # Initial preference at day 0
+    substrate.append_event(
+        "tenant-rev",
+        "interrupt_cadence",
+        "ask_every_step",
+        event_type=CorrectionEventType.EXPLICIT_REPAIR.value,
+        scope="global",
+        timestamp=t0,
+    )
+    v1_profile = substrate.fold_profile("tenant-rev")
+    v1_fact = v1_profile.get_fact("user:preference:global:interrupt_cadence")
+    assert v1_fact is not None
+    assert v1_fact.value == "ask_every_step"
+    assert v1_fact.version == 1
+    assert v1_fact.supersedes_id is None
+
+    # 10 days later (5 half-lives), operator switches preference to autonomous_batch
+    substrate.append_event(
+        "tenant-rev",
+        "interrupt_cadence",
+        "autonomous_batch",
+        event_type=CorrectionEventType.ACCEPTED_UNCERTAINTY.value,
+        scope="global",
+        timestamp=t0 + timedelta(days=10),
+    )
+    v2_profile = substrate.fold_profile("tenant-rev")
+    v2_fact = v2_profile.get_fact("user:preference:global:interrupt_cadence")
+    assert v2_fact is not None
+    assert v2_fact.value == "autonomous_batch"
+    assert v2_fact.version == 2
+    assert v2_fact.supersedes_id == v1_fact.id
+
+    # Explicit retraction clears the derived conclusion while keeping all 3 episodes intact
+    substrate.append_event(
+        "tenant-rev",
+        "interrupt_cadence",
+        None,
+        event_type=CorrectionEventType.RETRACT.value,
+        scope="global",
+        timestamp=t0 + timedelta(days=11),
+    )
+    retracted_profile = substrate.fold_profile("tenant-rev")
+    assert retracted_profile.get_fact("user:preference:global:interrupt_cadence") is None
+    assert len(substrate.events("tenant-rev")) == 3
+
+
+def test_item35_watermark_staleness_eviction_and_historical_replay() -> None:
+    """Profiles carry watermark horizons, detect staleness, and support up_to_seq replay."""
+    t0 = datetime(2026, 7, 3, 12, 0, 0, tzinfo=UTC)
+    substrate = CorrectionEventSubstrate(max_watermark_lag=0)
+
+    substrate.append_event("t1", "format", "json", scope="api", timestamp=t0)
+    p1 = substrate.fold_profile("t1", scope="api")
+    assert p1.watermark_seq == 1
+    assert p1.is_stale(substrate.tenant_watermark("t1", scope="api")) is False
+
+    # Appending a new event advances the substrate watermark, rendering p1 stale
+    substrate.append_event(
+        "t1",
+        "format",
+        "yaml",
+        scope="api",
+        weight=2.0,
+        timestamp=t0 + timedelta(minutes=5),
+    )
+    current_wm = substrate.tenant_watermark("t1", scope="api")
+    assert current_wm == 2
+    assert p1.is_stale(current_wm) is True
+    assert p1.staleness_events_behind(current_wm) == 1
+
+    # Folding automatically evicts stale cache entry and rebuilds at watermark=2
+    p2 = substrate.fold_profile("t1", scope="api")
+    assert p2.watermark_seq == 2
+    assert p2.facts[0].value == "yaml"
+
+    # Historical fold up_to_seq=1 reproduces p1 byte-for-byte without clobbering cache
+    replay_p1 = substrate.fold_profile("t1", scope="api", up_to_seq=1)
+    assert replay_p1.profile_bytes == p1.profile_bytes
+
+
+def test_item35_episodic_memory_record_repair_ingestion_and_validation() -> None:
+    """Episodic MemoryRecord with write_intent='repair' projects onto CorrectionEventSubstrate."""
+    with pytest.raises(ValueError, match="half_life_seconds"):
+        CorrectionEventSubstrate(half_life_seconds=0.0)
+
+    substrate = CorrectionEventSubstrate()
+    with pytest.raises(ValueError, match="non-empty"):
+        substrate.append_event("", "verbosity", "short")
+    with pytest.raises(ValueError, match="weight"):
+        substrate.append_event("t1", "verbosity", "short", weight=0.0)
+
+    non_repair = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-ep",
+        type=MemoryType.EPISODIC_EVENT,
+        text="Routine status update",
+        metadata={"write_intent": "normal"},
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+    assert substrate.ingest_memory_record_episode(non_repair) is None
+
+    repair_rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="tenant-ep",
+        namespace="ops",
+        key="summary_density",
+        type=MemoryType.EPISODIC_EVENT,
+        text="terse_table",
+        confidence=0.9,
+        metadata={
+            "write_intent": "repair",
+            "preference_correction": {
+                "preference_key": "summary_density",
+                "preferred_value": "terse_table",
+                "event_type": "interrupt",
+                "token_position": 64,
+            },
+        },
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+    ev = substrate.ingest_memory_record_episode(repair_rec)
+    assert ev is not None
+    assert ev.scope == "ops"
+    assert ev.event_type == "interrupt"
+    folded = substrate.fold_profile("tenant-ep", scope="ops")
+    assert len(folded.facts) == 1
+    assert folded.facts[0].value == "terse_table"

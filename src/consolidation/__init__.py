@@ -23,8 +23,11 @@ __all__ = [
     "ConsolidationRunLease",
     "ConsolidationWorker",
     "ConsolidationWorkerLeaseRegistry",
+    "CorrectionEventSubstrate",
+    "CorrectionEventType",
     "CycleLivenessRecord",
     "DelegationHandoffAudit",
+    "DisposablePreferenceProfile",
     "FetchProvenanceToken",
     "FreshnessConsolidationDecayer",
     "FreshnessDecayReport",
@@ -43,6 +46,7 @@ __all__ = [
     "LeaseWriteReceipt",
     "LinkDisagreement",
     "LinkProvenanceChain",
+    "PreferenceCorrectionEvent",
     "QuarantinedLeaseWrite",
     "QuarantinedPairBatch",
     "QuorumVoterEvidence",
@@ -403,5 +407,24 @@ def __getattr__(name: str):
             "compute_rolling_sha256_digest": compute_rolling_sha256_digest,
             "compute_source_ids_checksum": compute_source_ids_checksum,
             "validate_atomic_digest_pair": validate_atomic_digest_pair,
+        }[name]
+    if name in {
+        "CorrectionEventSubstrate",
+        "CorrectionEventType",
+        "DisposablePreferenceProfile",
+        "PreferenceCorrectionEvent",
+    }:
+        from .correction_substrate import (
+            CorrectionEventSubstrate,
+            CorrectionEventType,
+            DisposablePreferenceProfile,
+            PreferenceCorrectionEvent,
+        )
+
+        return {
+            "CorrectionEventSubstrate": CorrectionEventSubstrate,
+            "CorrectionEventType": CorrectionEventType,
+            "DisposablePreferenceProfile": DisposablePreferenceProfile,
+            "PreferenceCorrectionEvent": PreferenceCorrectionEvent,
         }[name]
     raise AttributeError(name)
