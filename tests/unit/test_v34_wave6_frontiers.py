@@ -17,6 +17,9 @@ from src.consolidation import (
     CONDITION_UNKNOWN,
     CONDITION_VERIFIED_ABSENT,
     CONDITION_VERIFIED_PRESENT,
+    DERIVED_STATE_RESOLVED,
+    DERIVED_STATE_STILL_BLOCKS,
+    DERIVED_STATE_UNATTESTED_STALE,
     DRIFT_OPPOSITE_COUNTING,
     DRIFT_PAIRWISE_CONTRADICTION,
     DRIFT_TRANSITIVE_CYCLE,
@@ -31,8 +34,11 @@ from src.consolidation import (
     OP_IN,
     TAG_READ_NOT_USED,
     TAG_USED,
+    VERDICT_RESOLVED,
+    VERDICT_STILL_BLOCKS,
     CitedSourceClaim,
     CompactedLogSeekTable,
+    ConditionAttestationChain,
     ConditionCarryingGuard,
     ContextBankRotAuditor,
     CounterfactualTargetScope,
@@ -1173,3 +1179,121 @@ def test_64_strike_test_lexical_fallback_without_explicit_cited_ids() -> None:
     report = auditor.strike_audit(claims=claims, sentences=sentences)
     assert report.used_claim_ids == ("c1",)
     assert report.read_not_used_claim_ids == ("c2",)
+
+
+# ---------------------------------------------------------------------------
+# Item 65: grounded-condition-re-attestation-chains-re-check
+# ---------------------------------------------------------------------------
+
+
+def test_65_attestation_chain_appends_observations_without_in_place_mutation() -> None:
+    t0 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+    chain = ConditionAttestationChain(default_ttl_seconds=1800.0)
+    first = chain.register_condition(
+        condition_id="db-lock-42",
+        description="Migration lock blocks write-back",
+        initial_verdict=VERDICT_STILL_BLOCKS,
+        witness_ref="pg_locks_probe_1",
+        attested_at=t0,
+    )
+    second = chain.append_attestation(
+        "db-lock-42",
+        verdict=VERDICT_RESOLVED,
+        witness_ref="pg_locks_probe_2",
+        attested_at=t0 + timedelta(minutes=15),
+    )
+
+    history = chain.get_chain("db-lock-42")
+    assert len(history) == 2
+    assert history[0] == first
+    assert history[0].verdict == VERDICT_STILL_BLOCKS
+    assert history[1] == second
+
+    folded = chain.read_folded_state("db-lock-42", as_of=t0 + timedelta(minutes=20))
+    assert folded.derived_state == DERIVED_STATE_RESOLVED
+    assert folded.is_stale is False
+    assert folded.unattested_since is None
+    assert folded.attestation_count == 2
+
+
+def test_65_attestation_chain_surfaces_unattested_since_when_ttl_lapses() -> None:
+    t0 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+    chain = ConditionAttestationChain(default_ttl_seconds=600.0)
+    chain.register_condition(
+        condition_id="rate-limit-gate",
+        description="Upstream API throttled",
+        initial_verdict=VERDICT_STILL_BLOCKS,
+        witness_ref="probe-1",
+        attested_at=t0,
+    )
+
+    fresh = chain.read_folded_state("rate-limit-gate", as_of=t0 + timedelta(minutes=5))
+    assert fresh.derived_state == DERIVED_STATE_STILL_BLOCKS
+    assert fresh.is_stale is False
+
+    stale = chain.read_folded_state("rate-limit-gate", as_of=t0 + timedelta(minutes=25))
+    assert stale.derived_state == DERIVED_STATE_UNATTESTED_STALE
+    assert stale.is_stale is True
+    assert stale.unattested_since == t0
+    assert "unattested since" in stale.staleness_message
+    assert chain.list_due_for_recheck(as_of=t0 + timedelta(minutes=25)) == ("rate-limit-gate",)
+
+
+def test_65_recheck_condition_invokes_callable_and_appends_new_verdict() -> None:
+    t0 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+    chain = ConditionAttestationChain(default_ttl_seconds=300.0)
+    chain.register_condition(
+        condition_id="queue-backpressure",
+        description="Queue depth > 1000",
+        initial_verdict=VERDICT_STILL_BLOCKS,
+        witness_ref="metrics-t0",
+        attested_at=t0,
+    )
+
+    # First recheck still blocks
+    chain.recheck_condition(
+        "queue-backpressure",
+        recheck_fn=lambda: True,
+        witness_ref="metrics-t1",
+        at=t0 + timedelta(minutes=6),
+    )
+    mid = chain.read_folded_state("queue-backpressure", as_of=t0 + timedelta(minutes=7))
+    assert mid.derived_state == DERIVED_STATE_STILL_BLOCKS
+    assert mid.attestation_count == 2
+
+    # Second recheck resolves
+    chain.recheck_condition(
+        "queue-backpressure",
+        recheck_fn=lambda: False,
+        witness_ref="metrics-t2",
+        at=t0 + timedelta(minutes=12),
+    )
+    final = chain.read_folded_state("queue-backpressure", as_of=t0 + timedelta(minutes=13))
+    assert final.derived_state == DERIVED_STATE_RESOLVED
+    assert final.attestation_count == 3
+
+
+def test_65_attestation_chain_rejects_invalid_verdict_and_backdated_append() -> None:
+    t0 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+    chain = ConditionAttestationChain()
+    chain.register_condition(
+        condition_id="cond-1",
+        description="test",
+        initial_verdict=VERDICT_STILL_BLOCKS,
+        witness_ref="w0",
+        attested_at=t0,
+    )
+    with pytest.raises(ValueError, match="Invalid verdict"):
+        chain.append_attestation(
+            "cond-1",
+            verdict="maybe_ok",
+            witness_ref="w1",
+            attested_at=t0 + timedelta(minutes=1),
+        )
+    with pytest.raises(ValueError, match="cannot precede"):
+        chain.append_attestation(
+            "cond-1",
+            verdict=VERDICT_RESOLVED,
+            witness_ref="w1",
+            attested_at=t0 - timedelta(minutes=1),
+        )
