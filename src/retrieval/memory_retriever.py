@@ -342,6 +342,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         working_memory: Any | None = None,
         dmn_store: Any | None = None,
         procedural_engine: Any | None = None,
+        recall_floor_monitor: Any | None = None,
     ):
         self.classifier = QueryClassifier(llm_client)
         self.planner = RetrievalPlanner()
@@ -352,6 +353,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
         self.working_memory = working_memory
         self.dmn_store = dmn_store
         self.procedural_engine = procedural_engine
+        self.recall_floor_monitor = recall_floor_monitor
         from .associative_adapter import AssociativeResidualAdapter
 
         self.associative_adapter = AssociativeResidualAdapter()
@@ -884,6 +886,9 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
 
             parallel_out = await asyncio.gather(*coros)
             raw_results: list[RetrievedMemory] = parallel_out[0]
+            initial_raw_results: list[RetrievedMemory] = (
+                list(raw_results) if self.recall_floor_monitor is not None else []
+            )
             facts_raw_count = sum(1 for r in raw_results if r.retrieval_source == "facts")
             vector_raw_count = sum(1 for r in raw_results if r.retrieval_source == "vector")
             prospective_raw_count = sum(
@@ -1694,6 +1699,24 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     )
 
             retrieval_meta["pathway_diagnostics"] = pathway_diagnostics
+            if self.recall_floor_monitor is not None:
+                matched_canary = self.recall_floor_monitor.match_canary_query(tenant_id, query)
+                if matched_canary is not None:
+                    raw_route_candidates = {
+                        "vector": [
+                            r for r in initial_raw_results if r.retrieval_source == "vector"
+                        ],
+                        "facts": [r for r in initial_raw_results if r.retrieval_source == "facts"],
+                        "bm25": list(bm25_hits),
+                        "ppr": list(ppr_hits),
+                    }
+                    canary_events = self.recall_floor_monitor.evaluate_probe(
+                        matched_canary,
+                        served_memories=reranked,
+                        raw_route_candidates=raw_route_candidates,
+                        pathway_diagnostics=pathway_diagnostics,
+                    )
+                    retrieval_meta["canary_probe"] = [ev.to_dict() for ev in canary_events]
             retrieval_meta["quarantine"] = {
                 "excluded_count": quarantined_count,
                 "include_pending": effective_include_pending,
