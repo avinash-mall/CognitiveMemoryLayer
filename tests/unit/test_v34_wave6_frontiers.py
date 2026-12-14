@@ -29,15 +29,21 @@ from src.consolidation import (
     LIFECYCLE_SETTLED_DECLINED,
     OP_EQ,
     OP_IN,
+    TAG_READ_NOT_USED,
+    TAG_USED,
+    CitedSourceClaim,
     CompactedLogSeekTable,
     ConditionCarryingGuard,
     ContextBankRotAuditor,
     CounterfactualTargetScope,
     EnvironmentalPredicate,
     OmissionLedger,
+    PendingActionDependency,
     PromotionPortabilityTester,
     RefillCalibrationTrial,
     SeekTableEntry,
+    StrikeTestAuditor,
+    SummarySentenceSupport,
     TailSLAConfig,
     TailWeightedRetentionTelemetry,
 )
@@ -1063,3 +1069,107 @@ def test_63_appraisal_discrepancy_times_expectancy_monotonicity() -> None:
     assert high_exp.discrepancy_expectancy_product > low_exp.discrepancy_expectancy_product
     assert high_exp.importance_prior > low_exp.importance_prior
     assert high_exp.arousal_prior > low_exp.arousal_prior
+
+
+# ---------------------------------------------------------------------------
+# Item 64: strike-test-provenance-tag-used-vs-read-claims-and
+# ---------------------------------------------------------------------------
+
+
+def test_64_strike_test_separates_used_vs_read_not_used_claims() -> None:
+    auditor = StrikeTestAuditor()
+    claims = [
+        CitedSourceClaim("c-used", "Database connection pool exhausted at 14:05 UTC."),
+        CitedSourceClaim("c-extra", "Developer team uses dark theme in IDE."),
+    ]
+    sentences = [
+        SummarySentenceSupport(
+            sentence_id="s1",
+            text="The outage happened because the database connection pool exhausted.",
+            cited_claim_ids=("c-used",),
+        )
+    ]
+    report = auditor.strike_audit(claims=claims, sentences=sentences)
+    assert report.used_claim_ids == ("c-used",)
+    assert report.read_not_used_claim_ids == ("c-extra",)
+    verdict_map = {v.claim_id: v for v in report.claim_verdicts}
+    assert verdict_map["c-used"].provenance_tag == TAG_USED
+    assert verdict_map["c-used"].broken_sentence_ids == ("s1",)
+    assert verdict_map["c-extra"].provenance_tag == TAG_READ_NOT_USED
+
+
+def test_64_strike_test_preserves_pending_action_dependency_invisible_in_summary() -> None:
+    auditor = StrikeTestAuditor()
+    claims = [
+        CitedSourceClaim("c-summary", "Latency spiked during deploy."),
+        CitedSourceClaim("c-action", "Rotate expired staging TLS cert before Friday."),
+    ]
+    sentences = [
+        SummarySentenceSupport(
+            "s1", "Latency spiked during deploy.", cited_claim_ids=("c-summary",)
+        )
+    ]
+    actions = [
+        PendingActionDependency(
+            action_id="act-rotate",
+            description="Rotate staging TLS certificate",
+            required_claim_ids=("c-action",),
+        )
+    ]
+    report = auditor.strike_audit(claims=claims, sentences=sentences, pending_actions=actions)
+    assert "c-action" in report.used_claim_ids
+    verdict_map = {v.claim_id: v for v in report.claim_verdicts}
+    assert verdict_map["c-action"].broken_action_ids == ("act-rotate",)
+
+
+def test_64_strike_test_emits_exclusion_ruled_out_and_framing_into_omission_ledger() -> None:
+    ledger = OmissionLedger()
+    auditor = StrikeTestAuditor()
+    claims = [
+        CitedSourceClaim(
+            claim_id="c-excl",
+            text="Legacy v1 telemetry was noisy.",
+            excluded_section="v1_metrics_appendix",
+            exclusion_reason="superseded_by_v2_collector",
+            retirement_condition="reopen if v1 collector restored",
+        ),
+        CitedSourceClaim(
+            claim_id="c-rival",
+            text="DNS TTL remained 60s across all regions.",
+            rival_explanation="DNS cache poisoning caused 502s",
+            disqualifying_evidence="Authoritative DNS logs show 0 NXDOMAIN or TTL drift",
+            retirement_condition="reopen if DNS resolver logs mutate",
+        ),
+        CitedSourceClaim(
+            claim_id="c-frame",
+            text="Organize incident timeline by blast radius phases.",
+            framing_absorbed_into="section_headings_and_chronology",
+        ),
+        CitedSourceClaim("c-noise", "Lunch menu had sandwiches."),
+    ]
+    report = auditor.strike_audit(claims=claims, omission_ledger=ledger)
+    assert set(report.used_claim_ids) == {"c-excl", "c-rival", "c-frame"}
+    assert report.read_not_used_claim_ids == ("c-noise",)
+    assert len(report.exclusion_records) == 1
+    assert report.exclusion_records[0].excluded_section == "v1_metrics_appendix"
+    assert len(report.ruled_out_records) == 1
+    assert "DNS cache poisoning" in report.ruled_out_records[0].rival_explanation
+    assert len(report.framing_records) == 1
+    assert report.framing_records[0].absorbed_into == "section_headings_and_chronology"
+    assert "strike-exclusion:c-excl" in ledger.entries
+    assert "strike-ruled-out:c-rival" in ledger.entries
+    assert "strike-unused:c-noise" in ledger.entries
+
+
+def test_64_strike_test_lexical_fallback_without_explicit_cited_ids() -> None:
+    auditor = StrikeTestAuditor(min_lexical_overlap=0.5)
+    claims = [
+        CitedSourceClaim("c1", "Redis cluster eviction triggered cache misses"),
+        CitedSourceClaim("c2", "Unrelated decorative comment about coffee"),
+    ]
+    sentences = [
+        SummarySentenceSupport("s1", "Redis cluster eviction triggered cache misses"),
+    ]
+    report = auditor.strike_audit(claims=claims, sentences=sentences)
+    assert report.used_claim_ids == ("c1",)
+    assert report.read_not_used_claim_ids == ("c2",)
