@@ -44,8 +44,19 @@ from src.forgetting import (
 )
 from src.intrinsic import (
     CORE_CONFIRM_DIMENSIONS,
+    READ_COMPAT_FALLBACK,
+    READ_DOWNGRADE_CONVERTED,
+    READ_NATIVE,
+    READ_QUARANTINED_INCOMPATIBLE,
+    WRITE_ALLOWED_DUAL_WRITE,
+    WRITE_BLOCKED_DOWNLEVEL,
+    WRITE_BLOCKED_ONE_WAY,
+    FormatVersionFence,
+    IncompatibleFormatWriteError,
     ReceiptTrustBoundary,
     ReceiptTrustBoundaryLedger,
+    TieredIntrinsicStore,
+    VersionedStateEnvelope,
     summarize_receipt_trust_boundaries,
 )
 from src.memory.neocortical.schemas import FactCategory, SemanticFact
@@ -1035,3 +1046,169 @@ async def test_item49_consolidation_migrator_protects_curated_fact_and_tags_exce
         assert "enabled" in str(f_after_3.value)
     finally:
         await store.close()
+
+
+# ---------------------------------------------------------------------------
+# Item 50: format-version-fencing-for-state-writes-so-the-first
+# ---------------------------------------------------------------------------
+
+
+def test_item50_blocks_one_way_v2_write_without_fallback_and_allows_dual_write() -> None:
+    """First v+1 write above rollback_floor_version is blocked unless dual-write or downgrade exists."""
+    fence = FormatVersionFence(
+        current_format_version=2,
+        rollback_floor_version=1,
+        writer_compat_epoch=2,
+    )
+
+    # Attempted v2-only write (min_readable_version=2 > rollback_floor=1) without fallback -> blocked!
+    blocked = fence.validate_and_wrap_write(
+        "session:state:1",
+        {"schema": "v2_graph_slots", "nodes": [1, 2, 3]},
+        format_version=2,
+        min_readable_version=2,
+    )
+    assert blocked.allowed is False
+    assert blocked.status == WRITE_BLOCKED_ONE_WAY
+    assert len(fence.conversion_needed_markers) == 1
+
+    # Dual-write with compat_fallback_payload lowers effective min_readable_version to 1
+    dual = fence.validate_and_wrap_write(
+        "session:state:1",
+        {"schema": "v2_graph_slots", "nodes": [1, 2, 3]},
+        format_version=2,
+        min_readable_version=2,
+        compat_fallback_payload={"schema": "v1_flat_slots", "items": ["1", "2", "3"]},
+    )
+    assert dual.allowed is True
+    assert dual.status == WRITE_ALLOWED_DUAL_WRITE
+    assert dual.envelope is not None
+    assert dual.envelope.format_version == 2
+    assert dual.envelope.min_readable_version == 1
+    assert dual.envelope.writer_compat_epoch == 2
+
+    # Native v2 reader gets v2 payload; rolled-back v1 reader gets v1 fallback payload
+    read_v2 = fence.read_envelope("session:state:1", reader_version=2)
+    assert read_v2.status == READ_NATIVE
+    assert read_v2.resolved_payload == {"schema": "v2_graph_slots", "nodes": [1, 2, 3]}
+
+    read_v1 = fence.read_envelope("session:state:1", reader_version=1)
+    assert read_v1.readable is True
+    assert read_v1.status == READ_COMPAT_FALLBACK
+    assert read_v1.used_compat_fallback is True
+    assert read_v1.resolved_payload == {"schema": "v1_flat_slots", "items": ["1", "2", "3"]}
+
+
+def test_item50_blocks_downlevel_stale_epoch_overwrites() -> None:
+    """Stale/down-level writers cannot overwrite state envelopes written at newer epoch or min_readable."""
+    fence = FormatVersionFence(
+        current_format_version=2,
+        rollback_floor_version=1,
+        writer_compat_epoch=2,
+    )
+    fence.advance_rollback_floor(2, new_current_format_version=2, bump_epoch=True)
+    assert fence.writer_compat_epoch == 3
+
+    ok = fence.validate_and_wrap_write(
+        "calib:proj:llama",
+        {"rank": 64},
+        format_version=2,
+        min_readable_version=2,
+    )
+    assert ok.allowed is True
+
+    # Stale v1 / epoch-1 writer lags during rollout and attempts to overwrite -> blocked
+    stale = fence.validate_and_wrap_write(
+        "calib:proj:llama",
+        {"rank": 32},
+        format_version=1,
+        min_readable_version=1,
+        writer_compat_epoch=1,
+    )
+    assert stale.allowed is False
+    assert stale.status == WRITE_BLOCKED_DOWNLEVEL
+
+    with pytest.raises(IncompatibleFormatWriteError) as exc_info:
+        fence.validate_and_wrap_write(
+            "calib:proj:llama",
+            {"rank": 32},
+            format_version=2,
+            min_readable_version=2,
+            writer_compat_epoch=2,
+            strict=True,
+        )
+    assert exc_info.value.verdict.status == WRITE_BLOCKED_DOWNLEVEL
+
+
+def test_item50_out_of_window_rollback_read_converts_or_quarantines_safely() -> None:
+    """Readers below min_readable_version quarantine out-of-window envelopes unless converter exists."""
+    fence = FormatVersionFence(
+        current_format_version=3, rollback_floor_version=3, writer_compat_epoch=4
+    )
+    env = VersionedStateEnvelope(
+        artifact_key="task:ckpt:99",
+        format_version=3,
+        min_readable_version=3,
+        writer_compat_epoch=4,
+        payload={"steps_v3": [{"id": "s1", "ok": True}]},
+    )
+
+    quarantined = fence.read_envelope(env.to_dict(), reader_version=2)
+    assert quarantined.readable is False
+    assert quarantined.status == READ_QUARANTINED_INCOMPATIBLE
+    assert quarantined.conversion_needed is True
+    assert "task:ckpt:99" in fence.quarantined_keys
+
+    # Registering a 3 -> 2 downgrade converter enables safe rollback read
+    fence.register_downgrade_converter(
+        3,
+        2,
+        lambda p: {"steps_v2": [item["id"] for item in p.get("steps_v3", [])]},
+    )
+    converted = fence.read_envelope(env.to_dict(), reader_version=2)
+    assert converted.readable is True
+    assert converted.status == READ_DOWNGRADE_CONVERTED
+    assert converted.used_converter is True
+    assert converted.resolved_payload == {"steps_v2": ["s1"]}
+
+
+def test_item50_tiered_intrinsic_store_stamps_and_fences_calibration_envelopes() -> None:
+    """TieredIntrinsicStore enforces FormatVersionFence on steering vector writes and rollback reads."""
+    fence = FormatVersionFence(
+        current_format_version=2,
+        rollback_floor_version=1,
+        writer_compat_epoch=2,
+    )
+    tiered = TieredIntrinsicStore(format_fence=fence)
+
+    # One-way v2 write without fallback raises IncompatibleFormatWriteError
+    with pytest.raises(IncompatibleFormatWriteError):
+        tiered.put_steering_vector(
+            "llama-3-8b",
+            "honesty",
+            {12: [0.5, -0.5]},
+            format_version=2,
+            min_readable_version=2,
+        )
+
+    # Dual-write with v1 compat_fallback_vectors stamps envelope and supports v1 rollback reads
+    env = tiered.put_steering_vector(
+        "llama-3-8b",
+        "honesty",
+        {12: [0.5, -0.5, 0.25]},
+        format_version=2,
+        min_readable_version=2,
+        compat_fallback_vectors={12: [0.5, -0.5]},
+    )
+    assert env.format_version == 2
+    assert env.min_readable_version == 1
+    assert env.writer_compat_epoch == 2
+    assert tiered.export_steering_envelope("llama-3-8b", "honesty") == env
+
+    assert tiered.get_steering_vector("llama-3-8b", "honesty", reader_format_version=2) == {
+        12: [0.5, -0.5, 0.25]
+    }
+    assert tiered.get_steering_vector("llama-3-8b", "honesty", reader_format_version=1) == {
+        12: [0.5, -0.5]
+    }
+    assert tiered.stats()["format_fence"]["tracked_envelopes"] == 1

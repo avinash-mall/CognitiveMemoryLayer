@@ -19,6 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from .activation_hooks import CrossSpaceProjector, HiddenToEmbeddingProjector
+from .format_version_fence import (
+    FormatReadOutcome,
+    FormatVersionFence,
+    VersionedStateEnvelope,
+)
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_\-]+")
 
@@ -80,12 +85,18 @@ class TieredIntrinsicStore:
         max_ram_bytes: int = 2 * 1024 * 1024 * 1024,
         cache_dir: str | Path | None = None,
         pipeline_version: str = "v3.4",
+        format_fence: FormatVersionFence | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.max_vram_bytes = max(0, int(max_vram_bytes))
         self.max_ram_bytes = max(0, int(max_ram_bytes))
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.pipeline_version = (pipeline_version or "v3.4").strip() or "v3.4"
+        self.format_fence = format_fence or FormatVersionFence(
+            current_format_version=1,
+            rollback_floor_version=1,
+            writer_compat_epoch=1,
+        )
 
         self._projectors: dict[str, CrossSpaceProjector] = {}
         self._reverse_projectors: dict[str, HiddenToEmbeddingProjector] = {}
@@ -186,12 +197,37 @@ class TieredIntrinsicStore:
         vector_by_layer: dict[int, list[float]],
         *,
         pipeline_version: str | None = None,
-    ) -> None:
-        """Store per-layer steering vectors in bounded CPU LRU cache stamped with pipeline_version."""
+        format_version: int | None = None,
+        min_readable_version: int | None = None,
+        writer_compat_epoch: int | None = None,
+        compat_fallback_vectors: dict[int, list[float]] | None = None,
+    ) -> VersionedStateEnvelope:
+        """Store per-layer steering vectors stamped with pipeline_version and FormatVersionFence."""
         cache_key = (model_id, key)
+        artifact_key = f"steering:{model_id}:{key}"
         copied = {int(k): list(v) for k, v in vector_by_layer.items()}
+        serialized_layers = {str(k): list(v) for k, v in copied.items()}
+        fb_payload = (
+            {
+                "pipeline_version": (pipeline_version or self.pipeline_version).strip()
+                or self.pipeline_version,
+                "vectors": {str(int(k)): list(v) for k, v in compat_fallback_vectors.items()},
+            }
+            if compat_fallback_vectors is not None
+            else None
+        )
         eff_ver = (pipeline_version or self.pipeline_version).strip() or self.pipeline_version
         with self._lock:
+            verdict = self.format_fence.validate_and_wrap_write(
+                artifact_key,
+                {"pipeline_version": eff_ver, "vectors": serialized_layers},
+                format_version=format_version,
+                min_readable_version=min_readable_version,
+                writer_compat_epoch=writer_compat_epoch,
+                compat_fallback_payload=fb_payload,
+                strict=True,
+            )
+            assert verdict.envelope is not None
             if cache_key in self._steering_vectors:
                 self._steering_vectors.pop(cache_key)
             self._steering_vectors[cache_key] = copied
@@ -199,6 +235,7 @@ class TieredIntrinsicStore:
             while len(self._steering_vectors) > self._max_steering_entries:
                 evicted_key, _ = self._steering_vectors.popitem(last=False)
                 self._steering_versions.pop(evicted_key, None)
+            return verdict.envelope
 
     def get_steering_vector(
         self,
@@ -206,9 +243,11 @@ class TieredIntrinsicStore:
         key: str,
         *,
         expected_pipeline_version: str | None = None,
+        reader_format_version: int | None = None,
     ) -> dict[int, list[float]] | None:
-        """Retrieve cached per-layer steering vectors, expiring entries from stale pipeline versions."""
+        """Retrieve cached per-layer steering vectors, enforcing pipeline & format compatibility."""
         cache_key = (model_id, key)
+        artifact_key = f"steering:{model_id}:{key}"
         req_ver = (
             expected_pipeline_version or self.pipeline_version
         ).strip() or self.pipeline_version
@@ -222,8 +261,38 @@ class TieredIntrinsicStore:
                 self._steering_versions.pop(cache_key, None)
                 self._evictions += 1
                 return None
+            if (
+                reader_format_version is not None
+                and self.format_fence.get_envelope(artifact_key) is not None
+            ):
+                outcome = self.format_fence.read_envelope(
+                    artifact_key, reader_version=reader_format_version
+                )
+                if not outcome.readable or outcome.resolved_payload is None:
+                    return None
+                raw_vecs = outcome.resolved_payload.get("vectors")
+                if isinstance(raw_vecs, dict):
+                    self._steering_vectors.move_to_end(cache_key)
+                    return {int(k): list(v) for k, v in raw_vecs.items()}
             self._steering_vectors.move_to_end(cache_key)
             return {k: list(v) for k, v in vec.items()}
+
+    def export_steering_envelope(self, model_id: str, key: str) -> VersionedStateEnvelope | None:
+        """Return the format-fenced ``VersionedStateEnvelope`` for a cached steering artifact."""
+        with self._lock:
+            return self.format_fence.get_envelope(f"steering:{model_id}:{key}")
+
+    def import_steering_envelope(
+        self,
+        envelope_or_dict: VersionedStateEnvelope | dict[str, Any],
+        *,
+        reader_format_version: int | None = None,
+    ) -> FormatReadOutcome:
+        """Validate and load a serialized steering state envelope under ``FormatVersionFence``."""
+        with self._lock:
+            return self.format_fence.read_envelope(
+                envelope_or_dict, reader_version=reader_format_version
+            )
 
     def upgrade_pipeline_version(self, new_pipeline_version: str) -> int:
         """Advance store pipeline_version and expire all stale-version calibration artifacts."""
@@ -338,6 +407,7 @@ class TieredIntrinsicStore:
                 "steering_vector_count": len(self._steering_vectors),
                 "registered_projector_models": sorted(self._projectors.keys()),
                 "registered_reverse_projector_models": sorted(self._reverse_projectors.keys()),
+                "format_fence": self.format_fence.stats(),
             }
 
 
