@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -22,9 +24,11 @@ from src.consolidation import (
     LIFECYCLE_AGING,
     LIFECYCLE_DEFERRED_NOT_NOW,
     LIFECYCLE_SETTLED_DECLINED,
+    CompactedLogSeekTable,
     ContextBankRotAuditor,
     OmissionLedger,
     RefillCalibrationTrial,
+    SeekTableEntry,
 )
 from src.intrinsic import (
     STRONG_OUT_OF_LOOP,
@@ -453,3 +457,113 @@ def test_58_placebo_controlled_refill_flip_rate_calibration() -> None:
             reason="r",
             retirement_condition="c",
         )
+
+
+# ---------------------------------------------------------------------------
+# Item 59: seek-table-for-compacted-run-logs-per-claim-evidence
+# ---------------------------------------------------------------------------
+
+
+def _write_sample_jsonl(path: Path) -> Path:
+    lines = [
+        {"seq": 1, "event": "start", "rows": 0},
+        {"seq": 2, "event": "batch_commit", "rows": 1200},
+        {"seq": 3, "event": "batch_commit", "rows": 800},
+        {"seq": 4, "event": "summary", "total_rows": 2000},
+    ]
+    path.write_text("\n".join(json.dumps(row) for row in lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_59_seek_table_indexes_and_resolves_jsonl_span_in_one_read(tmp_path: Path) -> None:
+    log_file = _write_sample_jsonl(tmp_path / "run.jsonl")
+    table = CompactedLogSeekTable()
+    entry = table.index_jsonl_span(
+        claim_id="claim-rows-2000",
+        log_path=log_file,
+        line_start=2,
+        line_end=3,
+        summary_text_span="wrote 2,000 rows",
+    )
+    assert entry.line_start == 2
+    assert entry.line_end == 3
+    assert entry.byte_offset > 0
+
+    resolved = table.resolve_claim_evidence("claim-rows-2000")
+    assert resolved.integrity_ok is True
+    assert resolved.reads_executed == 1
+    assert len(resolved.parsed_records) == 2
+    assert resolved.parsed_records[0]["rows"] == 1200
+    assert resolved.parsed_records[1]["rows"] == 800
+
+
+def test_59_seek_table_detects_sha256_tampering_and_truncation(tmp_path: Path) -> None:
+    log_file = _write_sample_jsonl(tmp_path / "run.jsonl")
+    table = CompactedLogSeekTable()
+    entry = table.index_jsonl_span(
+        claim_id="claim-commit",
+        log_path=log_file,
+        line_start=2,
+        line_end=2,
+    )
+
+    # Corrupt one byte inside the indexed span
+    raw = bytearray(log_file.read_bytes())
+    raw[entry.byte_offset + 1] = ord("X")
+    log_file.write_bytes(bytes(raw))
+
+    tampered = table.resolve_claim_evidence("claim-commit")
+    assert tampered.integrity_ok is False
+    assert tampered.error_reason == "sha256_mismatch"
+
+    # Truncate file before the indexed span ends
+    log_file.write_bytes(raw[: entry.byte_offset + 5])
+    truncated = table.resolve_claim_evidence("claim-commit")
+    assert truncated.integrity_ok is False
+    assert truncated.error_reason == "truncated_span"
+
+
+def test_59_seek_table_respects_byte_limit_and_missing_file(tmp_path: Path) -> None:
+    log_file = _write_sample_jsonl(tmp_path / "run.jsonl")
+    table = CompactedLogSeekTable()
+    entry = table.index_jsonl_span(
+        claim_id="claim-bounded",
+        log_path=log_file,
+        line_start=1,
+        line_end=4,
+    )
+    over_limit = table.resolve_claim_evidence("claim-bounded", max_bytes=10)
+    assert over_limit.integrity_ok is False
+    assert over_limit.error_reason == "byte_limit_exceeded"
+    assert over_limit.reads_executed == 0
+
+    log_file.unlink()
+    missing = table.resolve_claim_evidence("claim-bounded")
+    assert missing.integrity_ok is False
+    assert missing.error_reason == "log_file_not_found"
+
+    roundtrip = SeekTableEntry.from_dict(entry.to_dict())
+    assert roundtrip.span_sha256 == entry.span_sha256
+
+
+def test_59_seek_table_extends_claim_pointers_and_audits_coverage(tmp_path: Path) -> None:
+    log_file = _write_sample_jsonl(tmp_path / "run.jsonl")
+    table = CompactedLogSeekTable()
+    table.index_jsonl_span(
+        claim_id="c-hash-1",
+        log_path=log_file,
+        line_start=4,
+        line_end=4,
+    )
+    claim_pointers = [
+        {"claim_text": "wrote 2000 rows", "claim_hash": "c-hash-1", "provenance_class": "observed"},
+        {"claim_text": "unbacked claim", "claim_hash": "c-hash-2", "provenance_class": "inferred"},
+    ]
+    enriched = table.attach_to_claim_pointers(claim_pointers)
+    assert len(enriched[0]["seek_entries"]) == 1
+    assert enriched[1]["seek_entries"] == []
+
+    coverage = table.audit_claim_coverage(["c-hash-1", "c-hash-2"])
+    assert coverage.covered_claim_ids == ("c-hash-1",)
+    assert coverage.uncovered_claim_ids == ("c-hash-2",)
+    assert coverage.zero_pointer_rate == pytest.approx(0.5)

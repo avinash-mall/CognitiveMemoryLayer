@@ -51,6 +51,8 @@ __all__ = [
     "CausalAnchorRecord",
     "CausalAnchorStore",
     "ChainedLivenessEntry",
+    "ClaimPointerCoverageAudit",
+    "CompactedLogSeekTable",
     "CompactionAwareReleaseDrill",
     "CompactionCycleAudit",
     "CompactionDropAuditEntry",
@@ -131,6 +133,8 @@ __all__ = [
     "ReleaseHoldSpec",
     "ScopedAggregateFact",
     "ScopedEpisodicExceptionRecord",
+    "SeekResolutionResult",
+    "SeekTableEntry",
     "SourceNoveltyScore",
     "StageLink",
     "StaleGenerationReceipt",
@@ -861,5 +865,24 @@ def __getattr__(name: str):
             "PopulationConservationAudit": PopulationConservationAudit,
             "RefillCalibrationTrial": RefillCalibrationTrial,
             "RegenerationConsultationVerdict": RegenerationConsultationVerdict,
+        }[name]
+    if name in {
+        "ClaimPointerCoverageAudit",
+        "CompactedLogSeekTable",
+        "SeekResolutionResult",
+        "SeekTableEntry",
+    }:
+        from .compacted_log_seek_table import (
+            ClaimPointerCoverageAudit,
+            CompactedLogSeekTable,
+            SeekResolutionResult,
+            SeekTableEntry,
+        )
+
+        return {
+            "ClaimPointerCoverageAudit": ClaimPointerCoverageAudit,
+            "CompactedLogSeekTable": CompactedLogSeekTable,
+            "SeekResolutionResult": SeekResolutionResult,
+            "SeekTableEntry": SeekTableEntry,
         }[name]
     raise AttributeError(name)
