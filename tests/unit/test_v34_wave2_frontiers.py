@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import ast
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
 
+from cml import (
+    FAILURE_TAXONOMY_VERSION,
+    CMLError,
+    CMLTimeoutError,
+    FailureCodeRollup,
+    OpFailureCode,
+    RateLimitError,
+    ValidationError,
+    classify_failure_code,
+)
 from cml.storage.sqlite_neocortical import SQLiteFactStore
 from cml.storage.sqlite_store import SQLiteMemoryStore
 from src.consolidation import (
@@ -486,3 +498,101 @@ def test_item14_packet_builder_renders_scope_mismatch_marker_and_blocks_extrapol
     llm_ctx = builder.to_llm_context(packet, max_tokens=1500)
     assert "[scope-mismatch — cohort extrapolation blocked]" in llm_ctx
     assert any("aggregate_scope_mismatch" in w for w in packet.warnings)
+
+
+# ---------------------------------------------------------------------------
+# Item 15: machine-parsable-op-failure-codes-structured
+# ---------------------------------------------------------------------------
+
+
+def test_item15_failure_codes_pure_stdlib_import_boundary() -> None:
+    """failure_codes.py and exceptions.py must have ZERO server/src.* imports."""
+    forbidden_roots = {
+        "src",
+        "fastapi",
+        "asyncpg",
+        "pgvector",
+        "neo4j",
+        "redis",
+        "celery",
+        "sqlalchemy",
+    }
+    repo_root = Path(__file__).resolve().parents[2]
+    for rel_path in (
+        "packages/py-cml/src/cml/failure_codes.py",
+        "packages/py-cml/src/cml/exceptions.py",
+    ):
+        tree = ast.parse((repo_root / rel_path).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden_roots
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] not in forbidden_roots
+
+
+def test_item15_classify_failure_code_across_http_status_and_write_read_ops() -> None:
+    """classify_failure_code maps HTTP statuses, operation kinds, and commit-fence refusals."""
+    assert classify_failure_code(422, operation="write") == OpFailureCode.WRITE_SCHEMA_REJECTED
+    assert classify_failure_code(422, operation="read") == OpFailureCode.READ_SCHEMA_REJECTED
+    assert classify_failure_code(409, operation="write") == OpFailureCode.WRITE_CONFLICT_REJECTED
+    assert classify_failure_code(404, operation="read") == OpFailureCode.READ_NOT_FOUND
+    assert classify_failure_code(504, operation="write") == OpFailureCode.WRITE_VERIFY_TIMEOUT
+    assert classify_failure_code(504, operation="read") == OpFailureCode.READ_TIMEOUT
+
+    fence = InvalidationFence()
+    fence.bump_invalidation("t1", "fact:k")
+    _, receipt = fence.validate_write("t1", "fact:k", write_generation=0)
+    assert receipt is not None
+    fence_err = receipt.as_error()
+    assert classify_failure_code(fence_err, operation="write") == (
+        OpFailureCode.WRITE_COMMIT_FENCE_REFUSED
+    )
+    assert OpFailureCode.WRITE_COMMIT_FENCE_REFUSED.is_retryable is False
+
+
+def test_item15_cml_error_subclasses_expose_backward_compatible_diagnostics() -> None:
+    """CMLError and subclasses preserve str() while exposing failure_code and to_diagnostic_dict()."""
+    err = CMLError(
+        "Tombstone regrowth blocked",
+        status_code=409,
+        response_body={"reason": "tombstone_collision"},
+        request_id="req-77",
+        operation="write",
+    )
+    assert str(err).startswith("Tombstone regrowth blocked")
+    assert err.failure_code == OpFailureCode.WRITE_TOMBSTONE_COLLISION
+    assert err.failure_cluster == "tombstone_or_regrowth"
+    assert err.is_retryable is False
+
+    diag = err.to_diagnostic_dict()
+    assert diag["failure_code"] == "CML-WRITE-003"
+    assert diag["taxonomy_version"] == FAILURE_TAXONOMY_VERSION
+    assert diag["request_id"] == "req-77"
+
+    rl = RateLimitError("Too many requests", retry_after=15.0, status_code=429)
+    assert rl.failure_code == OpFailureCode.RATE_LIMITED
+    assert rl.is_retryable is True
+
+    ve = ValidationError("Empty content", operation="write")
+    assert ve.failure_code == OpFailureCode.WRITE_SCHEMA_REJECTED
+    assert ve.is_retryable is False
+
+    te = CMLTimeoutError("Read timed out", operation="read")
+    assert te.failure_code == OpFailureCode.READ_TIMEOUT
+    assert te.is_retryable is True
+
+
+def test_item15_failure_code_rollup_clusters_retry_storms_into_root_causes() -> None:
+    """FailureCodeRollup aggregates counts and flags high-retry terminal codes."""
+    rollup = FailureCodeRollup()
+    rollup.record({"status": "refused_by_invalidation_fence"}, operation="write", is_retry=False)
+    rollup.record({"status": "refused_by_invalidation_fence"}, operation="write", is_retry=True)
+    rollup.record({"status": "refused_by_invalidation_fence"}, operation="write", is_retry=True)
+    rollup.record(404, operation="read", is_retry=False)
+
+    summary = rollup.summary(retry_rate_threshold=0.5)
+    assert summary["by_code"]["CML-WRITE-004"]["total"] == 3
+    assert summary["by_code"]["CML-WRITE-004"]["retries"] == 2
+    assert "CML-WRITE-004" in summary["root_cause_candidates"]
+    assert "CML-READ-002" not in summary["root_cause_candidates"]

@@ -19,6 +19,12 @@ from cml.exceptions import (
     TimeoutError,
     ValidationError,
 )
+from cml.failure_codes import (
+    FAILURE_TAXONOMY_VERSION,
+    FailureCodeRollup,
+    OpFailureCode,
+    classify_failure_code,
+)
 from cml.integrations import AsyncCMLIntrinsicClient, CMLIntrinsicClient, CMLOpenAIHelper
 from cml.models import (
     FeedbackResponse,
@@ -54,6 +60,7 @@ from cml.models import (
 from cml.utils.logging import configure_logging
 
 __all__ = [
+    "FAILURE_TAXONOMY_VERSION",
     "AsyncCMLIntrinsicClient",
     "AsyncCognitiveMemoryLayer",
     "AsyncNamespacedClient",
@@ -69,6 +76,7 @@ __all__ = [
     "ConnectionError",
     "EmbeddedCognitiveMemoryLayer",
     "EmbeddedConfig",
+    "FailureCodeRollup",
     "FeedbackResponse",
     "ForgetResponse",
     "HealthResponse",
@@ -84,6 +92,7 @@ __all__ = [
     "MemoryType",
     "NamespacedClient",
     "NotFoundError",
+    "OpFailureCode",
     "OperationType",
     "RateLimitError",
     "ReadResponse",
@@ -105,5 +114,6 @@ __all__ = [
     "WriteBatchTurn",
     "WriteResponse",
     "__version__",
+    "classify_failure_code",
     "configure_logging",
 ]

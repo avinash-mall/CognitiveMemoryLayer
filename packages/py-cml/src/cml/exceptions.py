@@ -4,6 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from cml.failure_codes import (
+    FAILURE_TAXONOMY_VERSION,
+    FailureCodeRollup,
+    OpFailureCode,
+    classify_failure_code,
+)
+
 
 class CMLError(Exception):
     """Base exception for all CML errors.
@@ -24,6 +31,8 @@ class CMLError(Exception):
         response_body: dict[str, Any] | None = None,
         request_id: str | None = None,
         suggestion: str | None = None,
+        failure_code: OpFailureCode | str | None = None,
+        operation: str | None = None,
     ) -> None:
         full_message = message
         if suggestion:
@@ -36,6 +45,43 @@ class CMLError(Exception):
         self.response_body = response_body
         self.request_id = request_id
         self.suggestion = suggestion
+        self._failure_code = failure_code
+        self.operation = operation
+
+    @property
+    def failure_code(self) -> OpFailureCode:
+        """Structured machine-parsable `OpFailureCode` for this exception."""
+        return classify_failure_code(self, operation=self.operation)
+
+    @property
+    def failure_cluster(self) -> str:
+        """High-level diagnostic root-cause cluster."""
+        return self.failure_code.cluster
+
+    @property
+    def is_retryable(self) -> bool:
+        """True if transient backoff-and-retry is safe for this failure code."""
+        return self.failure_code.is_retryable
+
+    @property
+    def retry_advisory(self) -> str:
+        """Machine-readable retry guidance token."""
+        return self.failure_code.retry_advisory
+
+    def to_diagnostic_dict(self) -> dict[str, Any]:
+        """Structured diagnostic payload for crons, rollups, and telemetry logs."""
+        return {
+            "failure_code": self.failure_code.value,
+            "failure_name": self.failure_code.name,
+            "failure_cluster": self.failure_cluster,
+            "taxonomy_version": FAILURE_TAXONOMY_VERSION,
+            "is_retryable": self.is_retryable,
+            "retry_advisory": self.retry_advisory,
+            "status_code": self.status_code,
+            "operation": self.operation,
+            "request_id": self.request_id,
+            "message": self.message,
+        }
 
     def __repr__(self) -> str:
         return (
@@ -79,6 +125,8 @@ class RateLimitError(CMLError):
         response_body: dict[str, Any] | None = None,
         request_id: str | None = None,
         suggestion: str | None = None,
+        failure_code: OpFailureCode | str | None = None,
+        operation: str | None = None,
     ) -> None:
         super().__init__(
             message,
@@ -86,6 +134,8 @@ class RateLimitError(CMLError):
             response_body=response_body,
             request_id=request_id,
             suggestion=suggestion,
+            failure_code=failure_code,
+            operation=operation,
         )
         self.retry_after = retry_after
 
@@ -122,15 +172,19 @@ TimeoutError = CMLTimeoutError
 
 
 __all__ = [
+    "FAILURE_TAXONOMY_VERSION",
     "AuthenticationError",
     "AuthorizationError",
     "CMLConnectionError",
     "CMLError",
     "CMLTimeoutError",
     "ConnectionError",
+    "FailureCodeRollup",
     "NotFoundError",
+    "OpFailureCode",
     "RateLimitError",
     "ServerError",
     "TimeoutError",
     "ValidationError",
+    "classify_failure_code",
 ]
