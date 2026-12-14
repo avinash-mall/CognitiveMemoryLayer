@@ -462,6 +462,7 @@ class RealityMonitorVerdict:
     warnings: list[str] = field(default_factory=list)
     verification_status: str = "supported"
     mismatch_evidence: list[str] = field(default_factory=list)
+    unanchored_verified_ids: list[str] = field(default_factory=list)
 
 
 class CA1RealityMonitor:
@@ -470,7 +471,17 @@ class CA1RealityMonitor:
     @classmethod
     def inspect(cls, query: str, memories: list[Any]) -> RealityMonitorVerdict:
         """Compare query presuppositions against retrieved memories."""
+        from .span_verification import is_unanchored_verified_metadata
+
         verdict = RealityMonitorVerdict()
+        if memories:
+            for m in memories:
+                rec = getattr(m, "record", m)
+                meta = getattr(rec, "metadata", None)
+                if is_unanchored_verified_metadata(meta):
+                    verdict.unanchored_verified_ids.append(str(getattr(rec, "id", "")))
+            if len(verdict.unanchored_verified_ids) == len(memories):
+                verdict.verification_status = "unanchored_verified"
         if not query or not memories or len(query.strip()) < 12:
             return verdict
 
@@ -740,6 +751,8 @@ class CA1RealityMonitor:
             verdict.verification_status = "diagnostic_contradiction"
         elif verdict.unverified_presuppositions or verdict.has_mismatch:
             verdict.verification_status = "unverified_incomplete"
+        elif len(verdict.unanchored_verified_ids) == len(memories):
+            verdict.verification_status = "unanchored_verified"
         else:
             verdict.verification_status = "supported"
 

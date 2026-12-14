@@ -129,6 +129,10 @@ def get_serve_status_marker(mem: RetrievedMemory) -> str:
         mem
     ) == "echo":
         return "echo_verified"
+    from .span_verification import is_unanchored_verified_metadata
+
+    if is_unanchored_verified_metadata(meta):
+        return "unanchored_verified"
     if "commit_status" in meta:
         cs_state = evaluate_commit_status(meta)
         if cs_state in {"simulated_intent", "expired_intention"}:
@@ -1291,6 +1295,8 @@ class MemoryPacketBuilder:
             return " [reconstructed — verify source]"
         if marker == "echo_verified":
             return " [echo-verified — same-lineage witness]"
+        if marker == "unanchored_verified":
+            return " [unanchored-verified — missing evidence span]"
         if marker == "stale_verified":
             return " [stale-verified — pin expired]"
         if marker == "silence_inferred":

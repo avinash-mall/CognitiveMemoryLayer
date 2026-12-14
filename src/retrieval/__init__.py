@@ -9,13 +9,21 @@ from .recall_floors import (
     RecallFloorConfig,
     RouteRecallEvaluation,
 )
+from .span_verification import (
+    EvidenceSpanBinding,
+    EvidenceSpanStore,
+    compute_span_hash,
+)
 
 __all__ = [
     "CanaryEntity",
     "CanaryProbeEvent",
     "CanaryProbeMonitor",
+    "EvidenceSpanBinding",
+    "EvidenceSpanStore",
     "MemoryRetriever",
     "PerRouteRecallEvaluator",
     "RecallFloorConfig",
     "RouteRecallEvaluation",
+    "compute_span_hash",
 ]

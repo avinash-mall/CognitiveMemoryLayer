@@ -40,13 +40,23 @@ from src.memory.hippocampal.revision_pointers import (
 from src.memory.hippocampal.write_gate import WriteDecision, WriteGate
 from src.memory.working.models import ChunkType, SemanticChunk
 from src.retrieval.memory_retriever import MemoryRetriever
-from src.retrieval.packet_builder import MemoryPacketBuilder, get_serve_status_marker
+from src.retrieval.packet_builder import (
+    MemoryPacketBuilder,
+    extract_typed_constraints,
+    get_serve_status_marker,
+)
+from src.retrieval.reality_monitor import CA1RealityMonitor
 from src.retrieval.recall_floors import (
     CanaryProbeMonitor,
     PerRouteRecallEvaluator,
     RecallFloorConfig,
     classify_query_recall_band,
     normalize_route_name,
+)
+from src.retrieval.span_verification import (
+    EvidenceSpanBinding,
+    EvidenceSpanStore,
+    compute_span_hash,
 )
 from src.utils.embeddings import EmbeddingResult
 
@@ -999,3 +1009,112 @@ def test_item7_dual_surface_reachability_probe_flags_single_route_divergence() -
     bad = check_dual_surface_reachability("mem-2", {"vector": True, "bm25": False, "ppr": False})
     assert bad["status"] == "surface_divergent"
     assert bad["surface_divergent"] is True
+
+
+# ---------------------------------------------------------------------------
+# Item 8: evidence-span-bound-verification-records-verified
+# ---------------------------------------------------------------------------
+
+
+def test_item8_verified_promotion_requires_resolvable_source_ids_and_span_hash() -> None:
+    """`promote_to_verified` requires resolvable `source_ids` + `span_hash`, else demotes to `unanchored_verified`."""
+    store = EvidenceSpanStore()
+    backed = _make_retrieved_memory("Database failover RTO is 45 seconds.")
+    ok_res = store.promote_to_verified(
+        backed,
+        source_ids=["ep-rto-1"],
+        span_text="Failover drill completed with RTO = 45 seconds.",
+    )
+    assert ok_res["promoted"] is True
+    assert backed.record.metadata["epistemic_state"] == "verified"
+    assert backed.record.metadata["span_verification_status"] == "span_verified"
+    assert get_serve_status_marker(backed) == "verified_active"
+
+    # Promotion without resolvable evidence span is demoted to unanchored_verified
+    unbacked = _make_retrieved_memory("Unbacked green-check claim.")
+    bad_res = store.promote_to_verified(unbacked, source_ids=[], span_hash="missing")
+    assert bad_res["promoted"] is False
+    assert unbacked.record.metadata["epistemic_state"] == "unanchored_verified"
+    assert unbacked.record.metadata["advisory_only"] is True
+    assert str(unbacked.record.id) in store.reverify_queue
+
+
+def test_item8_recall_audit_demotes_stale_or_scalar_only_verified_claims() -> None:
+    """`audit_recall_candidates` demotes scalar-only `'verified'` flags and stale span hashes."""
+    store = EvidenceSpanStore()
+    fresh_claim = _make_retrieved_memory("Canary error budget is 0.1%.")
+    store.promote_to_verified(
+        fresh_claim,
+        source_ids=["ep-budget-1"],
+        span_text="Approved canary error budget: 0.1%.",
+    )
+
+    stale_claim = _make_retrieved_memory("Staging freeze lifts Friday.")
+    store.promote_to_verified(
+        stale_claim,
+        source_ids=["ep-freeze-2"],
+        span_text="Staging freeze lifts Friday at 17:00 UTC.",
+    )
+    # Underlying evidence span changes -> stored span_hash is now stale
+    store.register_span("ep-freeze-2", "Staging freeze extended indefinitely.")
+
+    scalar_only = _make_retrieved_memory(
+        "Legacy trust-once verified claim.",
+        metadata={"epistemic_state": "verified"},
+    )
+
+    demoted = store.audit_recall_candidates([fresh_claim, stale_claim, scalar_only])
+    demoted_ids = {d["claim_id"] for d in demoted}
+    assert str(fresh_claim.record.id) not in demoted_ids
+    assert str(stale_claim.record.id) in demoted_ids
+    assert str(scalar_only.record.id) in demoted_ids
+    assert get_serve_status_marker(fresh_claim) == "verified_active"
+    assert get_serve_status_marker(stale_claim) == "unanchored_verified"
+    assert get_serve_status_marker(scalar_only) == "unanchored_verified"
+
+
+def test_item8_compaction_fidelity_span_hash_interoperability() -> None:
+    """`EvidenceSpanBinding.from_metadata` binds seamlessly to `epistemic_fidelity` `span_hash`."""
+    fidelity = evaluate_compaction_fidelity(
+        ["Primary Redis cluster runs version 7.2."],
+        "Primary Redis cluster runs version 7.2.",
+        source_ids=["ep-redis-1"],
+    )
+    meta = {
+        "epistemic_state": "verified",
+        "compaction_lineage": fidelity["compaction_lineage"],
+        "fidelity_watermark": fidelity["fidelity_watermark"],
+    }
+    binding = EvidenceSpanBinding.from_metadata(meta, claim_id="claim-redis")
+    assert binding is not None
+    assert binding.source_ids == ("ep-redis-1",)
+    assert binding.span_hash == compute_span_hash("Primary Redis cluster runs version 7.2.")
+
+
+def test_item8_packet_builder_and_reality_monitor_surface_unanchored_verified() -> None:
+    """Unanchored verified constraints render advisory markers and update `CA1RealityMonitor`."""
+    unanchored = _make_retrieved_memory(
+        "Never run compaction during peak checkout window.",
+        metadata={
+            "epistemic_state": "verified",
+            "require_span_bound_verification": True,
+        },
+    )
+    unanchored.record.type = MemoryType.CONSTRAINT
+
+    assert get_serve_status_marker(unanchored) == "unanchored_verified"
+
+    builder = MemoryPacketBuilder()
+    pkt = builder.build([unanchored], "Can we run compaction during peak checkout window?")
+    typed = extract_typed_constraints(pkt)
+    assert typed[0]["enforcement"] == "advisory"
+    assert typed[0]["serve_status_marker"] == "unanchored_verified"
+
+    ctx = builder.to_llm_context(pkt, max_tokens=1200)
+    assert "unanchored-verified" in ctx
+
+    verdict = CA1RealityMonitor.inspect(
+        "What is the never-run policy during peak checkout?", [unanchored]
+    )
+    assert verdict.verification_status == "unanchored_verified"
+    assert str(unanchored.record.id) in verdict.unanchored_verified_ids
