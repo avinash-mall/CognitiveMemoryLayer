@@ -14,6 +14,7 @@ from src.consolidation import (
     ContinuityFabricationAuditor,
     CorrectionEventSubstrate,
     CorrectionEventType,
+    ObligationClosureLedger,
     evaluate_caring_subject_fidelity,
     extract_caring_subject_anchors,
     resolve_summary_or_anchor_stub,
@@ -1469,3 +1470,215 @@ def test_item41_retrieved_memory_relations_and_causal_anchor_metadata_integratio
     assert len(out.clusters) == 1
     assert out.clusters[0].anchor_nodes == ("Alice",)
     assert out.clusters[0].max_hop_depth == 2
+
+
+# ---------------------------------------------------------------------------
+# Item 42: obligation-keyed-closure-receipts-and-recheck-debt
+# ---------------------------------------------------------------------------
+
+
+def test_item42_obligation_closure_blocks_heartbeat_reachability_and_random_closers() -> None:
+    """Only the obligated owner attesting expected_artifact_id closes an obligation."""
+    t0 = datetime(2026, 7, 14, 8, 0, 0, tzinfo=UTC)
+    ledger = ObligationClosureLedger(require_owner_match=True)
+
+    ledger.create_obligation(
+        "ob-audit-101",
+        tenant_id="tenant-ob",
+        item_id="mem-audit-101",
+        owner_id="auditor-worker-1",
+        expected_artifact_id="sha256:expected-report-digest",
+        verdict_class="audit",
+        created_at=t0,
+    )
+
+    # 1. Heartbeat / network liveness must NOT register as terminal completion
+    hb = ledger.close_obligation(
+        "ob-audit-101",
+        closer_id="auditor-worker-1",
+        attested_artifact_id="sha256:expected-report-digest",
+        method="heartbeat",
+        closed_at=t0 + timedelta(minutes=5),
+    )
+    assert hb.is_valid_closure is False
+    assert hb.flagged_reason == "reachability_as_completion"
+    assert ledger.get_obligation("ob-audit-101").status == "reachability_as_completion"  # type: ignore[union-attr]
+
+    # 2. Unauthorized bystander observer with right artifact is also rejected
+    bystander = ledger.close_obligation(
+        "ob-audit-101",
+        closer_id="random-observer",
+        attested_artifact_id="sha256:expected-report-digest",
+        method="artifact_verification",
+        closed_at=t0 + timedelta(minutes=6),
+    )
+    assert bystander.is_valid_closure is False
+    assert bystander.flagged_reason == "unauthorized_closer"
+
+    # 3. Obligated owner attesting the exact expected artifact closes the obligation
+    valid = ledger.close_obligation(
+        "ob-audit-101",
+        closer_id="auditor-worker-1",
+        attested_artifact_id="sha256:expected-report-digest",
+        method="artifact_verification",
+        closed_at=t0 + timedelta(minutes=10),
+    )
+    assert valid.is_valid_closure is True
+    assert ledger.get_obligation("ob-audit-101").status == "closed"  # type: ignore[union-attr]
+    assert len(ledger.close_receipts) == 3
+
+
+def test_item42_stale_verdict_files_recheck_debt_decays_confidence_and_clears() -> None:
+    """Aging past staleness_horizon files RecheckObligation dated at old verdict and decays recall."""
+    t0 = datetime(2026, 7, 1, 12, 0, 0, tzinfo=UTC)
+    ledger = ObligationClosureLedger(default_horizon_seconds=3600.0)
+
+    ledger.create_obligation(
+        "ob-ver-1",
+        tenant_id="tenant-ob",
+        item_id="fact-tls-pin",
+        owner_id="verifier-a",
+        expected_artifact_id="art-v1",
+        staleness_horizon_seconds=3600.0,
+        created_at=t0,
+    )
+    ledger.close_obligation(
+        "ob-ver-1",
+        closer_id="verifier-a",
+        attested_artifact_id="art-v1",
+        closed_at=t0,
+    )
+    assert (
+        ledger.compute_recall_confidence_multiplier("fact-tls-pin", now=t0 + timedelta(minutes=30))
+        == 1.0
+    )
+
+    # 2 hours later (2x horizon = 1 excess horizon), file recheck debt & decay confidence by 0.5**1
+    t_stale = t0 + timedelta(hours=2)
+    filed = ledger.scan_and_file_recheck_debt(now=t_stale)
+    assert len(filed) == 1
+    rc = filed[0]
+    assert rc.original_verdict_at == t0
+    assert rc.age_over_horizon_ratio == pytest.approx(2.0)
+    assert ledger.get_obligation("ob-ver-1").status == "recheck_due"  # type: ignore[union-attr]
+    assert ledger.compute_recall_confidence_multiplier(
+        "fact-tls-pin", now=t_stale
+    ) == pytest.approx(0.5)
+
+    # Clearing recheck debt re-stamps verdict and restores recall confidence to 1.0
+    t_clear = t0 + timedelta(hours=2, minutes=15)
+    cleared = ledger.clear_recheck_debt(
+        rc.recheck_id,
+        closer_id="verifier-a",
+        new_artifact_id="art-v2",
+        cleared_at=t_clear,
+    )
+    assert cleared.cleared is True
+    assert ledger.compute_recall_confidence_multiplier("fact-tls-pin", now=t_clear) == 1.0
+
+
+def test_item42_sweep_owner_retirement_reassignment_and_unowned_orphan_alerts() -> None:
+    """Retiring a sweep owner reassigns open obligations + rechecks or emits loud orphan alerts."""
+    t0 = datetime(2026, 7, 1, 9, 0, 0, tzinfo=UTC)
+    ledger = ObligationClosureLedger()
+
+    ledger.create_obligation(
+        "ob-open-1",
+        tenant_id="t1",
+        item_id="m1",
+        owner_id="sweep-legacy",
+        expected_artifact_id="art-1",
+        staleness_horizon_seconds=60.0,
+        created_at=t0,
+    )
+    ledger.create_obligation(
+        "ob-stale-2",
+        tenant_id="t1",
+        item_id="m2",
+        owner_id="sweep-legacy",
+        expected_artifact_id="art-2",
+        staleness_horizon_seconds=60.0,
+        created_at=t0,
+    )
+    ledger.close_obligation(
+        "ob-stale-2",
+        closer_id="sweep-legacy",
+        attested_artifact_id="art-2",
+        closed_at=t0,
+    )
+    rechecks = ledger.scan_and_file_recheck_debt(now=t0 + timedelta(minutes=5))
+    assert len(rechecks) == 1
+
+    # Retire sweep-legacy -> sweep-v2 re-homes both open obligation and open recheck debt
+    rep = ledger.retire_owner("sweep-legacy", successor_owner_id="sweep-v2")
+    assert rep.reassigned_obligation_keys == ("ob-open-1", "ob-stale-2")
+    assert rep.reassigned_recheck_ids == (rechecks[0].recheck_id,)
+    assert rep.orphaned_alert_keys == ()
+
+    # Successor sweep-v2 can now legitimately close ob-open-1 and clear the recheck debt
+    close_ok = ledger.close_obligation(
+        "ob-open-1",
+        closer_id="sweep-v2",
+        attested_artifact_id="art-1",
+        closed_at=t0 + timedelta(minutes=6),
+    )
+    assert close_ok.is_valid_closure is True
+    cleared = ledger.clear_recheck_debt(
+        rechecks[0].recheck_id,
+        closer_id="sweep-v2",
+        new_artifact_id="art-2b",
+        cleared_at=t0 + timedelta(minutes=6),
+    )
+    assert cleared.cleared is True
+
+    # Retiring an owner with NO successor triggers loud orphaned_alert_keys
+    ledger.create_obligation(
+        "ob-orphan-3",
+        tenant_id="t1",
+        item_id="m3",
+        owner_id="temp-worker",
+        expected_artifact_id="art-3",
+        created_at=t0,
+    )
+    orphan_rep = ledger.retire_owner("temp-worker", successor_owner_id=None)
+    assert orphan_rep.orphaned_alert_keys == ("ob-orphan-3",)
+    assert ledger.get_obligation("ob-orphan-3").status == "orphaned_unassigned"  # type: ignore[union-attr]
+
+
+def test_item42_validation_duplicate_keys_and_unclosed_confidence_penalty() -> None:
+    """Validation guards reject invalid horizons, duplicate obligation keys, and unauthorized clears."""
+    with pytest.raises(ValueError, match="default_horizon_seconds"):
+        ObligationClosureLedger(default_horizon_seconds=0.0)
+
+    t0 = datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC)
+    ledger = ObligationClosureLedger()
+    ledger.create_obligation(
+        "ob-dup",
+        tenant_id="t1",
+        item_id="m-unclosed",
+        owner_id="owner-1",
+        expected_artifact_id="art-x",
+        staleness_horizon_seconds=10.0,
+        created_at=t0,
+    )
+    with pytest.raises(ValueError, match="already exists"):
+        ledger.create_obligation(
+            "ob-dup",
+            tenant_id="t1",
+            item_id="m-unclosed",
+            owner_id="owner-1",
+            expected_artifact_id="art-x",
+        )
+    with pytest.raises(KeyError):
+        ledger.close_obligation("ob-nonexistent", closer_id="owner-1", attested_artifact_id="a")
+
+    # Unclosed obligation caps recall confidence multiplier at 0.5
+    assert ledger.compute_recall_confidence_multiplier("m-unclosed", now=t0) == pytest.approx(0.5)
+
+    # Close, let go stale, verify unauthorized recheck clear raises PermissionError
+    ledger.close_obligation(
+        "ob-dup", closer_id="owner-1", attested_artifact_id="art-x", closed_at=t0
+    )
+    rc = ledger.scan_and_file_recheck_debt(now=t0 + timedelta(seconds=30))[0]
+    with pytest.raises(PermissionError):
+        ledger.clear_recheck_debt(rc.recheck_id, closer_id="intruder", new_artifact_id="art-y")

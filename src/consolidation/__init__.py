@@ -53,6 +53,10 @@ __all__ = [
     "LeaseWriteReceipt",
     "LinkDisagreement",
     "LinkProvenanceChain",
+    "ObligationClosureLedger",
+    "ObligationClosureReceipt",
+    "ObligationRecord",
+    "OwnerRetirementReport",
     "PreferenceCorrectionEvent",
     "QuarantinedLeaseWrite",
     "QuarantinedPairBatch",
@@ -60,6 +64,7 @@ __all__ = [
     "RawDiscontinuitySeam",
     "RawEpisodeChainEntry",
     "RecheckDemotionTracker",
+    "RecheckObligation",
     "ReleaseHoldSpec",
     "ScopedAggregateFact",
     "StageLink",
@@ -492,5 +497,27 @@ def __getattr__(name: str):
             "extract_caring_subject_anchors": extract_caring_subject_anchors,
             "has_structured_caring_metadata": has_structured_caring_metadata,
             "resolve_summary_or_anchor_stub": resolve_summary_or_anchor_stub,
+        }[name]
+    if name in {
+        "ObligationClosureLedger",
+        "ObligationClosureReceipt",
+        "ObligationRecord",
+        "OwnerRetirementReport",
+        "RecheckObligation",
+    }:
+        from .obligation_closure import (
+            ObligationClosureLedger,
+            ObligationClosureReceipt,
+            ObligationRecord,
+            OwnerRetirementReport,
+            RecheckObligation,
+        )
+
+        return {
+            "ObligationClosureLedger": ObligationClosureLedger,
+            "ObligationClosureReceipt": ObligationClosureReceipt,
+            "ObligationRecord": ObligationRecord,
+            "OwnerRetirementReport": OwnerRetirementReport,
+            "RecheckObligation": RecheckObligation,
         }[name]
     raise AttributeError(name)
