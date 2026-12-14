@@ -45,6 +45,7 @@ from src.retrieval import (
     IndexProjectionEntry,
     PipelineManifestStamp,
     PipelineVersionedVerdictStore,
+    ShadowRetrievalBudgetDiffer,
 )
 from src.retrieval.packet_builder import MemoryPacketBuilder
 
@@ -1257,3 +1258,203 @@ def test_item30_packet_builder_evaluates_structured_falsifier_passively_at_recal
     assert served.metadata["falsifier_verdict"]["falsified"] is True
     assert any("Falsifier [falsified_overturned]" in q for q in packet.open_questions)
     assert (packet.retrieval_meta or {})["provenance_trust"]["packet_trust_floor"] == "advisory"
+
+
+# ---------------------------------------------------------------------------
+# Item 31: shadow-retrieval-diff-replace-retired-overflow
+# ---------------------------------------------------------------------------
+
+
+def test_item31_mandatory_constraints_survive_100pct_across_3000_1500_600_budgets() -> None:
+    """MemoryPacketBuilder preserves 100% of mandatory constraints across 3000/1500/600 token budgets."""
+    c1 = MemoryRecord(
+        id=uuid4(),
+        tenant_id="t31",
+        context_tags=[],
+        type=MemoryType.CONSTRAINT,
+        text="Do not bypass canary verification gates during production rollouts.",
+        confidence=0.98,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+    c2 = MemoryRecord(
+        id=uuid4(),
+        tenant_id="t31",
+        context_tags=[],
+        type=MemoryType.CONSTRAINT,
+        text="Never store plaintext customer payment tokens in debug logs.",
+        confidence=0.98,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+    facts = [
+        MemoryRecord(
+            id=uuid4(),
+            tenant_id="t31",
+            context_tags=[],
+            type=MemoryType.SEMANTIC_FACT,
+            text=f"Service topology shard-{idx:02d} routes traffic through regional envoy proxy-{idx:02d} with mTLS enabled.",
+            confidence=0.85,
+            provenance=Provenance(source=MemorySource.AGENT_INFERRED),
+        )
+        for idx in range(16)
+    ]
+    episodes = [
+        MemoryRecord(
+            id=uuid4(),
+            tenant_id="t31",
+            context_tags=[],
+            type=MemoryType.EPISODIC_EVENT,
+            text=(
+                f"Historical deployment log entry #{idx:02d}: operator verified dashboard metrics, "
+                f"checked latency histograms, and archived artifact bundle release-2026-{idx:02d}."
+            ),
+            confidence=0.80,
+            provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        )
+        for idx in range(16)
+    ]
+
+    retrieved = [
+        RetrievedMemory(record=c1, relevance_score=0.99, retrieval_source="constraints"),
+        RetrievedMemory(record=c2, relevance_score=0.98, retrieval_source="constraints"),
+        *[
+            RetrievedMemory(record=f, relevance_score=0.85 - i * 0.01, retrieval_source="facts")
+            for i, f in enumerate(facts)
+        ],
+        *[
+            RetrievedMemory(record=ep, relevance_score=0.80 - i * 0.01, retrieval_source="episodic")
+            for i, ep in enumerate(episodes)
+        ],
+    ]
+
+    differ = ShadowRetrievalBudgetDiffer(budgets=(3000, 1500, 600))
+    report = differ.run_budget_ablation(retrieved, query="production rollout rules and topology")
+
+    assert report.budgets_tested == (3000, 1500, 600)
+    assert report.mandatory_constraints_100pct_survived is True
+    for snap in report.tier_snapshots:
+        assert snap.constraint_survival_rate == 1.0
+        assert snap.dropped_mandatory_constraint_ids == ()
+    # Tight 600-token budget drops lower-priority episodes while keeping order stable
+    assert report.episode_drop_curve[600] > report.episode_drop_curve[3000]
+    assert report.rank_stability[3000] == 1.0
+    assert report.rank_stability[1500] == 1.0
+    assert report.rank_stability[600] == 1.0
+
+
+def test_item31_detects_constraint_drop_under_faulty_tail_truncating_renderer() -> None:
+    """Fault-injected renderer placing constraints last fails mandatory_constraints_100pct_survived."""
+    c_rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="t31-fault",
+        context_tags=[],
+        type=MemoryType.CONSTRAINT,
+        text="Never delete primary backup snapshots before 90-day retention.",
+        confidence=0.99,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+    filler_eps = [
+        MemoryRecord(
+            id=uuid4(),
+            tenant_id="t31-fault",
+            context_tags=[],
+            type=MemoryType.EPISODIC_EVENT,
+            text=f"Verbose operational narrative filler block {idx} " + ("alpha beta gamma " * 12),
+            confidence=0.8,
+            provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        )
+        for idx in range(12)
+    ]
+
+    def _broken_episodes_first_renderer(pkt, max_tokens: int) -> str:
+        lines = [e.record.text for e in pkt.recent_episodes] + [
+            c.record.text for c in pkt.constraints
+        ]
+        return "\n".join(lines)[: max_tokens * 4]
+
+    differ = ShadowRetrievalBudgetDiffer(
+        budgets=(3000, 600),
+        renderer=_broken_episodes_first_renderer,
+    )
+    retrieved = [
+        RetrievedMemory(record=c_rec, relevance_score=0.99, retrieval_source="constraints"),
+        *[
+            RetrievedMemory(record=e, relevance_score=0.75, retrieval_source="episodic")
+            for e in filler_eps
+        ],
+    ]
+    report = differ.run_budget_ablation(retrieved, query="snapshot retention")
+    assert report.mandatory_constraints_100pct_survived is False
+    assert str(c_rec.id) in report.dropped_load_bearing_ids
+    assert differ.summary_metrics()["alert_triggered"] is True
+
+
+def test_item31_answer_flip_detection_and_alert_threshold() -> None:
+    """Answer evaluator detects answer flip when a load-bearing detail drops at tight budget."""
+    lb_ep = MemoryRecord(
+        id=uuid4(),
+        tenant_id="t31-flip",
+        context_tags=[],
+        type=MemoryType.EPISODIC_EVENT,
+        text="CRITICAL_PORT_OVERRIDE_8443 enabled for dr-gateway.",
+        confidence=0.85,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        metadata={"load_bearing": True},
+    )
+    higher_eps = [
+        MemoryRecord(
+            id=uuid4(),
+            tenant_id="t31-flip",
+            context_tags=[],
+            type=MemoryType.EPISODIC_EVENT,
+            text=f"Routine gateway status report {idx}: " + ("healthy upstream node check " * 10),
+            confidence=0.85,
+            provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+        )
+        for idx in range(12)
+    ]
+    retrieved = [
+        *[
+            RetrievedMemory(record=e, relevance_score=0.92 - i * 0.01, retrieval_source="episodic")
+            for i, e in enumerate(higher_eps)
+        ],
+        RetrievedMemory(record=lb_ep, relevance_score=0.55, retrieval_source="episodic"),
+    ]
+
+    differ = ShadowRetrievalBudgetDiffer(budgets=(3000, 600), flip_rate_alert_threshold=0.15)
+    rep = differ.run_budget_ablation(
+        retrieved,
+        query="which port does dr-gateway use?",
+        answer_evaluator_fn=lambda ctx, _q: (
+            "8443" if "CRITICAL_PORT_OVERRIDE_8443" in ctx else "443"
+        ),
+    )
+    assert rep.answer_flip_detected is True
+    assert str(lb_ep.id) in rep.dropped_load_bearing_ids
+    metrics = differ.summary_metrics()
+    assert metrics["answer_flip_rate"] == 1.0
+    assert metrics["alert_triggered"] is True
+
+
+def test_item31_pressure_coverage_tracks_exercised_vs_unexercised_load_bearing_details() -> None:
+    """Pressure coverage reports unexercised pinned/load-bearing IDs until rotated through ablation."""
+    differ = ShadowRetrievalBudgetDiffer(budgets=(1500, 600))
+    c_rec = MemoryRecord(
+        id=uuid4(),
+        tenant_id="t31-cov",
+        context_tags=[],
+        type=MemoryType.CONSTRAINT,
+        text="Always sign release artifacts with cosign.",
+        confidence=0.95,
+        provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+    )
+    differ.register_load_bearing_ids([str(c_rec.id), "pinned-unseen-99"])
+
+    differ.run_budget_ablation(
+        [RetrievedMemory(record=c_rec, relevance_score=0.95, retrieval_source="constraints")],
+        query="release signing",
+    )
+    summary = differ.summary_metrics()
+    assert summary["registered_load_bearing_count"] == 2
+    assert summary["exercised_load_bearing_count"] == 1
+    assert summary["pressure_coverage_rate"] == 0.5
+    assert summary["unexercised_load_bearing_ids"] == ["pinned-unseen-99"]

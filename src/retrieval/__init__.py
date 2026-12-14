@@ -40,6 +40,11 @@ from .recall_receipt_drift import (
     compute_retrieval_config_fingerprint,
     compute_topk_jaccard_and_rank_drift,
 )
+from .shadow_budget_diff import (
+    BudgetTierSnapshot,
+    ShadowBudgetDiffReport,
+    ShadowRetrievalBudgetDiffer,
+)
 from .span_verification import (
     EvidenceSpanBinding,
     EvidenceSpanStore,
@@ -53,6 +58,7 @@ __all__ = [
     "STATE_INDEX_CONFIRMED",
     "STATE_INDEX_SUSPECT",
     "STATE_INDEX_UNVERIFIED",
+    "BudgetTierSnapshot",
     "CanaryEntity",
     "CanaryProbeEvent",
     "CanaryProbeMonitor",
@@ -74,6 +80,8 @@ __all__ = [
     "RecallReceipt",
     "RecallReceiptDriftLedger",
     "RouteRecallEvaluation",
+    "ShadowBudgetDiffReport",
+    "ShadowRetrievalBudgetDiffer",
     "StoreRecordSnapshot",
     "VerdictLookupOutcome",
     "VersionedVerdictEntry",
