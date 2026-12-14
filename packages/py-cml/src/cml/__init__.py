@@ -20,7 +20,6 @@ from cml.exceptions import (
     ValidationError,
 )
 from cml.failure_codes import (
-    FAILURE_TAXONOMY_VERSION,
     FailureCodeRollup,
     OpFailureCode,
     classify_failure_code,
@@ -59,8 +58,16 @@ from cml.models import (
 )
 from cml.utils.logging import configure_logging
 
+
+def __getattr__(name: str):
+    if name == "FAILURE_TAXONOMY_VERSION":
+        from cml.failure_codes import FAILURE_TAXONOMY_VERSION
+
+        return FAILURE_TAXONOMY_VERSION
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
-    "FAILURE_TAXONOMY_VERSION",
     "AsyncCMLIntrinsicClient",
     "AsyncCognitiveMemoryLayer",
     "AsyncNamespacedClient",
