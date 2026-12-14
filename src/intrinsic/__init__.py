@@ -64,6 +64,13 @@ from .premise_ledger import (
     PremiseResistanceEvent,
 )
 from .schemas import IntrinsicDepth, IntrinsicInjectionSpec
+from .selector_receipts import (
+    CandidateFeatureReceipt,
+    CreditAssignedTrainingRow,
+    RetrievalReceipt,
+    SelectorReceiptLedger,
+    SelectorUpdateReport,
+)
 from .tiered_store import TieredIntrinsicStore, get_tiered_intrinsic_store
 
 if TYPE_CHECKING:
@@ -89,7 +96,9 @@ __all__ = [
     "ActiveSteeringState",
     "AssumedUnverifiedPresumption",
     "BackendKind",
+    "CandidateFeatureReceipt",
     "ContrastiveSteeringExtractor",
+    "CreditAssignedTrainingRow",
     "CrossSpaceProjector",
     "DecisionPremiseNode",
     "DynamicLoRARouter",
@@ -121,6 +130,9 @@ __all__ = [
     "PremiseLedger",
     "PremisePredicateSpec",
     "PremiseResistanceEvent",
+    "RetrievalReceipt",
+    "SelectorReceiptLedger",
+    "SelectorUpdateReport",
     "SynapticKVEntry",
     "SynapticKVInjector",
     "SynapticKVManager",

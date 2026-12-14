@@ -32,6 +32,7 @@ from src.forgetting import (
 from src.forgetting.actions import ForgettingAction, ForgettingOperation
 from src.forgetting.executor import ForgettingExecutor
 from src.forgetting.scorer import RelevanceScorer, ScorerConfig
+from src.intrinsic import CandidateFeatureReceipt, SelectorReceiptLedger
 from src.memory.neocortical.schemas import FactCategory
 
 # ---------------------------------------------------------------------------
@@ -1111,3 +1112,220 @@ def test_item39_relevance_scorer_pins_low_score_items_inside_reuse_horizon() -> 
     pinned_score = horizon_scorer.score(low_rec)
     assert pinned_score.suggested_action == "keep"
     assert pinned_score.pinned_by_reuse_horizon is True
+
+
+# ---------------------------------------------------------------------------
+# Item 40: retrieval-receipts-for-learned-selector-heads
+# ---------------------------------------------------------------------------
+
+
+def test_item40_offline_outcome_join_credit_assignment_and_weight_promotion() -> None:
+    """Receipts join delayed goal rewards with credit assignment and promote learned weights."""
+    ledger = SelectorReceiptLedger(
+        initial_weights={"similarity": 0.40, "constraint_bonus": 0.05},
+        initial_bias=0.0,
+        rare_failure_coverage_floor=0.20,
+        min_rare_failure_rows=2,
+        min_training_rows=4,
+    )
+    v_init = ledger.selector_version
+
+    # Goal 1 (routine success): high constraint_bonus entry read & cited; high-sim distractor unread
+    r1 = ledger.record_retrieval(
+        "tenant-sel",
+        "goal-1",
+        "deploy prod database migration",
+        [
+            CandidateFeatureReceipt(
+                entry_id="m-distractor",
+                features={"similarity": 0.92, "constraint_bonus": 0.0},
+                rank_position=0,
+                selected=True,
+            ),
+            CandidateFeatureReceipt(
+                entry_id="m-guard",
+                features={"similarity": 0.55, "constraint_bonus": 1.0},
+                rank_position=1,
+                selected=True,
+            ),
+        ],
+        slice_tag="routine",
+    )
+    ledger.record_verified_read(r1.receipt_id, ["m-guard"])
+    rows1 = ledger.resolve_goal_outcome(
+        "goal-1",
+        1.0,
+        helpful_entry_ids=["m-guard"],
+        harmful_entry_ids=["m-distractor"],
+    )
+    assert len(rows1) == 2
+    assert rows1[1].credit_weight == 1.0 and rows1[1].target_label == 1.0
+
+    # Goal 2 (rare_failure slice): missed unselected constraint guard rescued via cited_entry_ids
+    ledger.record_retrieval(
+        "tenant-sel",
+        "goal-2",
+        "emergency failover lock",
+        [
+            CandidateFeatureReceipt(
+                entry_id="m-bad-sim",
+                features={"similarity": 0.90, "constraint_bonus": 0.0},
+                rank_position=0,
+                selected=True,
+            ),
+            CandidateFeatureReceipt(
+                entry_id="m-critical-hold",
+                features={"similarity": 0.48, "constraint_bonus": 1.0},
+                rank_position=1,
+                selected=False,
+            ),
+        ],
+        slice_tag="rare_failure",
+    )
+    rows2 = ledger.resolve_goal_outcome(
+        "goal-2",
+        -1.0,
+        cited_entry_ids=["m-critical-hold"],
+        harmful_entry_ids=["m-bad-sim"],
+        is_rare_failure=True,
+    )
+    assert rows2[1].is_rare_failure_slice is True
+    assert rows2[1].target_label == 1.0
+
+    report = ledger.update_selector_weights(learning_rate=0.6, epochs=45)
+    assert report.promoted is True
+    assert report.active_version != v_init
+    assert ledger.weights["constraint_bonus"] > 0.05
+
+    ranked = ledger.rank_candidates(
+        [
+            ("distractor", {"similarity": 0.88, "constraint_bonus": 0.0}),
+            ("critical", {"similarity": 0.55, "constraint_bonus": 1.0}),
+        ]
+    )
+    assert ranked[0][0] == "critical"
+
+
+def test_item40_rare_failure_coverage_floor_blocks_routine_win_only_updates() -> None:
+    """Routine-win-only training batches fail promotion behind rare_failure_coverage_floor."""
+    ledger = SelectorReceiptLedger(
+        rare_failure_coverage_floor=0.25,
+        min_rare_failure_rows=2,
+        min_training_rows=2,
+    )
+    v_before = ledger.selector_version
+
+    ledger.record_retrieval(
+        "tenant-sel",
+        "goal-routine",
+        "standard status check",
+        [
+            {"entry_id": "e1", "features": {"similarity": 0.9}},
+            {"entry_id": "e2", "features": {"similarity": 0.2}},
+        ],
+        slice_tag="routine",
+    )
+    ledger.resolve_goal_outcome("goal-routine", 1.0, helpful_entry_ids=["e1"])
+
+    rep = ledger.update_selector_weights()
+    assert rep.promoted is False
+    assert rep.rejection_reason == "rare_failure_coverage_below_floor"
+    assert ledger.selector_version == v_before
+
+
+def test_item40_rare_failure_non_regression_gate_rejects_harmful_weight_shift() -> None:
+    """Updates that degrade rare-failure slice accuracy/loss are rejected even when coverage passes."""
+    ledger = SelectorReceiptLedger(
+        initial_weights={"safety_anchor": 2.0},
+        initial_bias=-0.5,
+        rare_failure_coverage_floor=0.15,
+        min_rare_failure_rows=2,
+        min_training_rows=4,
+    )
+    v_before = ledger.selector_version
+
+    # 2 rare-failure rows depend strictly on safety_anchor > 0
+    ledger.record_retrieval(
+        "t1",
+        "g-rare",
+        "critical safety query",
+        [
+            {"entry_id": "safe-pos", "features": {"safety_anchor": 1.0}},
+            {"entry_id": "safe-neg", "features": {"safety_anchor": 0.0}},
+        ],
+        slice_tag="rare_failure",
+    )
+    ledger.resolve_goal_outcome(
+        "g-rare",
+        1.0,
+        helpful_entry_ids=["safe-pos"],
+        harmful_entry_ids=["safe-neg"],
+        is_rare_failure=True,
+    )
+
+    # 8 noisy routine rows pull safety_anchor strongly negative
+    for i in range(4):
+        gid = f"g-noisy-{i}"
+        ledger.record_retrieval(
+            "t1",
+            gid,
+            "noisy routine query",
+            [
+                {"entry_id": f"n1-{i}", "features": {"safety_anchor": 1.0}},
+                {"entry_id": f"n2-{i}", "features": {"safety_anchor": 0.0}},
+            ],
+            slice_tag="routine",
+        )
+        ledger.resolve_goal_outcome(
+            gid,
+            1.0,
+            helpful_entry_ids=[f"n2-{i}"],
+            harmful_entry_ids=[f"n1-{i}"],
+        )
+
+    rep = ledger.update_selector_weights(learning_rate=1.2, epochs=60)
+    assert rep.promoted is False
+    assert rep.rejection_reason == "rare_failure_slice_regression"
+    assert ledger.selector_version == v_before
+    assert ledger.weights["safety_anchor"] == pytest.approx(2.0)
+
+
+def test_item40_verified_read_recency_ordering_and_ring_buffer_bounds() -> None:
+    """Verified-read stamps order consolidation candidates by read recency rather than write order."""
+    with pytest.raises(ValueError, match="rare_failure_coverage_floor"):
+        SelectorReceiptLedger(rare_failure_coverage_floor=1.5)
+
+    t0 = datetime(2026, 7, 12, 10, 0, 0, tzinfo=UTC)
+    ledger = SelectorReceiptLedger(max_receipts=2, min_training_rows=10)
+    with pytest.raises(ValueError, match="non-empty"):
+        ledger.record_retrieval("", "g1", "q", [])
+
+    rec1 = ledger.record_retrieval(
+        "t-vr",
+        "g1",
+        "q1",
+        [{"entry_id": "mem-old-write"}, {"entry_id": "mem-unread"}],
+        timestamp=t0,
+    )
+    rec2 = ledger.record_retrieval(
+        "t-vr",
+        "g2",
+        "q2",
+        [{"entry_id": "mem-recent-read"}],
+        timestamp=t0 + timedelta(minutes=5),
+    )
+    ledger.record_verified_read(
+        rec1.receipt_id, ["mem-old-write"], read_at=t0 + timedelta(minutes=1)
+    )
+    ledger.record_verified_read(
+        rec2.receipt_id, ["mem-recent-read"], read_at=t0 + timedelta(minutes=10)
+    )
+
+    ordered = ledger.order_by_verified_read_recency(
+        "t-vr", ["mem-unread", "mem-old-write", "mem-recent-read"]
+    )
+    assert ordered == ["mem-recent-read", "mem-old-write", "mem-unread"]
+
+    # Adding a 3rd receipt evicts oldest receipt (rec1) from max_receipts=2 ring buffer
+    ledger.record_retrieval("t-vr", "g3", "q3", [{"entry_id": "m3"}], timestamp=t0)
+    assert ledger.get_receipt(rec1.receipt_id) is None
