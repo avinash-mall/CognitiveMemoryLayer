@@ -20,6 +20,15 @@ from .agreement_provenance import (
     compute_terms_digest,
     sign_agreement_commitment,
 )
+from .appraisal_priors import (
+    SIGNATURE_ANOMALY_ALERT,
+    SIGNATURE_ANTICIPATORY_LIFT,
+    SIGNATURE_FAILURE_CRASH,
+    SIGNATURE_ROUTINE_NEUTRAL,
+    AppraisalImportanceEstimator,
+    AppraisalPriorResult,
+    AppraisalVector,
+)
 from .clock_provenance import (
     ClockAnchor,
     ClockTier,
@@ -104,6 +113,10 @@ __all__ = [
     "MISMATCH_TERM",
     "SCHEME_ED25519",
     "SCHEME_HMAC_SUBKEY",
+    "SIGNATURE_ANOMALY_ALERT",
+    "SIGNATURE_ANTICIPATORY_LIFT",
+    "SIGNATURE_FAILURE_CRASH",
+    "SIGNATURE_ROUTINE_NEUTRAL",
     "STATE_DECODE_CORRUPT",
     "STATE_DECODE_OK",
     "STATE_PARSE_DISAGREEMENT_QUARANTINE",
@@ -114,6 +127,9 @@ __all__ = [
     "AgreementResolutionEvent",
     "AppendBatchAnomaly",
     "AppendBatchPrivacyAudit",
+    "AppraisalImportanceEstimator",
+    "AppraisalPriorResult",
+    "AppraisalVector",
     "AuthoritativeAgreementRecord",
     "BilateralSignature",
     "CanonicalContextFingerprint",

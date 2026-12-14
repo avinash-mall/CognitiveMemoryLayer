@@ -55,7 +55,11 @@ from src.memory.hippocampal import (
     MISMATCH_SCHEMA,
     MISMATCH_SIGNATURE,
     MISMATCH_TERM,
+    SIGNATURE_ANTICIPATORY_LIFT,
+    SIGNATURE_FAILURE_CRASH,
+    SIGNATURE_ROUTINE_NEUTRAL,
     AgreementConfirmationGate,
+    AppraisalImportanceEstimator,
     AuthoritativeAgreementRecord,
     ProvenanceBoundAgreement,
     compute_agreement_schema_hash,
@@ -960,3 +964,102 @@ def test_62_declarative_guard_rejects_unsafe_or_unknown_operators() -> None:
         EnvironmentalPredicate("x", "eval", "os.system('id')")
     with pytest.raises(ValueError, match="Unsupported declarative operator"):
         EnvironmentalPredicate("x", "exec", "1+1")
+
+
+# ---------------------------------------------------------------------------
+# Item 63: appraisal-derived-importance-priors-emergent-affect
+# ---------------------------------------------------------------------------
+
+
+def test_63_appraisal_captures_anticipatory_lift_vs_failure_crash() -> None:
+    estimator = AppraisalImportanceEstimator()
+
+    lift = estimator.estimate(
+        "Milestone goal achieved and verified ahead of schedule",
+        rpe_delta=0.80,
+        expectancy=0.85,
+        goal_congruence=0.90,
+        controllability=0.85,
+        agency=0.90,
+    )
+    crash = estimator.estimate(
+        "Critical outage failure violated mandatory SLA deadline",
+        preplay_discrepancy=0.90,
+        expectancy=0.85,
+        goal_congruence=-0.90,
+        controllability=0.20,
+        agency=0.60,
+    )
+    routine = estimator.estimate(
+        "Checked background heartbeat log",
+        rpe_delta=0.02,
+        expectancy=0.20,
+        goal_congruence=0.0,
+    )
+
+    assert lift.affect_signature == SIGNATURE_ANTICIPATORY_LIFT
+    assert crash.affect_signature == SIGNATURE_FAILURE_CRASH
+    assert routine.affect_signature == SIGNATURE_ROUTINE_NEUTRAL
+    assert 0.05 <= routine.importance_prior < lift.importance_prior <= 1.0
+    assert 0.05 <= routine.arousal_prior < crash.arousal_prior <= 1.0
+    assert crash.anomaly_lane_recommended is True
+    assert crash.preserve_hedged_verbatim is True
+
+
+def test_63_appraisal_vector_derived_purely_from_lexical_and_metadata_cues() -> None:
+    estimator = AppraisalImportanceEstimator()
+    res = estimator.estimate(
+        "Uncertain external outage blocked deployment and caused regression error",
+        metadata={"rpe_delta": -0.65, "expectancy": 0.75},
+    )
+    assert res.appraisal.discrepancy >= 0.65
+    assert res.appraisal.goal_congruence < 0.0
+    assert res.appraisal.controllability < 0.60
+    assert res.preserve_hedged_verbatim is True
+    meta = res.to_metadata()
+    assert set(meta["appraisal"].keys()) == {
+        "discrepancy",
+        "expectancy",
+        "goal_congruence",
+        "controllability",
+        "agency",
+    }
+
+
+def test_63_appraisal_priors_always_bounded_within_0_05_to_1_0() -> None:
+    estimator = AppraisalImportanceEstimator()
+    extreme_low = estimator.estimate(
+        "", rpe_delta=0.0, expectancy=0.0, goal_congruence=0.0, controllability=1.0, agency=0.0
+    )
+    extreme_high = estimator.estimate(
+        "critical failure outage crash violated irreversible rollback",
+        rpe_delta=5.0,
+        preplay_discrepancy=5.0,
+        expectancy=5.0,
+        goal_congruence=-5.0,
+        controllability=-2.0,
+        agency=5.0,
+    )
+    assert 0.05 <= extreme_low.importance_prior <= 1.0
+    assert 0.05 <= extreme_low.arousal_prior <= 1.0
+    assert 0.05 <= extreme_high.importance_prior <= 1.0
+    assert 0.05 <= extreme_high.arousal_prior <= 1.0
+
+
+def test_63_appraisal_discrepancy_times_expectancy_monotonicity() -> None:
+    estimator = AppraisalImportanceEstimator()
+    low_exp = estimator.estimate(
+        "Unexpected metric shift",
+        preplay_discrepancy=0.8,
+        expectancy=0.1,
+        goal_congruence=-0.4,
+    )
+    high_exp = estimator.estimate(
+        "Unexpected metric shift",
+        preplay_discrepancy=0.8,
+        expectancy=0.9,
+        goal_congruence=-0.4,
+    )
+    assert high_exp.discrepancy_expectancy_product > low_exp.discrepancy_expectancy_product
+    assert high_exp.importance_prior > low_exp.importance_prior
+    assert high_exp.arousal_prior > low_exp.arousal_prior
