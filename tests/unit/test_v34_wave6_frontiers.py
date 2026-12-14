@@ -36,6 +36,20 @@ from src.intrinsic import (
     EpisodicCheckpoint,
     ExternalAnchorRegistry,
 )
+from src.memory.hippocampal import (
+    AGREEMENT_STATE_CONFIRMED,
+    AGREEMENT_STATE_DISAGREEMENT,
+    AGREEMENT_STATE_OVERRIDDEN,
+    MISMATCH_PARTY,
+    MISMATCH_SCHEMA,
+    MISMATCH_SIGNATURE,
+    MISMATCH_TERM,
+    AgreementConfirmationGate,
+    AuthoritativeAgreementRecord,
+    ProvenanceBoundAgreement,
+    compute_agreement_schema_hash,
+    sign_agreement_commitment,
+)
 from src.memory.neocortical.schemas import FactCategory, SemanticFact
 
 # ---------------------------------------------------------------------------
@@ -567,3 +581,168 @@ def test_59_seek_table_extends_claim_pointers_and_audits_coverage(tmp_path: Path
     assert coverage.covered_claim_ids == ("c-hash-1",)
     assert coverage.uncovered_claim_ids == ("c-hash-2",)
     assert coverage.zero_pointer_rate == pytest.approx(0.5)
+
+
+# ---------------------------------------------------------------------------
+# Item 60: provenance-bound-agreement-memories-bind-agreement
+# ---------------------------------------------------------------------------
+
+
+def test_60_agreement_confirmed_with_valid_bilateral_signatures() -> None:
+    schema_hash = compute_agreement_schema_hash({"deadline": "date", "amount": "int"})
+    terms = {"deadline": "Thursday", "amount": 5000}
+    keys = {"alice": b"alice-secret-key", "bob": b"bob-secret-key"}
+    sigs = (
+        sign_agreement_commitment(
+            principal_id="alice",
+            secret_key=keys["alice"],
+            authoritative_record_id="agr-100",
+            pinned_schema_hash=schema_hash,
+            terms=terms,
+        ),
+        sign_agreement_commitment(
+            principal_id="bob",
+            secret_key=keys["bob"],
+            authoritative_record_id="agr-100",
+            pinned_schema_hash=schema_hash,
+            terms=terms,
+        ),
+    )
+    record = AuthoritativeAgreementRecord(
+        authoritative_record_id="agr-100",
+        pinned_schema_hash=schema_hash,
+        parties=("alice", "bob"),
+        terms=terms,
+        canonical_claim_span="Deadline is Thursday for $5000.",
+    )
+    memory = ProvenanceBoundAgreement(
+        agreement_id="mem-agr-1",
+        authoritative_record_id="agr-100",
+        pinned_schema_hash=schema_hash,
+        parties=("alice", "bob"),
+        terms=dict(terms),
+        claim_span="Deadline is Thursday for $5000.",
+        bilateral_signatures=sigs,
+    )
+    gate = AgreementConfirmationGate()
+    verdict = gate.evaluate(memory, record, principal_keys=keys)
+    assert verdict.state == AGREEMENT_STATE_CONFIRMED
+    assert verdict.confirmed is True
+    assert verdict.blocked_for_outbound is False
+    assert verdict.mismatches == ()
+
+
+def test_60_agreement_names_term_mismatch_and_ignores_memory_confidence() -> None:
+    schema_hash = compute_agreement_schema_hash({"deadline": "date"})
+    keys = {"alice": b"k-a", "bob": b"k-b"}
+    auth_terms = {"deadline": "Thursday"}
+    sigs = (
+        sign_agreement_commitment(
+            principal_id="alice",
+            secret_key=keys["alice"],
+            authoritative_record_id="agr-101",
+            pinned_schema_hash=schema_hash,
+            terms=auth_terms,
+        ),
+        sign_agreement_commitment(
+            principal_id="bob",
+            secret_key=keys["bob"],
+            authoritative_record_id="agr-101",
+            pinned_schema_hash=schema_hash,
+            terms=auth_terms,
+        ),
+    )
+    record = AuthoritativeAgreementRecord(
+        authoritative_record_id="agr-101",
+        pinned_schema_hash=schema_hash,
+        parties=("alice", "bob"),
+        terms=auth_terms,
+        canonical_claim_span="Delivery Thursday",
+    )
+    drifted_memory = ProvenanceBoundAgreement(
+        agreement_id="mem-agr-2",
+        authoritative_record_id="agr-101",
+        pinned_schema_hash=schema_hash,
+        parties=("alice", "bob"),
+        terms={"deadline": "Friday"},
+        claim_span="Delivery Friday",
+        bilateral_signatures=sigs,
+        confidence_magnitude=0.99,
+    )
+    gate = AgreementConfirmationGate()
+    verdict = gate.evaluate(drifted_memory, record, principal_keys=keys)
+    assert verdict.state == AGREEMENT_STATE_DISAGREEMENT
+    assert verdict.blocked_for_outbound is True
+    assert verdict.default_authority == "authoritative_record"
+    assert any(
+        m.mismatch_type == MISMATCH_TERM and m.field_name == "deadline" for m in verdict.mismatches
+    )
+    assert any("Thursday" in msg and "Friday" in msg for msg in verdict.named_notifications)
+    assert len(gate.audit_log) == 1
+
+
+def test_60_agreement_flags_party_schema_and_signature_mismatches() -> None:
+    auth_schema = compute_agreement_schema_hash({"v": 2})
+    mem_schema = compute_agreement_schema_hash({"v": 1})
+    keys = {"alice": b"k-a", "bob": b"k-b"}
+    bad_sig = sign_agreement_commitment(
+        principal_id="alice",
+        secret_key=b"wrong-key",
+        authoritative_record_id="agr-102",
+        pinned_schema_hash=auth_schema,
+        terms={"sla": "99.9%"},
+    )
+    record = AuthoritativeAgreementRecord(
+        authoritative_record_id="agr-102",
+        pinned_schema_hash=auth_schema,
+        parties=("alice", "bob"),
+        terms={"sla": "99.9%"},
+    )
+    memory = ProvenanceBoundAgreement(
+        agreement_id="mem-agr-3",
+        authoritative_record_id="agr-102",
+        pinned_schema_hash=mem_schema,
+        parties=("alice", "charlie"),
+        terms={"sla": "99.9%"},
+        claim_span="SLA 99.9%",
+        bilateral_signatures=(bad_sig,),
+    )
+    verdict = AgreementConfirmationGate().evaluate(memory, record, principal_keys=keys)
+    mismatch_types = {m.mismatch_type for m in verdict.mismatches}
+    assert MISMATCH_SCHEMA in mismatch_types
+    assert MISMATCH_PARTY in mismatch_types
+    assert MISMATCH_SIGNATURE in mismatch_types
+
+
+def test_60_agreement_principal_override_logs_explicit_audit_event() -> None:
+    schema_hash = compute_agreement_schema_hash({"deadline": "date"})
+    record = AuthoritativeAgreementRecord(
+        authoritative_record_id="agr-103",
+        pinned_schema_hash=schema_hash,
+        parties=("alice",),
+        terms={"deadline": "Thursday"},
+        canonical_claim_span="Thursday",
+    )
+    memory = ProvenanceBoundAgreement(
+        agreement_id="mem-agr-4",
+        authoritative_record_id="agr-103",
+        pinned_schema_hash=schema_hash,
+        parties=("alice",),
+        terms={"deadline": "Friday"},
+        claim_span="Friday",
+        bilateral_signatures=(),
+    )
+    gate = AgreementConfirmationGate()
+    verdict = gate.evaluate(
+        memory,
+        record,
+        principal_override="alice",
+        override_reason="mutually_rescheduled_to_friday",
+    )
+    assert verdict.state == AGREEMENT_STATE_OVERRIDDEN
+    assert verdict.confirmed is True
+    assert verdict.blocked_for_outbound is False
+    assert verdict.resolution_event is not None
+    assert verdict.resolution_event.resolved_by == "alice"
+    assert verdict.resolution_event.remembered_claim == "Friday"
+    assert verdict.resolution_event.authoritative_claim == "Thursday"
