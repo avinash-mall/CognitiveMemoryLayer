@@ -121,6 +121,50 @@ class RelevanceScorer:
         dependency_count: int = 0,
     ) -> RelevanceScore:
         """Calculate relevance score for a memory."""
+        rec_meta = record.metadata if isinstance(record.metadata, dict) else {}
+        record_type = record.type if isinstance(record.type, str) else record.type.value
+        dependency = min(dependency_count / 10.0, 1.0)
+
+        if rec_meta.get("dmn_prospective"):
+            stamp = self.rule_stamp
+            result = RelevanceScore(
+                memory_id=str(record.id),
+                total_score=1.0,
+                importance_score=record.importance,
+                recency_score=1.0,
+                frequency_score=frequency_score(
+                    record.access_count, self.config.frequency_log_base
+                ),
+                confidence_score=record.confidence,
+                type_bonus_score=1.0,
+                dependency_score=dependency,
+                suggested_action="keep",
+                epistemic_role="constraint",
+                rule_id=stamp.rule_id,
+                rule_version=stamp.rule_version,
+                scorer_config_hash=stamp.scorer_config_hash,
+                pinned_by_reuse_horizon=False,
+            )
+            if self.rule_ledger is not None:
+                self.rule_ledger.record_grade(
+                    str(record.id),
+                    rule_stamp=stamp,
+                    score=1.0,
+                    verdict="keep",
+                    input_payload={
+                        "text": record.text,
+                        "type": record_type,
+                        "importance": record.importance,
+                        "confidence": record.confidence,
+                        "access_count": record.access_count,
+                        "decay_rate": record.decay_rate,
+                        "dependency_count": dependency_count,
+                    },
+                    tenant_id=record.tenant_id,
+                    judged_at=result.computed_at,
+                )
+            return result
+
         importance = record.importance
 
         ts = record.timestamp
@@ -136,10 +180,7 @@ class RelevanceScorer:
 
         confidence = record.confidence
 
-        record_type = record.type if isinstance(record.type, str) else record.type.value
         type_bonus = self.config.type_bonuses.get(record_type, 0.5)
-
-        dependency = min(dependency_count / 10.0, 1.0)
 
         w = self.config.weights
         total = (
@@ -151,7 +192,6 @@ class RelevanceScorer:
             + w.dependency * dependency
         )
 
-        rec_meta = record.metadata if isinstance(record.metadata, dict) else {}
         try:
             rpe_surprise = float(rec_meta.get("rpe_surprise") or 0.0)
         except (TypeError, ValueError):

@@ -2,15 +2,25 @@
 
 import asyncio
 import inspect
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 from uuid import UUID
 
+from cml_contracts.models import (
+    DMNOutreachAckResponse,
+    DMNOutreachItem,
+    DMNOutreachListResponse,
+    DMNRunResponse,
+    DMNStatusResponse,
+)
+
 from ..consolidation.worker import ConsolidationWorker
 from ..core.enums import MemoryStatus, MemoryType
 from ..core.exceptions import MemoryAccessDenied, MemoryNotFoundError
 from ..core.schemas import MemoryPacket
+from ..dmn import DMNWorker, SalienceActivityTracker
 from ..forgetting.delete_generation_barrier import DeleteGenerationBarrier
 from ..forgetting.worker import ForgettingWorker
 from ..memory.hippocampal.store import HippocampalStore
@@ -83,6 +93,8 @@ class MemoryOrchestrator(WritePipelineMixin):
         invalidation_fence: Any | None = None,
         premise_ledger: Any | None = None,
         delete_generation_barrier: Any | None = None,
+        dmn_worker: Any | None = None,
+        activity_tracker: SalienceActivityTracker | None = None,
     ):
         self.working_memory = working_memory
         self.hippocampal = hippocampal
@@ -103,6 +115,41 @@ class MemoryOrchestrator(WritePipelineMixin):
             if delete_generation_barrier is not None
             else DeleteGenerationBarrier()
         )
+        self.activity_tracker: SalienceActivityTracker = (
+            activity_tracker if activity_tracker is not None else SalienceActivityTracker()
+        )
+        self.dmn_worker: DMNWorker | None = None
+        if dmn_worker is not None:
+            self.dmn_worker = dmn_worker
+            if (
+                not isinstance(self.dmn_worker, MagicMock)
+                and getattr(self.dmn_worker, "on_tombstones_propagated", None) is None
+            ):
+                self.dmn_worker.on_tombstones_propagated = self._on_dmn_tombstones_propagated
+        elif self.hippocampal is not None and not isinstance(self.hippocampal, MagicMock):
+            store = getattr(self.hippocampal, "store", None) or getattr(
+                self.hippocampal, "vector_store", None
+            )
+            if store is not None and not isinstance(store, MagicMock):
+                self.dmn_worker = DMNWorker(
+                    store,
+                    activity_tracker=self.activity_tracker,
+                    llm_client=getattr(self.retriever, "llm_client", None)
+                    if self.retriever is not None and not isinstance(self.retriever, MagicMock)
+                    else None,
+                    embedding_client=getattr(self.hippocampal, "embeddings", None),
+                    windowed_consolidator=self.windowed_consolidator,
+                    consolidation_worker=self.consolidation
+                    if not isinstance(self.consolidation, MagicMock)
+                    else None,
+                    forgetting_worker=self.forgetting
+                    if not isinstance(self.forgetting, MagicMock)
+                    else None,
+                    neocortical_store=self.neocortical
+                    if not isinstance(self.neocortical, MagicMock)
+                    else None,
+                    on_tombstones_propagated=self._on_dmn_tombstones_propagated,
+                )
         if (
             self.retriever is not None
             and not isinstance(self.retriever, MagicMock)
@@ -112,6 +159,69 @@ class MemoryOrchestrator(WritePipelineMixin):
                 self.retriever.delete_generation_barrier = self.delete_generation_barrier
             except Exception:
                 pass
+
+    def _foreground_store(self) -> Any | None:
+        hipp = getattr(self, "hippocampal", None)
+        if hipp is None:
+            return None
+        store = getattr(hipp, "store", None) or getattr(hipp, "vector_store", None)
+        if store is None or isinstance(store, MagicMock):
+            return None
+        return store
+
+    def _on_dmn_tombstones_propagated(self, tenant_id: str) -> None:
+        """Invalidate derived caches when Stage 3 DMN forgetting removes records."""
+        assoc = getattr(self.retriever, "associative_adapter", None)
+        if (
+            assoc is not None
+            and not isinstance(assoc, MagicMock)
+            and hasattr(assoc, "invalidate_tenant_cache")
+        ):
+            try:
+                assoc.invalidate_tenant_cache(tenant_id)
+            except Exception:
+                pass
+        _invalidate_subconscious_cache(tenant_id)
+
+    def _get_activity_tracker(self) -> SalienceActivityTracker:
+        tracker = getattr(self, "activity_tracker", None)
+        if tracker is None:
+            tracker = SalienceActivityTracker()
+            self.activity_tracker = tracker
+        return tracker
+
+    def _require_dmn_worker(self) -> DMNWorker:
+        worker = getattr(self, "dmn_worker", None)
+        if worker is None:
+            hipp = getattr(self, "hippocampal", None)
+            ret = getattr(self, "retriever", None)
+            cons = getattr(self, "consolidation", None)
+            forg = getattr(self, "forgetting", None)
+            neo = getattr(self, "neocortical", None)
+            store = self._foreground_store()
+            worker = DMNWorker(
+                store,
+                activity_tracker=self._get_activity_tracker(),
+                llm_client=getattr(ret, "llm_client", None)
+                if ret is not None and not isinstance(ret, MagicMock)
+                else None,
+                embedding_client=getattr(hipp, "embeddings", None)
+                if hipp is not None and not isinstance(hipp, MagicMock)
+                else None,
+                windowed_consolidator=getattr(self, "windowed_consolidator", None),
+                consolidation_worker=cons
+                if cons is not None and not isinstance(cons, MagicMock)
+                else None,
+                forgetting_worker=forg
+                if forg is not None and not isinstance(forg, MagicMock)
+                else None,
+                neocortical_store=neo
+                if neo is not None and not isinstance(neo, MagicMock)
+                else None,
+                on_tombstones_propagated=self._on_dmn_tombstones_propagated,
+            )
+            self.dmn_worker = worker
+        return worker
 
     @classmethod
     async def create(cls, db_manager: DatabaseManager) -> "MemoryOrchestrator":
@@ -250,6 +360,18 @@ class MemoryOrchestrator(WritePipelineMixin):
             compression_llm_client=internal_llm,
         )
 
+        activity_tracker = SalienceActivityTracker()
+        dmn_worker = DMNWorker(
+            episodic_store,
+            activity_tracker=activity_tracker,
+            llm_client=internal_llm,
+            embedding_client=embedding_client,
+            windowed_consolidator=windowed_consolidator,
+            consolidation_worker=consolidation,
+            forgetting_worker=forgetting,
+            neocortical_store=neocortical,
+        )
+
         return cls(
             working_memory=working_memory,
             hippocampal=hippocampal,
@@ -263,6 +385,8 @@ class MemoryOrchestrator(WritePipelineMixin):
             windowed_consolidator=windowed_consolidator,
             dopamine_rpe=dopamine_rpe,
             preplay_simulator=preplay_simulator,
+            dmn_worker=dmn_worker,
+            activity_tracker=activity_tracker,
         )
 
     @classmethod
@@ -371,6 +495,18 @@ class MemoryOrchestrator(WritePipelineMixin):
             compression_llm_client=runtime_llm,
         )
 
+        activity_tracker = SalienceActivityTracker()
+        dmn_worker = DMNWorker(
+            episodic_store,
+            activity_tracker=activity_tracker,
+            llm_client=runtime_llm,
+            embedding_client=embedding_client,
+            windowed_consolidator=windowed_consolidator,
+            consolidation_worker=consolidation,
+            forgetting_worker=forgetting,
+            neocortical_store=neocortical,
+        )
+
         return cls(
             working_memory=working_memory,
             hippocampal=hippocampal,
@@ -384,6 +520,8 @@ class MemoryOrchestrator(WritePipelineMixin):
             windowed_consolidator=windowed_consolidator,
             dopamine_rpe=dopamine_rpe,
             preplay_simulator=preplay_simulator,
+            dmn_worker=dmn_worker,
+            activity_tracker=activity_tracker,
         )
 
     async def write(
@@ -405,6 +543,44 @@ class MemoryOrchestrator(WritePipelineMixin):
         """Write new information (plus optional multimodal media) to memory. Holistic: tenant-only."""
         import time as _time
 
+        async with self._get_activity_tracker().track_foreground(
+            tenant_id, is_mutation=True, store=self._foreground_store()
+        ):
+            return await self._write_impl(
+                tenant_id=tenant_id,
+                content=content,
+                context_tags=context_tags,
+                session_id=session_id,
+                memory_type=memory_type,
+                metadata=metadata,
+                turn_id=turn_id,
+                agent_id=agent_id,
+                namespace=namespace,
+                timestamp=timestamp,
+                eval_mode=eval_mode,
+                media=media,
+                skip_llm_extraction=skip_llm_extraction,
+                _time=_time,
+            )
+
+    async def _write_impl(
+        self,
+        *,
+        tenant_id: str,
+        content: str,
+        context_tags: list[str] | None,
+        session_id: str | None,
+        memory_type: Any | None,
+        metadata: dict[str, Any] | None,
+        turn_id: str | None,
+        agent_id: str | None,
+        namespace: str | None,
+        timestamp: datetime | None,
+        eval_mode: bool,
+        media: list[dict[str, Any]] | None,
+        skip_llm_extraction: bool,
+        _time: Any,
+    ) -> dict[str, Any]:
         _t0 = _time.perf_counter()
 
         if self.invalidation_fence is not None and isinstance(metadata, dict):
@@ -639,6 +815,24 @@ class MemoryOrchestrator(WritePipelineMixin):
         """
         import time as _time
 
+        async with self._get_activity_tracker().track_foreground(
+            tenant_id, is_mutation=True, store=self._foreground_store()
+        ):
+            return await self._write_batch_impl(
+                tenant_id=tenant_id,
+                turns=turns,
+                eval_mode=eval_mode,
+                _time=_time,
+            )
+
+    async def _write_batch_impl(
+        self,
+        *,
+        tenant_id: str,
+        turns: list[dict[str, Any]],
+        eval_mode: bool,
+        _time: Any,
+    ) -> dict[str, Any]:
         _t0 = _time.perf_counter()
         total_stored = 0
         total_chunks = 0
@@ -736,49 +930,52 @@ class MemoryOrchestrator(WritePipelineMixin):
         record_access: bool | None = None,
     ) -> MemoryPacket:
         """Retrieve relevant memories. Holistic: tenant-only."""
-        retrieve_kwargs: dict[str, Any] = {
-            "tenant_id": tenant_id,
-            "query": query,
-            "max_results": max_results,
-            "context_filter": context_filter,
-            "memory_types": memory_types,
-            "since": since,
-            "until": until,
-            "user_timezone": user_timezone,
-            "source_session_id": source_session_id,
-            "working_memory_scope_id": working_memory_scope_id,
-            "namespace": namespace,
-        }
-        if skip_llm_probing:
-            retrieve_kwargs["skip_llm_probing"] = True
-        if target_model is not None:
-            retrieve_kwargs["target_model"] = target_model
-        if include_pending:
-            merged_filters = dict(retrieve_kwargs.get("filters") or {})
-            merged_filters["include_pending"] = True
-            retrieve_kwargs["filters"] = merged_filters
-        if record_access is not None:
-            retrieve_kwargs["record_access"] = record_access
+        async with self._get_activity_tracker().track_foreground(
+            tenant_id, is_mutation=False, store=self._foreground_store()
+        ):
+            retrieve_kwargs: dict[str, Any] = {
+                "tenant_id": tenant_id,
+                "query": query,
+                "max_results": max_results,
+                "context_filter": context_filter,
+                "memory_types": memory_types,
+                "since": since,
+                "until": until,
+                "user_timezone": user_timezone,
+                "source_session_id": source_session_id,
+                "working_memory_scope_id": working_memory_scope_id,
+                "namespace": namespace,
+            }
+            if skip_llm_probing:
+                retrieve_kwargs["skip_llm_probing"] = True
+            if target_model is not None:
+                retrieve_kwargs["target_model"] = target_model
+            if include_pending:
+                merged_filters = dict(retrieve_kwargs.get("filters") or {})
+                merged_filters["include_pending"] = True
+                retrieve_kwargs["filters"] = merged_filters
+            if record_access is not None:
+                retrieve_kwargs["record_access"] = record_access
 
-        for _ in range(5):
-            try:
-                return await self.retriever.retrieve(**retrieve_kwargs)
-            except TypeError as exc:
-                err_msg = str(exc)
-                if "skip_llm_probing" in err_msg and "skip_llm_probing" in retrieve_kwargs:
-                    retrieve_kwargs.pop("skip_llm_probing", None)
-                    continue
-                if "target_model" in err_msg and "target_model" in retrieve_kwargs:
-                    retrieve_kwargs.pop("target_model", None)
-                    continue
-                if "filters" in err_msg and "filters" in retrieve_kwargs:
-                    retrieve_kwargs.pop("filters", None)
-                    continue
-                if "record_access" in err_msg and "record_access" in retrieve_kwargs:
-                    retrieve_kwargs.pop("record_access", None)
-                    continue
-                raise
-        return await self.retriever.retrieve(**retrieve_kwargs)
+            for _ in range(5):
+                try:
+                    return await self.retriever.retrieve(**retrieve_kwargs)
+                except TypeError as exc:
+                    err_msg = str(exc)
+                    if "skip_llm_probing" in err_msg and "skip_llm_probing" in retrieve_kwargs:
+                        retrieve_kwargs.pop("skip_llm_probing", None)
+                        continue
+                    if "target_model" in err_msg and "target_model" in retrieve_kwargs:
+                        retrieve_kwargs.pop("target_model", None)
+                        continue
+                    if "filters" in err_msg and "filters" in retrieve_kwargs:
+                        retrieve_kwargs.pop("filters", None)
+                        continue
+                    if "record_access" in err_msg and "record_access" in retrieve_kwargs:
+                        retrieve_kwargs.pop("record_access", None)
+                        continue
+                    raise
+            return await self.retriever.retrieve(**retrieve_kwargs)
 
     async def update(
         self,
@@ -791,41 +988,44 @@ class MemoryOrchestrator(WritePipelineMixin):
         feedback: str | None = None,
     ) -> dict[str, Any]:
         """Update an existing memory. Holistic: tenant-only."""
-        record = await self.hippocampal.store.get_by_id(memory_id)
-        if not record:
-            raise MemoryNotFoundError(memory_id)
-        if record.tenant_id != tenant_id:
-            raise MemoryAccessDenied("Memory does not belong to tenant")
+        async with self._get_activity_tracker().track_foreground(
+            tenant_id, is_mutation=True, store=self._foreground_store()
+        ):
+            record = await self.hippocampal.store.get_by_id(memory_id)
+            if not record:
+                raise MemoryNotFoundError(memory_id)
+            if record.tenant_id != tenant_id:
+                raise MemoryAccessDenied("Memory does not belong to tenant")
 
-        patch: dict[str, Any] = {}
-        if text is not None:
-            patch["text"] = text
-            emb_result = await self.hippocampal.embeddings.embed(text)
-            patch["embedding"] = emb_result.embedding
-        if confidence is not None:
-            patch["confidence"] = confidence
-        if importance is not None:
-            patch["importance"] = importance
-        if metadata is not None:
-            patch["metadata"] = metadata
+            patch: dict[str, Any] = {}
+            if text is not None:
+                patch["text"] = text
+                emb_result = await self.hippocampal.embeddings.embed(text)
+                patch["embedding"] = emb_result.embedding
+            if confidence is not None:
+                patch["confidence"] = confidence
+            if importance is not None:
+                patch["importance"] = importance
+            if metadata is not None:
+                patch["metadata"] = metadata
 
-        if feedback == "correct":
-            patch["confidence"] = min(
-                1.0, (record.confidence if confidence is None else confidence) + 0.2
-            )
-        elif feedback == "incorrect":
-            patch["confidence"] = 0.0
-            patch["status"] = MemoryStatus.DELETED.value
-        elif feedback == "outdated":
-            patch["valid_to"] = datetime.now(UTC)
+            if feedback == "correct":
+                patch["confidence"] = min(
+                    1.0, (record.confidence if confidence is None else confidence) + 0.2
+                )
+            elif feedback == "incorrect":
+                patch["confidence"] = 0.0
+                patch["status"] = MemoryStatus.DELETED.value
+            elif feedback == "outdated":
+                patch["valid_to"] = datetime.now(UTC)
 
-        result = await self.hippocampal.store.update(memory_id, patch)
-        if feedback == "incorrect":
-            await self._propagate_tombstones_safe(tenant_id, [memory_id], action="incorrect")
-        _invalidate_subconscious_cache(tenant_id)
-        return {
-            "version": result.version if result else 1,
-        }
+            result = await self.hippocampal.store.update(memory_id, patch)
+            if feedback == "incorrect":
+                await self._propagate_tombstones_safe(tenant_id, [memory_id], action="incorrect")
+            _invalidate_subconscious_cache(tenant_id)
+            return {
+                "version": result.version if result else 1,
+            }
 
     async def _propagate_tombstones_detailed(
         self,
@@ -1005,6 +1205,26 @@ class MemoryOrchestrator(WritePipelineMixin):
         Collects all target IDs into a set first to avoid double-counting when
         multiple criteria overlap (MED-19).
         """
+        async with self._get_activity_tracker().track_foreground(
+            tenant_id, is_mutation=True, store=self._foreground_store()
+        ):
+            return await self._forget_impl(
+                tenant_id=tenant_id,
+                memory_ids=memory_ids,
+                query=query,
+                before=before,
+                action=action,
+            )
+
+    async def _forget_impl(
+        self,
+        *,
+        tenant_id: str,
+        memory_ids: list[UUID] | None,
+        query: str | None,
+        before: datetime | None,
+        action: str,
+    ) -> dict[str, Any]:
         target_ids: set[UUID] = set()
 
         def owns(record) -> bool:
@@ -1502,3 +1722,82 @@ class MemoryOrchestrator(WritePipelineMixin):
             context_filter=context_filter,
         )
         return verdict.to_dict()
+
+    async def dmn_status(self, tenant_id: str) -> DMNStatusResponse:
+        """Return live DMN status, quiescence state, and host resource telemetry."""
+        return await self._require_dmn_worker().get_status(tenant_id)
+
+    async def dmn_run(
+        self,
+        tenant_id: str,
+        *,
+        namespace: str | None = None,
+        force: bool = False,
+        use_llm: bool | None = None,
+        run_rem_chain: bool = True,
+        max_pairs: int | None = None,
+    ) -> DMNRunResponse:
+        """Execute a DMN idle consolidation, mind-wandering, and forgetting cycle."""
+        return await self._require_dmn_worker().run_cycle(
+            tenant_id,
+            namespace=namespace,
+            force=force,
+            use_llm=use_llm,
+            run_rem_chain=run_rem_chain,
+            max_pairs=max_pairs,
+        )
+
+    async def dmn_outreach(
+        self,
+        tenant_id: str,
+        *,
+        namespace: str | None = None,
+        status: str | None = "pending",
+        limit: int = 20,
+    ) -> DMNOutreachListResponse:
+        """List proactive DMN outreach items for a tenant."""
+        items = await self._require_dmn_worker().list_outreach(
+            tenant_id,
+            namespace=namespace,
+            status=status,
+            limit=limit,
+        )
+        return DMNOutreachListResponse(
+            tenant_id=tenant_id,
+            items=items,
+            total_count=len(items),
+        )
+
+    async def dmn_ack_outreach(
+        self,
+        tenant_id: str,
+        outreach_id: str,
+        *,
+        action: str = "ack",
+        snooze_seconds: int | None = None,
+        feedback_note: str | None = None,
+    ) -> DMNOutreachAckResponse:
+        """Acknowledge, dismiss, or snooze a proactive DMN outreach item."""
+        item = await self._require_dmn_worker().ack_outreach(
+            tenant_id,
+            outreach_id,
+            action=action,
+            snooze_seconds=snooze_seconds,
+            feedback_note=feedback_note,
+        )
+        return DMNOutreachAckResponse(
+            success=item is not None,
+            item=item,
+        )
+
+    def dmn_subscribe_outreach(
+        self,
+        tenant_id: str,
+        *,
+        namespace: str | None = None,
+    ) -> AsyncIterator[DMNOutreachItem]:
+        """Subscribe to real-time DMN proactive outreach events for a tenant."""
+        return self._require_dmn_worker().subscribe_outreach(
+            tenant_id,
+            namespace=namespace,
+        )

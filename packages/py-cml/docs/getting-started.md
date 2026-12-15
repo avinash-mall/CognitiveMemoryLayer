@@ -277,6 +277,42 @@ async def run_subconscious() -> None:
 asyncio.run(run_subconscious())
 ```
 
+### Default Mode Network (Idle Mind-Wandering & Proactive Outreach)
+
+When `FEATURES__DMN_IDLE_ENABLED=true` on the server (default) or `auto_dmn=True` in `EmbeddedConfig`, the Default Mode Network opportunistically links disconnected episodic and semantic graph memories during idle periods, arms prospective triggers, and queues proactive outreach alerts:
+
+```python
+import asyncio
+from cml import EmbeddedCognitiveMemoryLayer, EmbeddedConfig
+
+async def run_dmn_demo() -> None:
+    cfg = EmbeddedConfig(
+        db_path="./my_memories.db",
+        embedding_provider="local",
+        auto_dmn=True,
+        dmn_idle_quiet_seconds=60.0,
+    )
+    async with EmbeddedCognitiveMemoryLayer(config=cfg) as memory:
+        await memory.write("Alice scheduled a dental root canal next Thursday.")
+        await memory.write("Alice has a documented severe lidocaine allergy.")
+
+        # Inspect telemetry or trigger a manual cycle with force=True
+        status = await memory.dmn_status()
+        run = await memory.dmn_run(force=True)
+        print(status.state, run.insights_created, run.prospective_triggers_armed)
+
+        # List, stream (with max_events cap), and acknowledge proactive outreach
+        outreach = await memory.dmn_outreach(status="pending", limit=10)
+        print(outreach.total_count)
+        async for item in memory.dmn_outreach_stream(max_events=1):
+            print(item.urgency, item.title, item.message)
+            await memory.dmn_ack_outreach(item.id, action="ack", feedback_note="notified user")
+
+asyncio.run(run_dmn_demo())
+```
+
+Server-side idle thresholds, token budgets, REM consolidation/forgetting stages, and webhook delivery are configured via `FEATURES__DMN_IDLE_ENABLED` and `DMN__*` environment variables (see [Configuration](configuration.md#default-mode-network-dmn__)).
+
 ## Optional Modules
 
 The SDK includes an optional evaluation module, installed separately to keep the base SDK lightweight:

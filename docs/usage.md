@@ -1,6 +1,6 @@
 # CML Usage Documentation
 
-Last verified: 2026-12-14
+Last verified: 2026-12-15
 
 > **Related Docs:** [README](../README.md) · [Architecture & Neuroscience](./architecture.md) · [Evaluations & Benchmarks](./evaluations.md) · [Architecture State](./STATE.md)
 
@@ -78,6 +78,7 @@ All neuro-inspired and intrinsic-memory subsystems are independently toggleable 
 | `FEATURES__ECPHORY_REACTIVATION_ENABLED` | `true` | Bjork dual-strength reactivation of dormant (`SILENT`) episodes on high-specificity cues |
 | `FEATURES__REALITY_MONITORING_ENABLED` | `true` | CA1 comparator & OFC presupposition / speaker-attribution verification (`src/retrieval/reality_monitor.py`) |
 | `FEATURES__DMN_THEORY_OF_MIND_ENABLED` | `true` | Default Mode Network (mPFC/TPJ) mentalizing synthesis (`src/memory/dmn.py`) |
+| `FEATURES__DMN_IDLE_ENABLED` | `true` | Autonomous Idle DMN: opportunistic GPU/idle 3-stage REM, bipartite synthesis, prospective triggers & outreach (`src/dmn/`) |
 | `FEATURES__MULTI_HOP_RECOLLECTION_ENABLED` | `true` | Feeling-of-Knowing gated 2nd-hop bridge entity recollection |
 | `FEATURES__INTRINSIC_MEMORY_ENABLED` | `true` | ActiveCML tiered intrinsic memory (`src/intrinsic/`: logit bias, steering hooks, KV-prefix, LoRA routing) |
 | `FEATURES__SUBCONSCIOUS_RECALL_ENABLED` | `true` | Continuous Subconscious Associative Recall (`src/subconscious/`: background 4-pathway probing, leaky accumulator, boundary delivery gate, 3-tier execution) |
@@ -192,6 +193,11 @@ Important tenancy rule:
 | `POST /memory/consolidate_windowed` | Micro-Sleep + Cortical Hypergraph + Conway SMS | Distill dialogue windows into facts, N-ary hyperedges, Proustian cues, gists & DMN profiles |
 | `POST /memory/feedback` | Basal Ganglia + VTA Dopaminergic RPE | Apply reward `[-1.0, +1.0]` to update synaptic weights, labile state & procedural skills |
 | `POST /memory/simulate` | Hippocampal Forward Preplay | Counterfactual verification against constraints, DMN profiles & procedural pitfalls |
+| `GET /memory/dmn/status` | Idle DMN & Salience Switch | Return live DMN worker state, quiescence watermark & host GPU/RAM telemetry |
+| `POST /memory/dmn/run` | 3-Stage REM + Mind-Wandering | Trigger Stage-1 consolidation, Stage-2 `70/20/10` bipartite synthesis & Stage-3 evidence-pinned forgetting |
+| `GET /memory/dmn/outreach` | Proactive Outreach Queue | List deduplicated high-urgency DMN alerts (`pending` / `acked` / `dismissed` / `snoozed`) |
+| `POST /memory/dmn/outreach/{outreach_id}/ack` | Outreach Lifecycle Feedback | Acknowledge, dismiss (`48h` cooldown), or snooze an outreach item |
+| `GET /memory/dmn/outreach/stream` | Proactive Outreach SSE | Stream pending and live proactive DMN alerts via Server-Sent Events |
 | `GET /memory/stats` | Storage Telemetry | Per-tenant memory, semantic fact, and status summary |
 | `DELETE /memory/all` | Admin Purge | Delete all memories for the target tenant (admin only) |
 
@@ -266,6 +272,10 @@ Security behavior:
 - `POST /memory/generate` (`IntrinsicGenerateRequest`) retrieves memories and executes ActiveCML + Continuous Subconscious Associative Recall (`subconscious=true` enabled by default when `FEATURES__SUBCONSCIOUS_RECALL_ENABLED=true`, `provider="auto"|"hf_whitebox"|"openai_compatible"|"anthropic"|"gemini"`). Supports `subconscious_mode` (`"auto" | "explicit_cue" | "latent_steering" | "side_channel_only"`), `listener_mode` (`"auto" | "token_window" | "hidden_state" | "hybrid"`), `refractory_tokens`, `firing_threshold`, `max_injections`, and `strip_recall_tags=true`. `IntrinsicGenerateResponse` returns `subconscious_recalls` (`list[SubconsciousRecallItem]`), `internal_context_text` (optional unstripped reasoning trace), and `stream_interrupts`.
 - `POST /memory/generate/stream` (`IntrinsicGenerateRequest`) streams Server-Sent Events (`event: thinking`, `event: token`, `event: subconscious_recall`, `event: summary`, `event: done`, `event: error`) across Tier 1 (white-box HF `stream_hf_subconscious`), Tier 2 (Open-Weights `/v1/completions` pause-inject-resume preserving mid-`<think>` continuity), and Tier 3 (Cloud Chat APIs `side_channel_only`).
 - `POST /memory/intrinsic/calibrate` (`IntrinsicCalibrateRequest`) calibrates a `CrossSpaceProjector` (`rank`, `reg`) and optional reverse `HiddenToEmbeddingProjector` (`calibrate_reverse_projector=true`, `sample_tenant_memories=true`, `max_calibration_samples=1024`) for `model_id` from explicit `(embeddings, hidden_by_layer)` pairs or a registered white-box HF model (`calibrate_both_projectors`), returning `reverse_projector_calibrated` and `calibration_samples_used`.
+- **Idle DMN & Proactive Outreach (`/memory/dmn/*`):**
+  - `GET /memory/dmn/status` (`DMNStatusResponse`) reports `enabled`, `scheduler_running`, `state` (`idle | running | quiescent | cooldown | active_foreground | disabled`), `write_seq`, `last_explored_seq`, `tenant_quiet_seconds`, `active_foreground_requests`, `pending_outreach_count`, `armed_triggers_count`, `cycles_completed`, `preemptions_count`, and live `resource_probe` (`ResourceProbeSnapshot`: `mem_available_mb`, `cpu_load_ratio`, `gpu_utilization_pct`, `inference_requests_running`, `inference_requests_waiting`, `eligible`, `block_reason`). Passive `/memory/dmn/status` and `/memory/dmn/outreach/stream` requests do **not** reset foreground quiet timers or preempt running DMN cycles.
+  - `POST /memory/dmn/run` (`DMNRunRequest`: `namespace`, `force`, `use_llm`, `run_rem_chain`, `max_pairs`) runs a 3-stage REM + mind-wandering cycle (`DMNRunResponse` returning `status`, `pairs_evaluated`, `insights`, `prospective_triggers_armed`, `outreach_queued`, `rem_episodes_consolidated`, `forgetting_compressed`, and `elapsed_ms`).
+  - `GET /memory/dmn/outreach` (`namespace`, `status="pending"`, `limit=1..100`) returns `DMNOutreachListResponse`; `POST /memory/dmn/outreach/{outreach_id}/ack` (`DMNOutreachAckRequest`: `action="ack" | "dismiss" | "snooze"`, `snooze_seconds`, `feedback_note`) returns `DMNOutreachAckResponse`; and `GET /memory/dmn/outreach/stream` (`namespace`, `include_pending=true`, `max_events`) streams `DMNOutreachItem` JSON payloads over SSE with `15s` keepalives.
 - `GET /api/v1/dashboard/intrinsic/overview` (`DashboardIntrinsicOverviewResponse`, admin auth) reports `enabled`, `default_target_model`, `vram_guardrail_allow_hf_load`, `registered_hf_models`, `calibrated_projectors`, `domain_lora_adapters`, `cache_stats`, and `supported_families`.
 - `ReadMemoryRequest.format` supports `packet`, `list`, and `llm_context`.
 - `ReadMemoryResponse` includes optional `retrieval_meta` (including `working_memory`, `associative_adapter`, `neuromodulation`, `llm_grounding`, `pathway_diagnostics`, `quarantine`, `exclusion_summary`, `completeness_manifest`, `typed_constraints`, `prefix_stability`, and `intrinsic_injection` with `steering_vectors_b64` / `steering_layer_scales` for multi-layer Basalt/HTTP steering). Specifically:
@@ -343,6 +353,7 @@ Source of truth: `src/core/config.py`.
 - `RETRIEVAL__*`
 - `INTRINSIC__*`
 - `SUBCONSCIOUS__*`
+- `DMN__*`
 
 ### ActiveCML Multi-Model Intrinsic Settings (`INTRINSIC__*`)
 
@@ -383,6 +394,35 @@ Source of truth: `SubconsciousSettings` in `src/core/config.py`:
 | `SUBCONSCIOUS__NOVELTY_MAX_JACCARD` | `0.45` | Maximum token Jaccard overlap allowed against already-injected cues (`0.1`–`0.99`) |
 | `SUBCONSCIOUS__STRIP_RECALL_TAGS` | `true` | Strip internal `[Recalled: ...]` tags from user-facing response text |
 | `SUBCONSCIOUS__RESONANCE_CACHE_TTL_SECONDS` | `60.0` | TTL (seconds) for cached per-tenant resonance projections (`1.0`–`3600.0`) |
+
+### Autonomous Idle DMN & Outreach Settings (`DMN__*`)
+
+Source of truth: `DMNSettings` in `src/core/config.py` (master gate: `FEATURES__DMN_IDLE_ENABLED=true`):
+
+| Env Var | Default | Purpose |
+| :--- | :---: | :--- |
+| `DMN__IDLE_QUIET_SECONDS` | `300.0` | Foreground inactivity duration (seconds) required per tenant before idle DMN activates |
+| `DMN__POLL_INTERVAL_SECONDS` | `15.0` | Background DMN scheduler poll interval (seconds) |
+| `DMN__MAX_GPU_UTILIZATION_PCT` | `15.0` | Maximum 2-sample local GPU SM utilization (%) permitted to start a cycle |
+| `DMN__MIN_MEM_AVAILABLE_MB` | `4096` | Minimum host `/proc/meminfo` `MemAvailable` (MiB) fail-closed guard |
+| `DMN__CHECK_INFERENCE_METRICS` | `true` | Probe localhost `/metrics` (`300 ms`) to confirm `0` running/waiting vLLM requests |
+| `DMN__COOLDOWN_SECONDS` | `300.0` | Minimum cooldown (seconds) between consecutive automatic DMN cycles for a tenant |
+| `DMN__MAX_PAIRS_PER_CYCLE` | `6` | Maximum `70/20/10` bipartite pairs evaluated per DMN cycle |
+| `DMN__MAX_LLM_CALLS_PER_CYCLE` | `4` | Hard cap on internal LLM synthesis calls per DMN cycle |
+| `DMN__MAX_TOKENS_PER_HOUR` | `20000` | Hourly background LLM token budget per tenant |
+| `DMN__MIN_SYNTHESIS_CONFIDENCE` | `0.72` | Minimum validated confidence to persist a DMN synthesis insight |
+| `DMN__OUTREACH_MIN_CONFIDENCE` | `0.80` | Minimum confidence for high-urgency insights to enter `dmn_outreach_queue` |
+| `DMN__MAX_OUTREACH_PER_DAY` | `5` | Maximum proactive outreach alerts enqueued per tenant per 24-hour window |
+| `DMN__OUTREACH_COOLDOWN_HOURS` | `48.0` | Suppression window (hours) for duplicate or dismissed outreach topics |
+| `DMN__PROSPECTIVE_DEFAULT_MAX_FIRES` | `1` | Default fires before an armed `prospective_dmn:*` trigger is atomically consumed |
+| `DMN__PROSPECTIVE_TTL_DAYS` | `30` | Days before an unfired DMN prospective trigger expires |
+| `DMN__RUN_REM_CONSOLIDATION` | `true` | Chain Stage-1 micro-sleep & SWR consolidation before Stage-2 mind-wandering |
+| `DMN__RUN_REM_FORGETTING` | `true` | Chain Stage-3 evidence-pinned forgetting/compression after Stage-2 synthesis |
+| `DMN__FORGETTING_GRACE_DAYS` | `7` | Minimum age (days) before consolidated episodes are eligible for REM pruning |
+| `DMN__OUTREACH_WEBHOOK_URL` | `null` | Optional HTTPS webhook URL for pushing high-urgency outreach alerts |
+| `DMN__OUTREACH_WEBHOOK_SECRET` | `null` | HMAC-SHA256 secret signing the `X-CML-Signature` webhook header |
+| `DMN__OUTREACH_WEBHOOK_ALLOWED_HOSTS` | `[]` | Optional hostname allowlist for SSRF-hardened outbound webhook delivery |
+| `DMN__OUTREACH_WEBHOOK_ALLOW_HTTP_DEV` | `false` | Allow plain `http://` webhooks (development/testing only) |
 
 ### ActiveCML CLI Tools & Eval Modes
 
@@ -546,6 +586,7 @@ FEATURES__PREPLAY_SIMULATION_ENABLED=true
 FEATURES__PROCEDURAL_RPE_ENABLED=true
 FEATURES__PERIRHINAL_MULTIMODAL_ENABLED=true
 FEATURES__WINDOWED_CONSOLIDATION_ENABLED=true
+FEATURES__DMN_IDLE_ENABLED=true
 ```
 
 ## Operations
@@ -584,7 +625,7 @@ uvicorn src.api.app:app --host 0.0.0.0 --port 8000
 The Docker API startup command runs:
 
 1. `python scripts/validate_llm_endpoints.py`
-2. `alembic upgrade head` (including `004_multivariate_tenant_stats`)
+2. `alembic upgrade head` (including `004_multivariate_tenant_stats` and `005_dmn_mind_wandering_outreach`)
 3. `uvicorn src.api.app:app ...`
 
 Startup LLM validation controls:
@@ -665,6 +706,28 @@ async def main():
         print(fb.rpe_delta, fb.procedural_skill_key)
 
 asyncio.run(main())
+```
+
+### Python SDK: Idle DMN & Proactive Outreach (HTTP or Embedded)
+
+```python
+from cml import CognitiveMemoryLayer, EmbeddedConfig, EmbeddedCognitiveMemoryLayer
+
+# Embedded zero-server mode with automatic idle DMN background loop:
+# cfg = EmbeddedConfig(db_path="brain.db", auto_dmn=True, dmn_idle_quiet_seconds=300.0)
+# async with EmbeddedCognitiveMemoryLayer(config=cfg) as client: ...
+
+with CognitiveMemoryLayer(base_url="http://localhost:8000", api_key="test-key") as client:
+    status = client.dmn_status()
+    run = client.dmn_run(force=True, run_rem_chain=True)
+    outreach = client.dmn_outreach(status="pending", limit=10)
+    for item in outreach.items:
+        client.dmn_ack_outreach(item.id, action="ack", feedback_note="Actioned")
+
+    # Or stream pending + live proactive outreach via SSE:
+    for event in client.dmn_outreach_stream(include_pending=True):
+        print(event.id, event.urgency, event.title)
+        break
 ```
 
 ### Health Check
@@ -789,6 +852,34 @@ curl -X POST "http://localhost:8000/api/v1/memory/intrinsic/calibrate" \
     "sample_tenant_memories": true,
     "max_calibration_samples": 1024
   }'
+```
+
+### Idle DMN & Proactive Outreach
+
+```bash
+# 1. Inspect DMN worker state, quiescence watermark & GPU/RAM telemetry
+curl -H "X-API-Key: ${AUTH__API_KEY}" \
+  "http://localhost:8000/api/v1/memory/dmn/status"
+
+# 2. Trigger a 3-stage REM + mind-wandering cycle
+curl -X POST "http://localhost:8000/api/v1/memory/dmn/run" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ${AUTH__API_KEY}" \
+  -d '{"force": true, "run_rem_chain": true}'
+
+# 3. List pending proactive outreach items
+curl -H "X-API-Key: ${AUTH__API_KEY}" \
+  "http://localhost:8000/api/v1/memory/dmn/outreach?status=pending&limit=20"
+
+# 4. Acknowledge / dismiss / snooze an outreach alert
+curl -X POST "http://localhost:8000/api/v1/memory/dmn/outreach/<outreach_id>/ack" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ${AUTH__API_KEY}" \
+  -d '{"action": "ack", "feedback_note": "Reviewed"}'
+
+# 5. Stream pending and live outreach alerts via SSE
+curl -N -H "X-API-Key: ${AUTH__API_KEY}" \
+  "http://localhost:8000/api/v1/memory/dmn/outreach/stream?include_pending=true"
 ```
 
 ## Current Caveats

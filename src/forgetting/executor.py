@@ -1,7 +1,9 @@
 """Execution of forgetting operations on the memory store."""
 
+import inspect
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 from ..consolidation.epistemic_fidelity import evaluate_compaction_fidelity
 from ..core.enums import MemorySource, MemoryStatus
@@ -77,6 +79,21 @@ class ForgettingExecutor:
         self.compression_max_chars = compression_max_chars
         self.regrowth_ledger = regrowth_ledger
         self.falsification_ledger = falsification_ledger
+        self._last_skip_reason: str | None = None
+
+    async def _count_references_to(self, memory_id: UUID) -> int:
+        """Return cross-store dependency count for ``memory_id`` when supported by ``self.store``."""
+        count_fn = getattr(self.store, "count_references_to", None)
+        if not callable(count_fn):
+            return 0
+        if inspect.iscoroutinefunction(count_fn):
+            return int((await count_fn(memory_id)) or 0)
+        res = count_fn(memory_id)
+        if inspect.isawaitable(res):
+            return int((await res) or 0)
+        if isinstance(res, int):
+            return res
+        return 0
 
     def _record_falsification_tombstone(
         self,
@@ -140,6 +157,8 @@ class ForgettingExecutor:
                     result.operations_applied += 1
                     result.eviction_receipts.append(self._build_receipt(op, dry_run=False))
                 else:
+                    if skip_reason and hasattr(result, "operations_skipped"):
+                        result.operations_skipped += 1
                     msg = skip_reason or f"Failed to execute {op.action} on {op.memory_id}"
                     if result.errors is not None:
                         result.errors.append(msg)
@@ -151,18 +170,19 @@ class ForgettingExecutor:
 
     async def _execute_operation(self, op: ForgettingOperation) -> tuple[bool, str | None]:
         """Execute a single operation. Returns (success, skip_reason)."""
+        self._last_skip_reason = None
         if op.action == ForgettingAction.DECAY:
             ok = await self._execute_decay(op)
             return (ok, None)
         if op.action == ForgettingAction.SILENCE:
             ok = await self._execute_silence(op)
-            return (ok, None)
+            return (ok, None if ok else self._last_skip_reason)
         if op.action == ForgettingAction.COMPRESS:
             ok = await self._execute_compress(op)
-            return (ok, None)
+            return (ok, None if ok else self._last_skip_reason)
         if op.action == ForgettingAction.ARCHIVE:
             ok = await self._execute_archive(op)
-            return (ok, None)
+            return (ok, None if ok else self._last_skip_reason)
         if op.action == ForgettingAction.DELETE:
             return await self._execute_delete(op)
         return (False, None)
@@ -184,6 +204,10 @@ class ForgettingExecutor:
 
     async def _execute_silence(self, op: ForgettingOperation) -> bool:
         """Mark memory as silent (hard to retrieve). BUG-05: merge metadata."""
+        ref_count = await self._count_references_to(op.memory_id)
+        if ref_count > 0:
+            self._last_skip_reason = f"Skipped silence {op.memory_id}: {ref_count} dependency(ies)"
+            return False
         record = await self.store.get_by_id(op.memory_id)
         if not record:
             return False
@@ -199,6 +223,10 @@ class ForgettingExecutor:
 
     async def _execute_compress(self, op: ForgettingOperation) -> bool:
         """Compress memory to gist-only text via summarizer API/LLM fallback."""
+        ref_count = await self._count_references_to(op.memory_id)
+        if ref_count > 0:
+            self._last_skip_reason = f"Skipped compress {op.memory_id}: {ref_count} dependency(ies)"
+            return False
         record = await self.store.get_by_id(op.memory_id)
         if not record:
             return False
@@ -302,6 +330,10 @@ class ForgettingExecutor:
 
     async def _execute_archive(self, op: ForgettingOperation) -> bool:
         """Move to archive store or mark archived. BUG-04: two-phase for atomicity."""
+        ref_count = await self._count_references_to(op.memory_id)
+        if ref_count > 0:
+            self._last_skip_reason = f"Skipped archive {op.memory_id}: {ref_count} dependency(ies)"
+            return False
         record = await self.store.get_by_id(op.memory_id)
         if not record:
             return False

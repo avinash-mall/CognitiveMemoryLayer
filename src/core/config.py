@@ -306,6 +306,12 @@ class FeatureFlags(PydanticBaseModel):
         description="Continuous Subconscious Associative Recall: decouple decoding from background "
         "token-window/hidden-state resonance, spreading activation gating, and mid-stream KV prefill.",
     )
+    dmn_idle_enabled: bool = Field(
+        default=True,
+        description="Default Mode Network (Idle Mind-Wandering & REM Consolidation): opportunistically "
+        "run 3-stage REM distillation, bipartite cross-temporal graph synthesis, prospective 'Aha!' "
+        "trigger arming, and evidence-pinned forgetting when the system and tenant are idle.",
+    )
     laya_system1_enabled: bool = Field(
         default=False,
         description="Enable Convai Laya non-autoregressive System 1 decision model (~20ms GPU) "
@@ -620,6 +626,134 @@ class SubconsciousSettings(BaseSettings):
     }
 
 
+class DMNSettings(BaseSettings):
+    """Default Mode Network (Idle Mind-Wandering, REM Chaining & Proactive Outreach) settings."""
+
+    idle_quiet_seconds: float = Field(
+        default=300.0,
+        ge=1.0,
+        le=86400.0,
+        description="Seconds a tenant must have zero foreground activity before idle DMN activates.",
+    )
+    poll_interval_seconds: float = Field(
+        default=15.0,
+        ge=1.0,
+        le=3600.0,
+        description="Background DMN scheduler poll interval in seconds.",
+    )
+    max_gpu_utilization_pct: float = Field(
+        default=15.0,
+        ge=1.0,
+        le=100.0,
+        description="Maximum local GPU SM utilization (%) permitted to start an opportunistic DMN cycle.",
+    )
+    min_mem_available_mb: int = Field(
+        default=4096,
+        ge=128,
+        le=262144,
+        description="Minimum host MemAvailable (MiB) required before starting a DMN cycle.",
+    )
+    check_inference_metrics: bool = Field(
+        default=True,
+        description="Probe local vLLM/SGLang /metrics to confirm zero active/waiting inference requests.",
+    )
+    cooldown_seconds: float = Field(
+        default=300.0,
+        ge=5.0,
+        le=86400.0,
+        description="Minimum cooldown (seconds) between consecutive automatic DMN cycles for a tenant.",
+    )
+    max_pairs_per_cycle: int = Field(
+        default=6,
+        ge=1,
+        le=32,
+        description="Maximum bipartite (recent episode x distant graph node) pairs evaluated per DMN cycle.",
+    )
+    max_llm_calls_per_cycle: int = Field(
+        default=4,
+        ge=1,
+        le=20,
+        description="Hard cap on internal LLM synthesis calls per DMN cycle.",
+    )
+    max_tokens_per_hour: int = Field(
+        default=20000,
+        ge=500,
+        le=1000000,
+        description="Maximum estimated LLM tokens a tenant's background DMN loop may spend per hour.",
+    )
+    min_synthesis_confidence: float = Field(
+        default=0.72,
+        ge=0.3,
+        le=0.99,
+        description="Minimum validated LLM confidence required to persist a DMN synthesis insight.",
+    )
+    outreach_min_confidence: float = Field(
+        default=0.80,
+        ge=0.5,
+        le=0.99,
+        description="Minimum confidence required for a high-urgency insight to enter proactive outreach.",
+    )
+    max_outreach_per_day: int = Field(
+        default=5,
+        ge=0,
+        le=100,
+        description="Maximum proactive outreach alerts enqueued per tenant per 24-hour window.",
+    )
+    outreach_cooldown_hours: float = Field(
+        default=48.0,
+        ge=1.0,
+        le=720.0,
+        description="Hours to suppress duplicate or dismissed proactive outreach topics.",
+    )
+    prospective_default_max_fires: int = Field(
+        default=1,
+        ge=1,
+        le=20,
+        description="Default number of times an armed DMN prospective trigger fires before consumption.",
+    )
+    prospective_ttl_days: int = Field(
+        default=30,
+        ge=1,
+        le=365,
+        description="Days before an unfired DMN prospective trigger automatically expires.",
+    )
+    run_rem_consolidation: bool = Field(
+        default=True,
+        description="Run Stage-1 episodic-to-semantic consolidation before Stage-2 DMN mind-wandering.",
+    )
+    run_rem_forgetting: bool = Field(
+        default=True,
+        description="Run Stage-3 evidence-pinned forgetting/compression after DMN mind-wandering.",
+    )
+    forgetting_grace_days: int = Field(
+        default=7,
+        ge=0,
+        le=365,
+        description="Minimum age (days) before consolidated episodic records are eligible for REM pruning.",
+    )
+    outreach_webhook_url: str | None = Field(
+        default=None,
+        description="Optional HTTPS webhook URL for pushing high-urgency DMN proactive outreach payloads.",
+    )
+    outreach_webhook_secret: str | None = Field(
+        default=None,
+        description="HMAC-SHA256 signing secret for X-CML-Signature headers on outbound DMN webhooks.",
+    )
+    outreach_webhook_allowed_hosts: list[str] = Field(
+        default_factory=list,
+        description="Optional allowlist of hostnames permitted for outbound DMN outreach webhooks.",
+    )
+    outreach_webhook_allow_http_dev: bool = Field(
+        default=False,
+        description="Allow plain http:// DMN outreach webhooks (development/testing only).",
+    )
+
+    model_config = {
+        "env_prefix": "DMN__",
+        "extra": "ignore",
+    }
+
+
 class Settings(BaseSettings):
     """Application settings with nested configuration."""
 
@@ -646,6 +780,7 @@ class Settings(BaseSettings):
     performance: PerformanceSettings = Field(default_factory=PerformanceSettings)
     intrinsic: IntrinsicSettings = Field(default_factory=IntrinsicSettings)
     subconscious: SubconsciousSettings = Field(default_factory=SubconsciousSettings)
+    dmn: DMNSettings = Field(default_factory=DMNSettings)
 
     model_config = {
         "env_file": ".env",

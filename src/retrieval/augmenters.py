@@ -326,7 +326,20 @@ class RetrievalAugmentersMixin:
             )
             out_bm25: list[RetrievedMemory] = []
             for rec, score in hits:
-                if not keep_proustian and (rec.metadata or {}).get("proustian_cue_pointer"):
+                rec_meta = rec.metadata or {}
+                if rec_meta.get("dmn_prospective") or str(getattr(rec, "key", "") or "").startswith(
+                    "prospective_dmn:"
+                ):
+                    raw_status = getattr(rec, "status", "active")
+                    status_val = (
+                        str(getattr(raw_status, "value", raw_status) or "active").strip().lower()
+                    )
+                    if status_val != "active" or rec_meta.get("prospective_consumed"):
+                        continue
+                    insight_txt = str(rec_meta.get("insight_summary") or rec.text or "").strip()
+                    if insight_txt and insight_txt != rec.text:
+                        rec.text = insight_txt
+                elif not keep_proustian and rec_meta.get("proustian_cue_pointer"):
                     continue
                 out_bm25.append(
                     RetrievedMemory(
@@ -431,6 +444,19 @@ class RetrievalAugmentersMixin:
         cleaned_candidates: list[RetrievedMemory] = []
         for m in candidates:
             meta = m.record.metadata or {}
+            if meta.get("dmn_prospective") or str(getattr(m.record, "key", "") or "").startswith(
+                "prospective_dmn:"
+            ):
+                raw_status = getattr(m.record, "status", "active")
+                status_val = (
+                    str(getattr(raw_status, "value", raw_status) or "active").strip().lower()
+                )
+                if status_val == "active" and not meta.get("prospective_consumed"):
+                    insight_txt = str(meta.get("insight_summary") or m.record.text or "").strip()
+                    if insight_txt and insight_txt != m.record.text:
+                        m.record.text = insight_txt
+                    cleaned_candidates.append(m)
+                continue
             if meta.get("proustian_cue_pointer"):
                 if meta.get("parent_episode_id") and m.relevance_score >= min_ptr_rel:
                     ptr_hits.append((float(m.relevance_score), str(meta["parent_episode_id"])))
@@ -528,7 +554,11 @@ class RetrievalAugmentersMixin:
         for m in memories:
             rec = m.record
             rmeta = rec.metadata or {}
-            if rmeta.get("proustian_cue_pointer") or rmeta.get("conway_tier") == "chapter_gist":
+            if (
+                rmeta.get("proustian_cue_pointer")
+                or rmeta.get("dmn_prospective")
+                or rmeta.get("conway_tier") == "chapter_gist"
+            ):
                 continue
             if str(rec.text or "").startswith(("[Chapter Summary", "[Prospective", "[Proustian")):
                 continue

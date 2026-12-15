@@ -5,9 +5,19 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Boolean, Column, DateTime, Float, Index, Integer, String, Text
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects.postgresql import ARRAY, JSON, UUID
-from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from ..core.config import get_embedding_dimensions
 
@@ -218,3 +228,110 @@ class ProceduralSkillModel(Base):
     __table_args__ = (
         Index("ix_procedural_skills_tenant_key", "tenant_id", "skill_key", unique=True),
     )
+
+
+class DMNStateModel(Base):
+    """Per-tenant DMN mind-wandering cursor, token budget, and cycle telemetry."""
+
+    __tablename__ = "dmn_state"
+
+    tenant_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    write_seq: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_explored_seq: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_cycle_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    tokens_used_hour: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    hour_window_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    cycles_completed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    preemptions_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+
+class DMNSampledPairModel(Base):
+    """Previously sampled DMN memory pairs to avoid redundant exploration."""
+
+    __tablename__ = "dmn_sampled_pairs"
+
+    tenant_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    pair_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    verdict: Mapped[str] = mapped_column(String(64), default="none", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(UTC).replace(tzinfo=None),
+    )
+
+    __table_args__ = (Index("ix_dmn_sampled_pairs_tenant_created", "tenant_id", "created_at"),)
+
+
+class DMNProspectiveTriggerModel(Base):
+    """Armed prospective triggers synthesized during idle DMN cycles."""
+
+    __tablename__ = "dmn_prospective_triggers"
+
+    memory_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    namespace: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    condition_cue: Mapped[str] = mapped_column(Text, nullable=False)
+    insight_summary: Mapped[str] = mapped_column(Text, nullable=False)
+    state: Mapped[str] = mapped_column(String(32), default="armed", nullable=False)
+    fire_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_fires: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    evidence_ids: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    last_fired_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(UTC).replace(tzinfo=None),
+    )
+
+    __table_args__ = (Index("ix_dmn_prospective_tenant_state", "tenant_id", "state"),)
+
+
+class DMNOutreachQueueModel(Base):
+    """Proactive DMN outreach queue for high-confidence insights and triggers."""
+
+    __tablename__ = "dmn_outreach_queue"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    namespace: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    dedup_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    trigger_memory_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    insight_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    urgency: Mapped[str] = mapped_column(String(32), default="high", nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, default=0.8, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    evidence_ids: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    feedback_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    snooze_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    webhook_delivered_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(UTC).replace(tzinfo=None),
+    )
+    acked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "dedup_key", name="uq_dmn_outreach_tenant_dedup"),
+        Index("ix_dmn_outreach_tenant_status", "tenant_id", "status"),
+    )
+
+
+class DMNWorkerLeaseModel(Base):
+    """Distributed worker lease with epoch fencing for DMN idle cycles."""
+
+    __tablename__ = "dmn_worker_leases"
+
+    lease_key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    worker_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    lease_epoch: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    acquired_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(UTC).replace(tzinfo=None),
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)

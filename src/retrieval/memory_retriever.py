@@ -904,7 +904,9 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 1 for r in raw_results if r.retrieval_source == "prospective_parent"
             )
             had_prospective_cues = any(
-                (r.record.metadata or {}).get("is_prospective_index") for r in raw_results
+                (r.record.metadata or {}).get("is_prospective_index")
+                and not (r.record.metadata or {}).get("dmn_prospective")
+                for r in raw_results
             )
             extra_result_lists: list[list[RetrievedMemory]] = []
             bm25_hits: list[RetrievedMemory] = []
@@ -1227,6 +1229,20 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             non_tombstone_results: list[RetrievedMemory] = []
             tombstones_hidden = 0
             for cand in raw_results:
+                c_meta = getattr(cand.record, "metadata", None) or {}
+                if c_meta.get("dmn_prospective") or str(
+                    getattr(cand.record, "key", "") or ""
+                ).startswith("prospective_dmn:"):
+                    raw_st = getattr(cand.record, "status", "active")
+                    st_val = str(getattr(raw_st, "value", raw_st) or "active").strip().lower()
+                    if st_val != "active" or c_meta.get("prospective_consumed"):
+                        tombstones_hidden += 1
+                        continue
+                    insight_txt = str(
+                        c_meta.get("insight_summary") or cand.record.text or ""
+                    ).strip()
+                    if insight_txt and insight_txt != cand.record.text:
+                        cand.record.text = insight_txt
                 if _is_hidden_tombstone(cand):
                     tombstones_hidden += 1
                 else:
@@ -1543,7 +1559,11 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
 
                 def _is_pure_episode(m: RetrievedMemory) -> bool:
                     meta = m.record.metadata or {}
-                    if meta.get("proustian_cue_pointer") or _is_chapter_gist_mem(m):
+                    if (
+                        meta.get("proustian_cue_pointer")
+                        or meta.get("dmn_prospective")
+                        or _is_chapter_gist_mem(m)
+                    ):
                         return False
                     if m.retrieval_source in ("facts", "constraints"):
                         return False
@@ -1575,10 +1595,17 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     and not (m.record.metadata or {}).get("proustian_cue_pointer")
                     and m.relevance_score >= 0.58
                 ]
+                prospective_pool = [
+                    m
+                    for m in wide_reranked
+                    if (m.record.metadata or {}).get("dmn_prospective")
+                    and m.relevance_score >= 0.45
+                ]
                 atomic_facts_pool = [
                     m
                     for m in wide_reranked
                     if not _is_pure_episode(m)
+                    and not (m.record.metadata or {}).get("dmn_prospective")
                     and m.record.type not in (MemoryType.CONSTRAINT, MemoryType.GOTCHA)
                     and not _is_chapter_gist_mem(m)
                     and m.relevance_score >= 0.58
@@ -1591,10 +1618,16 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     and m.relevance_score >= 0.62
                 ]
                 c_cap = 6 if is_cognitive_cue else (2 if routing_intent == "multi_hop" else 4)
-                f_cap = 3 if (is_cognitive_cue or routing_intent == "multi_hop") else 4
+                p_cap = 2
+                f_cap = max(
+                    1,
+                    (3 if (is_cognitive_cue or routing_intent == "multi_hop") else 4)
+                    - len(prospective_pool[:p_cap]),
+                )
                 g_cap = 0 if (is_cognitive_cue or routing_intent == "multi_hop") else 1
                 chosen_aux = (
                     constraints_pool[:c_cap]
+                    + prospective_pool[:p_cap]
                     + atomic_facts_pool[:f_cap]
                     + chapter_gists_pool[:g_cap]
                 )
@@ -1944,6 +1977,8 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     meta_copy = dict(packet.retrieval_meta or {})
                     meta_copy["intrinsic_injection"] = spec.to_dict()
                     packet.retrieval_meta = meta_copy
+                if should_record_access:
+                    await self._consume_dmn_prospective_triggers(tenant_id, packet.all_memories)
                 return packet
             injected_fallback = len(reranked)
             retrieval_meta["exclusion_summary"] = {
@@ -1987,11 +2022,67 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 meta_copy = dict(fallback_packet.retrieval_meta or {})
                 meta_copy["intrinsic_injection"] = spec.to_dict()
                 fallback_packet.retrieval_meta = meta_copy
+            if should_record_access:
+                await self._consume_dmn_prospective_triggers(
+                    tenant_id, fallback_packet.all_memories
+                )
             return fallback_packet
         finally:
             for _bg_task in (hyde_expand_task, dmn_task, proc_task):
                 if _bg_task is not None and not _bg_task.done():
                     _bg_task.cancel()
+
+    async def _consume_dmn_prospective_triggers(
+        self,
+        tenant_id: str,
+        memories: list[RetrievedMemory],
+    ) -> None:
+        """Atomically consume DMN prospective triggers surfaced in a committed read."""
+        if not memories:
+            return
+        hipp = getattr(self, "hippocampal", None) or getattr(
+            getattr(self, "retriever", None), "hippocampal", None
+        )
+        store = getattr(hipp, "store", None) if hipp is not None else None
+        consume_fn = getattr(store, "dmn_try_consume_trigger", None) if store is not None else None
+        if not callable(consume_fn):
+            return
+
+        any_consumed = False
+        for m in memories:
+            rec = getattr(m, "record", None)
+            if rec is None:
+                continue
+            meta = getattr(rec, "metadata", None) or {}
+            if not (
+                meta.get("dmn_prospective")
+                or str(getattr(rec, "key", "") or "").startswith("prospective_dmn:")
+            ):
+                continue
+            try:
+                res = consume_fn(str(rec.id))
+                consumed = await res if inspect.isawaitable(res) else res
+                if consumed:
+                    any_consumed = True
+            except Exception as exc:
+                _logger.debug(
+                    "dmn_prospective_consume_failed",
+                    tenant_id=tenant_id,
+                    memory_id=str(rec.id),
+                    error=str(exc),
+                )
+
+        if any_consumed:
+            try:
+                from ..subconscious import resonance_index as ri
+
+                getter = getattr(ri, "get_default_resonance_registry", None) or getattr(
+                    ri, "get_tenant_resonance_registry", None
+                )
+                if getter is not None:
+                    getter().invalidate(tenant_id)
+            except Exception:
+                pass
 
     async def _session_ior_multihop_probe(
         self,

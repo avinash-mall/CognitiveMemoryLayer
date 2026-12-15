@@ -6,12 +6,13 @@ import inspect
 import json
 import os
 import traceback
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..core.config import get_settings
 from ..core.exceptions import MemoryAccessDenied, MemoryNotFoundError
@@ -22,6 +23,12 @@ from .auth import AuthContext, get_auth_context, require_admin_permission, requi
 from .schemas import (
     CreateSessionRequest,
     CreateSessionResponse,
+    DMNOutreachAckRequest,
+    DMNOutreachAckResponse,
+    DMNOutreachListResponse,
+    DMNRunRequest,
+    DMNRunResponse,
+    DMNStatusResponse,
     FeedbackRequest,
     FeedbackResponse,
     ForgetRequest,
@@ -65,6 +72,25 @@ def get_orchestrator(request: Request) -> MemoryOrchestrator:
 def _safe_500_detail(e: Exception) -> str:
     """SEC-04: avoid leaking internal details in 500 responses unless debug."""
     return str(e) if get_settings().debug else "Internal server error"
+
+
+@asynccontextmanager
+async def _track_foreground_if_supported(
+    orchestrator: Any,
+    tenant_id: str,
+    *,
+    is_mutation: bool = False,
+):
+    """Wrap foreground generation in SalienceActivityTracker when available (safe on stubs/mocks)."""
+    tracker = getattr(orchestrator, "activity_tracker", None)
+    track_fn = getattr(tracker, "track_foreground", None) if tracker is not None else None
+    if tracker is not None and callable(track_fn):
+        cm = track_fn(tenant_id, is_mutation=is_mutation)
+        if hasattr(cm, "__aenter__") and hasattr(cm, "__aexit__"):
+            async with cm:
+                yield
+            return
+    yield
 
 
 def _to_memory_item(mem) -> MemoryItem:
@@ -1165,282 +1191,285 @@ async def generate_with_intrinsic_memory(
     query = body.query or body.prompt
 
     try:
-        get_runtime_fn = _resolve_intrinsic_symbol("get_intrinsic_runtime", ("runtime",))
-        runtime = get_runtime_fn() if callable(get_runtime_fn) else None
-        hf_registered = _is_hf_model_registered(runtime, effective_model)
+        async with _track_foreground_if_supported(orchestrator, auth.tenant_id, is_mutation=False):
+            get_runtime_fn = _resolve_intrinsic_symbol("get_intrinsic_runtime", ("runtime",))
+            runtime = get_runtime_fn() if callable(get_runtime_fn) else None
+            hf_registered = _is_hf_model_registered(runtime, effective_model)
 
-        if body.subconscious and getattr(settings.features, "subconscious_recall_enabled", True):
-            if body.provider == "hf_whitebox":
-                if runtime is None or not callable(
-                    getattr(runtime, "stream_hf_subconscious", None)
-                ):
+            if body.subconscious and getattr(
+                settings.features, "subconscious_recall_enabled", True
+            ):
+                if body.provider == "hf_whitebox":
+                    if runtime is None or not callable(
+                        getattr(runtime, "stream_hf_subconscious", None)
+                    ):
+                        raise HTTPException(
+                            status_code=501,
+                            detail="White-box HuggingFace subconscious runtime is unavailable.",
+                        )
+                    if not hf_registered:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Model '{effective_model}' is not registered in the white-box HF runtime.",
+                        )
+
+                from ..subconscious.stream_orchestrator import SubconsciousStreamOrchestrator
+
+                sub_cfg = _build_subconscious_config(body, settings)
+                res = await SubconsciousStreamOrchestrator(orchestrator, runtime=runtime).generate(
+                    tenant_id=auth.tenant_id,
+                    prompt=body.prompt,
+                    query=query,
+                    target_model=effective_model,
+                    provider=body.provider,
+                    system_prompt=body.system_prompt,
+                    session_id=body.session_id,
+                    namespace=body.namespace,
+                    max_results=body.max_results,
+                    max_new_tokens=body.max_new_tokens,
+                    temperature=body.temperature,
+                    fast_mode=body.fast_mode,
+                    store_turn=body.store_turn,
+                    subconscious_config=sub_cfg,
+                )
+                provider_used = str(res.get("provider_used") or body.provider)
+                INTRINSIC_GENERATIONS.labels(provider=provider_used, status="success").inc()
+                recalls = [
+                    SubconsciousRecallItem.model_validate(item)
+                    for item in (res.get("subconscious_recalls") or [])
+                ]
+                return IntrinsicGenerateResponse(
+                    text=str(res.get("text") or ""),
+                    target_model=str(res.get("target_model") or effective_model),
+                    provider_used=provider_used,
+                    memories_retrieved=int(res.get("memories_retrieved") or 0),
+                    selected_depths=list(res.get("selected_depths") or []),
+                    applied_mechanisms=list(res.get("applied_mechanisms") or []),
+                    intrinsic_injection=res.get("intrinsic_injection"),
+                    elapsed_ms=float(res.get("elapsed_ms") or 0.0),
+                    subconscious_recalls=recalls,
+                    internal_context_text=res.get("internal_context_text"),
+                    stream_interrupts=int(res.get("stream_interrupts") or 0),
+                )
+
+            read_kwargs: dict[str, Any] = {
+                "tenant_id": auth.tenant_id,
+                "query": query,
+                "max_results": body.max_results,
+                "target_model": effective_model,
+                "skip_llm_probing": body.fast_mode,
+            }
+            if body.namespace is not None:
+                read_kwargs["namespace"] = body.namespace
+            if body.session_id is not None:
+                read_kwargs["working_memory_scope_id"] = body.session_id
+
+            try:
+                packet = await orchestrator.read(**read_kwargs)
+            except TypeError as exc:
+                err_msg = str(exc)
+                if "target_model" in err_msg:
+                    read_kwargs.pop("target_model", None)
+                if "skip_llm_probing" in err_msg:
+                    read_kwargs.pop("skip_llm_probing", None)
+                packet = await orchestrator.read(**read_kwargs)
+
+            raw_spec = (getattr(packet, "retrieval_meta", None) or {}).get("intrinsic_injection")
+            spec_dict: dict[str, Any] = raw_spec if isinstance(raw_spec, dict) else {}
+
+            from ..retrieval.packet_builder import MemoryPacketBuilder
+
+            llm_context = MemoryPacketBuilder().to_llm_context(
+                packet,
+                prepend_synaptic_prefix=True,
+            )
+            full_system_prompt = (
+                f"{llm_context}\n\n{body.system_prompt}" if llm_context else body.system_prompt
+            )
+
+            applied_mechanisms: list[str] = []
+            provider_used = body.provider
+
+            if body.provider == "hf_whitebox" or (body.provider == "auto" and hf_registered):
+                if runtime is None or not callable(getattr(runtime, "generate_hf", None)):
                     raise HTTPException(
                         status_code=501,
-                        detail="White-box HuggingFace subconscious runtime is unavailable.",
+                        detail="White-box HuggingFace intrinsic runtime is unavailable.",
                     )
                 if not hf_registered:
                     raise HTTPException(
                         status_code=400,
                         detail=f"Model '{effective_model}' is not registered in the white-box HF runtime.",
                     )
-
-            from ..subconscious.stream_orchestrator import SubconsciousStreamOrchestrator
-
-            sub_cfg = _build_subconscious_config(body, settings)
-            res = await SubconsciousStreamOrchestrator(orchestrator, runtime=runtime).generate(
-                tenant_id=auth.tenant_id,
-                prompt=body.prompt,
-                query=query,
-                target_model=effective_model,
-                provider=body.provider,
-                system_prompt=body.system_prompt,
-                session_id=body.session_id,
-                namespace=body.namespace,
-                max_results=body.max_results,
-                max_new_tokens=body.max_new_tokens,
-                temperature=body.temperature,
-                fast_mode=body.fast_mode,
-                store_turn=body.store_turn,
-                subconscious_config=sub_cfg,
-            )
-            provider_used = str(res.get("provider_used") or body.provider)
-            INTRINSIC_GENERATIONS.labels(provider=provider_used, status="success").inc()
-            recalls = [
-                SubconsciousRecallItem.model_validate(item)
-                for item in (res.get("subconscious_recalls") or [])
-            ]
-            return IntrinsicGenerateResponse(
-                text=str(res.get("text") or ""),
-                target_model=str(res.get("target_model") or effective_model),
-                provider_used=provider_used,
-                memories_retrieved=int(res.get("memories_retrieved") or 0),
-                selected_depths=list(res.get("selected_depths") or []),
-                applied_mechanisms=list(res.get("applied_mechanisms") or []),
-                intrinsic_injection=res.get("intrinsic_injection"),
-                elapsed_ms=float(res.get("elapsed_ms") or 0.0),
-                subconscious_recalls=recalls,
-                internal_context_text=res.get("internal_context_text"),
-                stream_interrupts=int(res.get("stream_interrupts") or 0),
-            )
-
-        read_kwargs: dict[str, Any] = {
-            "tenant_id": auth.tenant_id,
-            "query": query,
-            "max_results": body.max_results,
-            "target_model": effective_model,
-            "skip_llm_probing": body.fast_mode,
-        }
-        if body.namespace is not None:
-            read_kwargs["namespace"] = body.namespace
-        if body.session_id is not None:
-            read_kwargs["working_memory_scope_id"] = body.session_id
-
-        try:
-            packet = await orchestrator.read(**read_kwargs)
-        except TypeError as exc:
-            err_msg = str(exc)
-            if "target_model" in err_msg:
-                read_kwargs.pop("target_model", None)
-            if "skip_llm_probing" in err_msg:
-                read_kwargs.pop("skip_llm_probing", None)
-            packet = await orchestrator.read(**read_kwargs)
-
-        raw_spec = (getattr(packet, "retrieval_meta", None) or {}).get("intrinsic_injection")
-        spec_dict: dict[str, Any] = raw_spec if isinstance(raw_spec, dict) else {}
-
-        from ..retrieval.packet_builder import MemoryPacketBuilder
-
-        llm_context = MemoryPacketBuilder().to_llm_context(
-            packet,
-            prepend_synaptic_prefix=True,
-        )
-        full_system_prompt = (
-            f"{llm_context}\n\n{body.system_prompt}" if llm_context else body.system_prompt
-        )
-
-        applied_mechanisms: list[str] = []
-        provider_used = body.provider
-
-        if body.provider == "hf_whitebox" or (body.provider == "auto" and hf_registered):
-            if runtime is None or not callable(getattr(runtime, "generate_hf", None)):
-                raise HTTPException(
-                    status_code=501,
-                    detail="White-box HuggingFace intrinsic runtime is unavailable.",
-                )
-            if not hf_registered:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Model '{effective_model}' is not registered in the white-box HF runtime.",
-                )
-            hf_result = await asyncio.to_thread(
-                runtime.generate_hf,
-                effective_model,
-                body.prompt,
-                packet,
-                max_new_tokens=body.max_new_tokens,
-                temperature=body.temperature,
-                tenant_id=auth.tenant_id,
-            )
-            if isinstance(hf_result, str):
-                generated_text = hf_result
-                applied_mechanisms = list(spec_dict.get("selected_depths") or [])
-            elif isinstance(hf_result, dict):
-                generated_text = str(hf_result.get("text", "") or "")
-                if isinstance(hf_result.get("spec"), dict):
-                    raw_spec = hf_result["spec"]
-                    spec_dict = raw_spec
-                applied_mechanisms = list(
-                    hf_result.get("applied_mechanisms")
-                    or hf_result.get("depths_applied")
-                    or spec_dict.get("selected_depths")
-                    or []
-                )
-            else:
-                generated_text = str(getattr(hf_result, "text", "") or "")
-                applied_mechanisms = list(
-                    getattr(hf_result, "applied_mechanisms", None)
-                    or getattr(hf_result, "depths_applied", None)
-                    or spec_dict.get("selected_depths")
-                    or []
-                )
-            provider_used = "hf_whitebox"
-        else:
-            from ..utils.llm import (
-                OpenAICompatibleClient,
-                _build_llm_client_from_config,
-                _content_or_warn,
-            )
-
-            cfg_provider = (settings.llm_internal.provider or "openai").lower()
-            target_provider = cfg_provider if body.provider == "auto" else body.provider
-            if target_provider in ("anthropic", "claude", "gemini"):
-                api_key = (
-                    settings.llm_internal.api_key
-                    or os.environ.get("OPENAI_API_KEY")
-                    or os.environ.get("OPENROUTER_API_KEY")
-                    or ""
-                )
-                client = _build_llm_client_from_config(
-                    provider=target_provider,
-                    model=effective_model,
-                    api_key=api_key,
-                    base_url=settings.llm_internal.base_url,
-                    env_prefix="LLM_INTERNAL",
-                    extra_body=settings.llm_internal.extra_body,
-                )
-                generated_text = await client.complete(
+                hf_result = await asyncio.to_thread(
+                    runtime.generate_hf,
+                    effective_model,
                     body.prompt,
+                    packet,
+                    max_new_tokens=body.max_new_tokens,
                     temperature=body.temperature,
-                    max_tokens=body.max_new_tokens,
-                    system_prompt=full_system_prompt,
+                    tenant_id=auth.tenant_id,
                 )
-                provider_used = (
-                    "anthropic" if target_provider in ("anthropic", "claude") else "gemini"
-                )
-                if spec_dict.get("canonical_kv_prefix"):
-                    applied_mechanisms.append("synaptic_kv")
+                if isinstance(hf_result, str):
+                    generated_text = hf_result
+                    applied_mechanisms = list(spec_dict.get("selected_depths") or [])
+                elif isinstance(hf_result, dict):
+                    generated_text = str(hf_result.get("text", "") or "")
+                    if isinstance(hf_result.get("spec"), dict):
+                        raw_spec = hf_result["spec"]
+                        spec_dict = raw_spec
+                    applied_mechanisms = list(
+                        hf_result.get("applied_mechanisms")
+                        or hf_result.get("depths_applied")
+                        or spec_dict.get("selected_depths")
+                        or []
+                    )
+                else:
+                    generated_text = str(getattr(hf_result, "text", "") or "")
+                    applied_mechanisms = list(
+                        getattr(hf_result, "applied_mechanisms", None)
+                        or getattr(hf_result, "depths_applied", None)
+                        or spec_dict.get("selected_depths")
+                        or []
+                    )
+                provider_used = "hf_whitebox"
             else:
-                vllm_lora_routing = bool(getattr(intrinsic_cfg, "vllm_lora_routing", False))
-                lora_adapter_id = spec_dict.get("lora_adapter_id")
-                request_model = (
-                    str(lora_adapter_id)
-                    if (vllm_lora_routing and lora_adapter_id)
-                    else effective_model
-                )
-                oai_client = OpenAICompatibleClient(model=request_model)
-                base_url = str(
-                    getattr(oai_client, "_base_url", "")
-                    or getattr(getattr(oai_client, "client", None), "base_url", "")
-                    or ""
-                ).rstrip("/")
-                endpoint_key = f"{base_url}::{oai_client.model}"
-                raw_logit_bias = spec_dict.get("logit_bias")
-                logit_bias_ok = (
-                    isinstance(raw_logit_bias, dict)
-                    and bool(raw_logit_bias)
-                    and spec_dict.get("logit_bias_compatible", True) is not False
-                    and spec_dict.get("logit_bias_applicable", True) is not False
-                    and endpoint_key not in _NO_LOGIT_BIAS_ENDPOINTS
+                from ..utils.llm import (
+                    OpenAICompatibleClient,
+                    _build_llm_client_from_config,
+                    _content_or_warn,
                 )
 
-                if (
-                    logit_bias_ok
-                    and hasattr(oai_client, "client")
-                    and hasattr(oai_client.client, "chat")
-                ):
-                    messages: list[dict[str, str]] = []
-                    if full_system_prompt:
-                        messages.append({"role": "system", "content": full_system_prompt})
-                    messages.append({"role": "user", "content": body.prompt})
-                    try:
-                        response = await oai_client.client.chat.completions.create(
-                            model=oai_client.model,
-                            messages=messages,  # type: ignore[arg-type]
-                            temperature=body.temperature,
-                            max_tokens=body.max_new_tokens,
-                            logit_bias=raw_logit_bias,
-                            extra_body=oai_client.extra_body,
-                        )
-                        generated_text = _content_or_warn(
-                            response, where="intrinsic_generate", max_tokens=body.max_new_tokens
-                        )
-                        applied_mechanisms.append("logit")
-                    except Exception as exc:
-                        err_lower = str(exc).lower()
-                        if any(
-                            tok in err_lower
-                            for tok in ("logit_bias", "400", "422", "invalid_request")
-                        ):
-                            _NO_LOGIT_BIAS_ENDPOINTS.add(endpoint_key)
-                            logger.warning(
-                                "intrinsic_logit_bias_unsupported_fallback",
-                                endpoint=endpoint_key,
-                                error=str(exc),
-                            )
-                            generated_text = await oai_client.complete(
-                                body.prompt,
-                                temperature=body.temperature,
-                                max_tokens=body.max_new_tokens,
-                                system_prompt=full_system_prompt,
-                            )
-                        else:
-                            raise
-                else:
-                    generated_text = await oai_client.complete(
+                cfg_provider = (settings.llm_internal.provider or "openai").lower()
+                target_provider = cfg_provider if body.provider == "auto" else body.provider
+                if target_provider in ("anthropic", "claude", "gemini"):
+                    api_key = (
+                        settings.llm_internal.api_key
+                        or os.environ.get("OPENAI_API_KEY")
+                        or os.environ.get("OPENROUTER_API_KEY")
+                        or ""
+                    )
+                    client = _build_llm_client_from_config(
+                        provider=target_provider,
+                        model=effective_model,
+                        api_key=api_key,
+                        base_url=settings.llm_internal.base_url,
+                        env_prefix="LLM_INTERNAL",
+                        extra_body=settings.llm_internal.extra_body,
+                    )
+                    generated_text = await client.complete(
                         body.prompt,
                         temperature=body.temperature,
                         max_tokens=body.max_new_tokens,
                         system_prompt=full_system_prompt,
                     )
-                if spec_dict.get("canonical_kv_prefix"):
-                    applied_mechanisms.append("synaptic_kv")
-                if vllm_lora_routing and lora_adapter_id:
-                    applied_mechanisms.append("weight_lora")
-                provider_used = "openai_compatible"
+                    provider_used = (
+                        "anthropic" if target_provider in ("anthropic", "claude") else "gemini"
+                    )
+                    if spec_dict.get("canonical_kv_prefix"):
+                        applied_mechanisms.append("synaptic_kv")
+                else:
+                    vllm_lora_routing = bool(getattr(intrinsic_cfg, "vllm_lora_routing", False))
+                    lora_adapter_id = spec_dict.get("lora_adapter_id")
+                    request_model = (
+                        str(lora_adapter_id)
+                        if (vllm_lora_routing and lora_adapter_id)
+                        else effective_model
+                    )
+                    oai_client = OpenAICompatibleClient(model=request_model)
+                    base_url = str(
+                        getattr(oai_client, "_base_url", "")
+                        or getattr(getattr(oai_client, "client", None), "base_url", "")
+                        or ""
+                    ).rstrip("/")
+                    endpoint_key = f"{base_url}::{oai_client.model}"
+                    raw_logit_bias = spec_dict.get("logit_bias")
+                    logit_bias_ok = (
+                        isinstance(raw_logit_bias, dict)
+                        and bool(raw_logit_bias)
+                        and spec_dict.get("logit_bias_compatible", True) is not False
+                        and spec_dict.get("logit_bias_applicable", True) is not False
+                        and endpoint_key not in _NO_LOGIT_BIAS_ENDPOINTS
+                    )
 
-        INTRINSIC_GENERATIONS.labels(provider=provider_used, status="success").inc()
+                    if (
+                        logit_bias_ok
+                        and hasattr(oai_client, "client")
+                        and hasattr(oai_client.client, "chat")
+                    ):
+                        messages: list[dict[str, str]] = []
+                        if full_system_prompt:
+                            messages.append({"role": "system", "content": full_system_prompt})
+                        messages.append({"role": "user", "content": body.prompt})
+                        try:
+                            response = await oai_client.client.chat.completions.create(
+                                model=oai_client.model,
+                                messages=messages,  # type: ignore[arg-type]
+                                temperature=body.temperature,
+                                max_tokens=body.max_new_tokens,
+                                logit_bias=raw_logit_bias,
+                                extra_body=oai_client.extra_body,
+                            )
+                            generated_text = _content_or_warn(
+                                response, where="intrinsic_generate", max_tokens=body.max_new_tokens
+                            )
+                            applied_mechanisms.append("logit")
+                        except Exception as exc:
+                            err_lower = str(exc).lower()
+                            if any(
+                                tok in err_lower
+                                for tok in ("logit_bias", "400", "422", "invalid_request")
+                            ):
+                                _NO_LOGIT_BIAS_ENDPOINTS.add(endpoint_key)
+                                logger.warning(
+                                    "intrinsic_logit_bias_unsupported_fallback",
+                                    endpoint=endpoint_key,
+                                    error=str(exc),
+                                )
+                                generated_text = await oai_client.complete(
+                                    body.prompt,
+                                    temperature=body.temperature,
+                                    max_tokens=body.max_new_tokens,
+                                    system_prompt=full_system_prompt,
+                                )
+                            else:
+                                raise
+                    else:
+                        generated_text = await oai_client.complete(
+                            body.prompt,
+                            temperature=body.temperature,
+                            max_tokens=body.max_new_tokens,
+                            system_prompt=full_system_prompt,
+                        )
+                    if spec_dict.get("canonical_kv_prefix"):
+                        applied_mechanisms.append("synaptic_kv")
+                    if vllm_lora_routing and lora_adapter_id:
+                        applied_mechanisms.append("weight_lora")
+                    provider_used = "openai_compatible"
 
-        if body.store_turn:
-            await orchestrator.write(
-                tenant_id=auth.tenant_id,
-                content=f"User: {body.prompt}\nAssistant: {generated_text}",
-                session_id=body.session_id,
-                namespace=body.namespace,
-                context_tags=["conversation", "intrinsic_generate"],
-                metadata={"target_model": effective_model, "provider": provider_used},
+            INTRINSIC_GENERATIONS.labels(provider=provider_used, status="success").inc()
+
+            if body.store_turn:
+                await orchestrator.write(
+                    tenant_id=auth.tenant_id,
+                    content=f"User: {body.prompt}\nAssistant: {generated_text}",
+                    session_id=body.session_id,
+                    namespace=body.namespace,
+                    context_tags=["conversation", "intrinsic_generate"],
+                    metadata={"target_model": effective_model, "provider": provider_used},
+                )
+
+            elapsed_ms = round((datetime.now(UTC) - start).total_seconds() * 1000, 2)
+            return IntrinsicGenerateResponse(
+                text=generated_text,
+                target_model=effective_model,
+                provider_used=provider_used,
+                memories_retrieved=len(getattr(packet, "all_memories", []) or []),
+                selected_depths=list(spec_dict.get("selected_depths") or []),
+                applied_mechanisms=applied_mechanisms,
+                intrinsic_injection=raw_spec if isinstance(raw_spec, dict) else None,
+                elapsed_ms=elapsed_ms,
             )
-
-        elapsed_ms = round((datetime.now(UTC) - start).total_seconds() * 1000, 2)
-        return IntrinsicGenerateResponse(
-            text=generated_text,
-            target_model=effective_model,
-            provider_used=provider_used,
-            memories_retrieved=len(getattr(packet, "all_memories", []) or []),
-            selected_depths=list(spec_dict.get("selected_depths") or []),
-            applied_mechanisms=applied_mechanisms,
-            intrinsic_injection=raw_spec if isinstance(raw_spec, dict) else None,
-            elapsed_ms=elapsed_ms,
-        )
     except HTTPException:
         INTRINSIC_GENERATIONS.labels(provider=body.provider, status="error").inc()
         raise
@@ -1493,37 +1522,40 @@ async def generate_with_intrinsic_memory_stream(
 
         summary_ev: dict[str, Any] = {}
         try:
-            stream_orch = SubconsciousStreamOrchestrator(orchestrator, runtime=runtime)
-            async for ev in stream_orch.stream_generate(
-                tenant_id=auth.tenant_id,
-                prompt=body.prompt,
-                query=query,
-                target_model=effective_model,
-                provider=body.provider,
-                system_prompt=body.system_prompt,
-                session_id=body.session_id,
-                namespace=body.namespace,
-                max_results=body.max_results,
-                max_new_tokens=body.max_new_tokens,
-                temperature=body.temperature,
-                fast_mode=body.fast_mode,
-                store_turn=body.store_turn,
-                subconscious_config=sub_cfg,
+            async with _track_foreground_if_supported(
+                orchestrator, auth.tenant_id, is_mutation=False
             ):
-                ev_name = str(ev.get("event") or "token")
-                if ev_name == "summary":
-                    summary_ev = ev
-                yield f"event: {ev_name}\ndata: {json.dumps(ev, default=str)}\n\n"
+                stream_orch = SubconsciousStreamOrchestrator(orchestrator, runtime=runtime)
+                async for ev in stream_orch.stream_generate(
+                    tenant_id=auth.tenant_id,
+                    prompt=body.prompt,
+                    query=query,
+                    target_model=effective_model,
+                    provider=body.provider,
+                    system_prompt=body.system_prompt,
+                    session_id=body.session_id,
+                    namespace=body.namespace,
+                    max_results=body.max_results,
+                    max_new_tokens=body.max_new_tokens,
+                    temperature=body.temperature,
+                    fast_mode=body.fast_mode,
+                    store_turn=body.store_turn,
+                    subconscious_config=sub_cfg,
+                ):
+                    ev_name = str(ev.get("event") or "token")
+                    if ev_name == "summary":
+                        summary_ev = ev
+                    yield f"event: {ev_name}\ndata: {json.dumps(ev, default=str)}\n\n"
 
-            provider_used = str(summary_ev.get("provider_used") or body.provider)
-            INTRINSIC_GENERATIONS.labels(provider=provider_used, status="success").inc()
-            done_meta = {
-                "elapsed_ms": summary_ev.get("elapsed_ms", 0.0),
-                "provider_used": provider_used,
-                "stream_interrupts": summary_ev.get("stream_interrupts", 0),
-                "subconscious_recalls": len(summary_ev.get("subconscious_recalls") or []),
-            }
-            yield f"event: done\ndata: {json.dumps(done_meta, default=str)}\n\n"
+                provider_used = str(summary_ev.get("provider_used") or body.provider)
+                INTRINSIC_GENERATIONS.labels(provider=provider_used, status="success").inc()
+                done_meta = {
+                    "elapsed_ms": summary_ev.get("elapsed_ms", 0.0),
+                    "provider_used": provider_used,
+                    "stream_interrupts": summary_ev.get("stream_interrupts", 0),
+                    "subconscious_recalls": len(summary_ev.get("subconscious_recalls") or []),
+                }
+                yield f"event: done\ndata: {json.dumps(done_meta, default=str)}\n\n"
         except Exception as e:
             INTRINSIC_GENERATIONS.labels(provider=body.provider, status="error").inc()
             logger.exception(
@@ -1581,3 +1613,157 @@ async def verify_intrinsic_steering(
     except Exception as e:
         logger.exception("verify_steering_failed", tenant_id=auth.tenant_id, error=str(e))
         raise HTTPException(status_code=500, detail=_safe_500_detail(e))
+
+
+# ---- Default Mode Network (DMN) Idle Consolidation & Outreach API ----
+
+
+@router.get("/memory/dmn/status", response_model=DMNStatusResponse)
+async def dmn_status(
+    auth: AuthContext = Depends(get_auth_context),
+    orchestrator: MemoryOrchestrator = Depends(get_orchestrator),
+):
+    """Return live DMN status, quiescence state, and host resource telemetry."""
+    try:
+        return await orchestrator.dmn_status(auth.tenant_id)
+    except Exception as e:
+        logger.exception("dmn_status_failed", tenant_id=auth.tenant_id, error=str(e))
+        raise HTTPException(status_code=500, detail=_safe_500_detail(e))
+
+
+@router.post("/memory/dmn/run", response_model=DMNRunResponse)
+async def dmn_run(
+    body: DMNRunRequest | None = None,
+    auth: AuthContext = Depends(require_write_permission),
+    orchestrator: MemoryOrchestrator = Depends(get_orchestrator),
+):
+    """Trigger a DMN idle consolidation, mind-wandering, and forgetting cycle."""
+    req = body or DMNRunRequest()
+    try:
+        return await orchestrator.dmn_run(
+            auth.tenant_id,
+            namespace=req.namespace,
+            force=req.force,
+            use_llm=req.use_llm,
+            run_rem_chain=req.run_rem_chain,
+            max_pairs=req.max_pairs,
+        )
+    except Exception as e:
+        logger.exception("dmn_run_failed", tenant_id=auth.tenant_id, error=str(e))
+        raise HTTPException(status_code=500, detail=_safe_500_detail(e))
+
+
+@router.get("/memory/dmn/outreach", response_model=DMNOutreachListResponse)
+async def dmn_outreach(
+    namespace: str | None = None,
+    status: str = "pending",
+    limit: int = Query(default=20, ge=1, le=100),
+    auth: AuthContext = Depends(get_auth_context),
+    orchestrator: MemoryOrchestrator = Depends(get_orchestrator),
+):
+    """List proactive DMN outreach items for the authenticated tenant."""
+    try:
+        return await orchestrator.dmn_outreach(
+            auth.tenant_id,
+            namespace=namespace,
+            status=status,
+            limit=limit,
+        )
+    except Exception as e:
+        logger.exception("dmn_outreach_failed", tenant_id=auth.tenant_id, error=str(e))
+        raise HTTPException(status_code=500, detail=_safe_500_detail(e))
+
+
+@router.post("/memory/dmn/outreach/{outreach_id}/ack", response_model=DMNOutreachAckResponse)
+async def dmn_ack_outreach(
+    outreach_id: str,
+    body: DMNOutreachAckRequest | None = None,
+    auth: AuthContext = Depends(require_write_permission),
+    orchestrator: MemoryOrchestrator = Depends(get_orchestrator),
+):
+    """Acknowledge, dismiss, or snooze a proactive DMN outreach item."""
+    req = body or DMNOutreachAckRequest()
+    try:
+        return await orchestrator.dmn_ack_outreach(
+            auth.tenant_id,
+            outreach_id,
+            action=req.action,
+            snooze_seconds=req.snooze_seconds,
+            feedback_note=req.feedback_note,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        logger.exception("dmn_ack_outreach_failed", tenant_id=auth.tenant_id, error=str(e))
+        raise HTTPException(status_code=500, detail=_safe_500_detail(e))
+
+
+@router.get("/memory/dmn/outreach/stream")
+async def dmn_outreach_stream(
+    namespace: str | None = None,
+    include_pending: bool = True,
+    max_events: int | None = Query(default=None, ge=1),
+    auth: AuthContext = Depends(get_auth_context),
+    orchestrator: MemoryOrchestrator = Depends(get_orchestrator),
+):
+    """Stream pending and live proactive DMN outreach items via Server-Sent Events."""
+    from starlette.responses import StreamingResponse
+
+    async def event_generator():
+        seen_ids: set[str] = set()
+        emitted = 0
+        if include_pending:
+            pending_resp = await orchestrator.dmn_outreach(
+                auth.tenant_id,
+                namespace=namespace,
+                status="pending",
+                limit=100,
+            )
+            for item in pending_resp.items:
+                seen_ids.add(item.id)
+                emitted += 1
+                yield f"data: {item.model_dump_json()}\n\n"
+                if max_events is not None and emitted >= max_events:
+                    return
+
+        sub_iter = orchestrator.dmn_subscribe_outreach(
+            auth.tenant_id, namespace=namespace
+        ).__aiter__()
+        pending_next: asyncio.Task[Any] | None = None
+        try:
+            while True:
+                if pending_next is None:
+                    pending_next = asyncio.create_task(sub_iter.__anext__())
+                try:
+                    item = await asyncio.wait_for(asyncio.shield(pending_next), timeout=15.0)
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                except StopAsyncIteration:
+                    pending_next = None
+                    break
+                pending_next = None
+                if item.id not in seen_ids:
+                    seen_ids.add(item.id)
+                    emitted += 1
+                    yield f"data: {item.model_dump_json()}\n\n"
+                    if max_events is not None and emitted >= max_events:
+                        return
+        except asyncio.CancelledError:
+            return
+        finally:
+            if pending_next is not None and not pending_next.done():
+                pending_next.cancel()
+                await asyncio.gather(pending_next, return_exceptions=True)
+            aclose = getattr(sub_iter, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    pass
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

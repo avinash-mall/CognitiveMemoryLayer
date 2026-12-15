@@ -8,7 +8,10 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Literal, cast
+from urllib.parse import quote as url_quote
 from uuid import UUID
+
+import httpx
 
 from cml import _endpoints as ep
 from cml.config import CMLConfig
@@ -39,6 +42,11 @@ from cml.models import (
     DashboardTenantsResponse,
     DashboardTimelineResponse,
     DashboardWriteSimulationResponse,
+    DMNOutreachAckResponse,
+    DMNOutreachItem,
+    DMNOutreachListResponse,
+    DMNRunResponse,
+    DMNStatusResponse,
     FeedbackResponse,
     ForgetResponse,
     GraphExploreResponse,
@@ -65,6 +73,7 @@ from cml.models import (
     WriteResponse,
 )
 from cml.transport import AsyncHTTPTransport
+from cml.transport.http import API_PREFIX, _raise_for_status
 from cml.utils.converters import dashboard_item_to_memory_item
 from cml.utils.logging import logger
 
@@ -789,6 +798,110 @@ class AsyncCognitiveMemoryLayer:
         return SteeringVerificationResponse.model_validate(
             await self._transport.request("POST", "/memory/verify_steering", json=body)
         )
+
+    async def dmn_status(self) -> DMNStatusResponse:
+        """Return current Default Mode Network status, quiescence, and resource telemetry."""
+        self._ensure_same_loop()
+        return DMNStatusResponse.model_validate(
+            await self._transport.request("GET", "/memory/dmn/status")
+        )
+
+    async def dmn_run(
+        self,
+        *,
+        namespace: str | None = None,
+        force: bool = False,
+        use_llm: bool | None = None,
+        run_rem_chain: bool = True,
+        max_pairs: int | None = None,
+    ) -> DMNRunResponse:
+        """Trigger a Default Mode Network idle consolidation and mind-wandering cycle."""
+        self._ensure_same_loop()
+        body = ep.build_dmn_run_body(
+            namespace=namespace,
+            force=force,
+            use_llm=use_llm,
+            run_rem_chain=run_rem_chain,
+            max_pairs=max_pairs,
+        )
+        return DMNRunResponse.model_validate(
+            await self._transport.request("POST", "/memory/dmn/run", json=body)
+        )
+
+    async def dmn_outreach(
+        self,
+        *,
+        namespace: str | None = None,
+        status: str = "pending",
+        limit: int = 20,
+    ) -> DMNOutreachListResponse:
+        """List proactive Default Mode Network outreach items."""
+        self._ensure_same_loop()
+        params = ep.build_dmn_outreach_params(namespace=namespace, status=status, limit=limit)
+        return DMNOutreachListResponse.model_validate(
+            await self._transport.request("GET", "/memory/dmn/outreach", params=params)
+        )
+
+    async def dmn_ack_outreach(
+        self,
+        outreach_id: str,
+        *,
+        action: str = "ack",
+        snooze_seconds: int | None = None,
+        feedback_note: str | None = None,
+    ) -> DMNOutreachAckResponse:
+        """Acknowledge, dismiss, or snooze a proactive DMN outreach item."""
+        self._ensure_same_loop()
+        body = ep.build_dmn_ack_body(
+            action=action,
+            snooze_seconds=snooze_seconds,
+            feedback_note=feedback_note,
+        )
+        path = f"/memory/dmn/outreach/{url_quote(str(outreach_id), safe='')}/ack"
+        return DMNOutreachAckResponse.model_validate(
+            await self._transport.request("POST", path, json=body)
+        )
+
+    async def dmn_outreach_stream(
+        self,
+        *,
+        namespace: str | None = None,
+        include_pending: bool = True,
+        max_events: int | None = None,
+    ) -> AsyncIterator[DMNOutreachItem]:
+        """Stream proactive DMN outreach items via Server-Sent Events (SSE)."""
+        self._ensure_same_loop()
+        params = ep.build_dmn_outreach_stream_params(
+            namespace=namespace,
+            include_pending=include_pending,
+            max_events=max_events,
+        )
+        url = f"{API_PREFIX}/memory/dmn/outreach/stream"
+        headers = dict(self._transport._build_headers())
+        headers["Accept"] = "text/event-stream"
+        try:
+            async with self._transport.client.stream(
+                "GET", url, params=params, headers=headers
+            ) as resp:
+                if not resp.is_success:
+                    with contextlib.suppress(Exception):
+                        await resp.aread()
+                _raise_for_status(resp)
+                event_type = "message"
+                yielded = 0
+                async for line in resp.aiter_lines():
+                    event_type, item, should_stop = ep.parse_dmn_outreach_sse_line(line, event_type)
+                    if should_stop:
+                        return
+                    if item is not None:
+                        yield item
+                        yielded += 1
+                        if max_events is not None and yielded >= max_events:
+                            return
+        except httpx.ConnectError as e:
+            raise ConnectionError(f"Failed to connect to {self._config.base_url}: {e}") from e
+        except httpx.TimeoutException as e:
+            raise TimeoutError(f"Request timed out after {self._config.timeout}s: {e}") from e
 
     # ---- Admin & Dashboard operations ----
 
@@ -1937,6 +2050,68 @@ class AsyncNamespacedClient:
             top_k_logits=top_k_logits,
             fast_mode=fast_mode,
         )
+
+    async def dmn_status(self) -> DMNStatusResponse:
+        return await self._parent.dmn_status()
+
+    async def dmn_run(
+        self,
+        *,
+        namespace: str | None = None,
+        force: bool = False,
+        use_llm: bool | None = None,
+        run_rem_chain: bool = True,
+        max_pairs: int | None = None,
+    ) -> DMNRunResponse:
+        return await self._parent.dmn_run(
+            namespace=namespace if namespace is not None else self._namespace,
+            force=force,
+            use_llm=use_llm,
+            run_rem_chain=run_rem_chain,
+            max_pairs=max_pairs,
+        )
+
+    async def dmn_outreach(
+        self,
+        *,
+        namespace: str | None = None,
+        status: str = "pending",
+        limit: int = 20,
+    ) -> DMNOutreachListResponse:
+        return await self._parent.dmn_outreach(
+            namespace=namespace if namespace is not None else self._namespace,
+            status=status,
+            limit=limit,
+        )
+
+    async def dmn_ack_outreach(
+        self,
+        outreach_id: str,
+        *,
+        action: str = "ack",
+        snooze_seconds: int | None = None,
+        feedback_note: str | None = None,
+    ) -> DMNOutreachAckResponse:
+        return await self._parent.dmn_ack_outreach(
+            outreach_id,
+            action=action,
+            snooze_seconds=snooze_seconds,
+            feedback_note=feedback_note,
+        )
+
+    async def dmn_outreach_stream(
+        self,
+        *,
+        namespace: str | None = None,
+        include_pending: bool = True,
+        max_events: int | None = None,
+    ) -> AsyncIterator[DMNOutreachItem]:
+        async for item in self._parent.dmn_outreach_stream(
+            namespace=namespace if namespace is not None else self._namespace,
+            include_pending=include_pending,
+            max_events=max_events,
+        ):
+            yield item
 
     async def consolidate(self, **kwargs: Any) -> dict[str, Any]:
         return await self._parent.consolidate(**kwargs)

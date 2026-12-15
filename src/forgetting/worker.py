@@ -10,7 +10,7 @@ from ..consolidation.liveness_expiry import (
     STATE_IDLE,
     StreamLivenessMonitor,
 )
-from ..core.enums import MemoryStatus
+from ..core.enums import MemoryStatus, MemoryType
 from ..storage.base import MemoryStoreBase
 from ..utils.llm import LLMClient
 from ..utils.logging_config import get_logger
@@ -100,6 +100,7 @@ class ForgettingWorker:
         max_memories: int = 5000,
         dry_run: bool = False,
         coverage_attestation: dict[str, Any] | None = None,
+        only_consolidated_older_than_days: int | None = None,
     ) -> ForgettingReport:
         """Run forgetting process for a user."""
         started = datetime.now(UTC)
@@ -115,6 +116,26 @@ class ForgettingWorker:
             filters={"status": MemoryStatus.ACTIVE.value},
             limit=max_memories,
         )
+
+        if only_consolidated_older_than_days is not None and memories:
+            exempt_ephemeral = {MemoryType.SCRATCH.value, MemoryType.TASK_STATE.value}
+            filtered_memories = []
+            for mem in memories:
+                m_type = mem.type.value if hasattr(mem.type, "value") else str(mem.type)
+                if m_type in exempt_ephemeral:
+                    filtered_memories.append(mem)
+                    continue
+                meta = mem.metadata if isinstance(mem.metadata, dict) else {}
+                is_consolidated = bool(meta.get("consolidated") or meta.get("window_consolidated"))
+                if not is_consolidated:
+                    continue
+                ts = mem.timestamp
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=UTC)
+                age_days = (started - ts).total_seconds() / 86400.0
+                if age_days >= only_consolidated_older_than_days:
+                    filtered_memories.append(mem)
+            memories = filtered_memories
 
         if not memories:
             done_empty = datetime.now(UTC)

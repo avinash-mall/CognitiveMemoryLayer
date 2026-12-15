@@ -28,6 +28,8 @@ _WRITE_OPERATIONS: frozenset[str] = frozenset(
         "consolidate_windowed",
         "feedback",
         "reconsolidate",
+        "dmn_run",
+        "dmn_ack_outreach",
     }
 )
 
@@ -40,6 +42,12 @@ _READ_OPERATIONS: frozenset[str] = frozenset(
         "get_session_context",
         "stats",
         "health",
+        "dmn_status",
+        "dmn_outreach",
+        "dmn_outreach_stream",
+        "generate",
+        "generate_stream",
+        "verify_steering",
     }
 )
 

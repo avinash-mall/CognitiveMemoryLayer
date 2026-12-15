@@ -312,6 +312,11 @@ class TenantResonanceIndex:
                 key_toks, key_anchors = _extract_lexical_features(entry.key.replace(":", " "))
                 toks |= key_toks
                 anchors |= key_anchors
+            cond_cue = str(entry.metadata.get("condition_cue") or "").strip()
+            if cond_cue:
+                cue_toks, cue_anchors = _extract_lexical_features(cond_cue)
+                toks |= cue_toks
+                anchors |= cue_anchors
             entry_tokens.append(toks)
             entry_anchors.append(anchors)
             for tok in toks:
@@ -342,7 +347,9 @@ class TenantResonanceIndex:
         now_utc = datetime.now(UTC)
         raw_records = list(records or [])
 
-        eligible_records: list[tuple[Any, str, str, str, str, float, dict[str, Any], bool]] = []
+        eligible_records: list[
+            tuple[Any, str, str, str, str, float, dict[str, Any], bool, bool]
+        ] = []
         active_text_by_id: dict[str, str] = {}
         active_emb_by_id: dict[str, Any] = {}
         excluded_ids: set[str] = set()
@@ -369,6 +376,7 @@ class TenantResonanceIndex:
                 ep_state in _QUARANTINED_STATES
                 or bool(meta.get("tombstone_hidden"))
                 or bool(meta.get("caveat_superseded_by"))
+                or bool(meta.get("prospective_consumed"))
             ):
                 excluded_ids.add(rec_id)
                 continue
@@ -386,31 +394,61 @@ class TenantResonanceIndex:
             mem_type = str(getattr(raw_type, "value", raw_type) or "episodic_event")
             key = str(_field_get(rec, "key", "") or "")
             conf = float(_field_get(rec, "confidence", 0.8) or 0.8)
-            is_pointer = bool(
+            is_dmn_prospective = bool(
+                meta.get("dmn_prospective") or key.startswith("prospective_dmn:")
+            )
+            is_pointer = (not is_dmn_prospective) and bool(
                 meta.get("proustian_cue_pointer")
                 or meta.get("is_prospective_index")
                 or key.startswith(("proustian:", "prospective:"))
             )
 
-            if not is_pointer:
+            if not is_pointer and not is_dmn_prospective:
                 active_text_by_id[rec_id] = text
                 emb_raw = _field_get(rec, "embedding", None)
                 if emb_raw is not None and len(emb_raw) > 0:
                     active_emb_by_id[rec_id] = emb_raw
 
-            eligible_records.append((rec, rec_id, text, mem_type, key, conf, meta, is_pointer))
+            eligible_records.append(
+                (rec, rec_id, text, mem_type, key, conf, meta, is_pointer, is_dmn_prospective)
+            )
 
         entries: list[TenantResonanceEntry] = []
         raw_embeddings: list[np.ndarray | None] = []
         id_to_row: dict[str, int] = {}
         emb_dim: int | None = None
 
-        for rec, rec_id, text, mem_type, key, conf, meta, is_pointer in eligible_records:
+        for (
+            rec,
+            rec_id,
+            text,
+            mem_type,
+            key,
+            conf,
+            meta,
+            is_pointer,
+            is_dmn_prospective,
+        ) in eligible_records:
             parent_id = ""
             resolved_text = text
             emb_raw = _field_get(rec, "embedding", None)
 
-            if is_pointer:
+            if is_dmn_prospective:
+                raw_ev_ids = meta.get("evidence_ids")
+                if isinstance(raw_ev_ids, list) and raw_ev_ids:
+                    episodic_ev_ids = [
+                        str(eid).strip()
+                        for eid in raw_ev_ids
+                        if str(eid).strip()
+                        and not str(eid).strip().startswith(("fact:", "engram:"))
+                    ]
+                    if episodic_ev_ids and all(eid in excluded_ids for eid in episodic_ev_ids):
+                        continue
+                parent_id = ""
+                resolved_text = str(meta.get("insight_summary") or text).strip()
+                if not resolved_text:
+                    continue
+            elif is_pointer:
                 parent_id = str(
                     meta.get("parent_episode_id")
                     or meta.get("target_episode_id")
@@ -857,6 +895,9 @@ def get_tenant_resonance_registry() -> TenantResonanceRegistry:
     return _DEFAULT_REGISTRY
 
 
+get_default_resonance_registry = get_tenant_resonance_registry
+
+
 def invalidate_tenant_resonance(tenant_id: str | None = None) -> None:
     """Invalidate cached resonance indices for one tenant or all tenants."""
     _DEFAULT_REGISTRY.invalidate(tenant_id)
@@ -926,7 +967,10 @@ class SubconsciousProbeEngine:
     ) -> None:
         if score <= 0.0:
             return
-        is_pointer = bool(
+        is_dmn_prospective = bool(
+            entry.metadata.get("dmn_prospective") or entry.key.startswith("prospective_dmn:")
+        )
+        is_pointer = (not is_dmn_prospective) and bool(
             entry.metadata.get("proustian_cue_pointer")
             or entry.metadata.get("is_prospective_index")
             or entry.key.startswith(("proustian:", "prospective:"))

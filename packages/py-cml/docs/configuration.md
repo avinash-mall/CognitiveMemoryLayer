@@ -84,6 +84,8 @@ For **EmbeddedCognitiveMemoryLayer**, use `EmbeddedConfig` (or pass constructor 
 | **llm** | `EmbeddedLLMConfig`: `provider`, `model` (set `LLM_INTERNAL__MODEL` in .env), `api_key`, `base_url` (any OpenAI-compatible endpoint) |
 | **intrinsic** | `INTRINSIC__CACHE_DIR` env var: directory where `TieredIntrinsicStore` persists calibrated `.npz` `CrossSpaceProjector` weights and intrinsic artifacts across restarts (defaults to `.cache/cml_intrinsic` under the repo root) |
 | **auto_consolidate** / **auto_forget** | Optional background tasks (default `False`) |
+| **auto_dmn** | Run opportunistic idle Default Mode Network (REM consolidation + mind-wandering + outreach) loop in the background (default `False`) |
+| **dmn_idle_quiet_seconds** | Seconds of foreground inactivity before embedded `auto_dmn` triggers a cycle (default `300.0`, range `1.0`–`86400.0`) |
 
 **Lite mode** uses SQLite (in-memory or file via `db_path`) and local sentence-transformers embeddings. **Standard** and **full** modes require PostgreSQL, Neo4j, and Redis and are not yet implemented in the SDK.
 
@@ -96,6 +98,7 @@ Key server-side flags that affect SDK responses:
 | Server Variable | Default | Effect on SDK |
 |----------------|---------|---------------|
 | `FEATURES__SUBCONSCIOUS_RECALL_ENABLED` | `true` | Enables Continuous Subconscious Associative Recall on `generate()` and `generate_stream()` (`subconscious=True` by default; pass `subconscious=False` to opt out per call). |
+| `FEATURES__DMN_IDLE_ENABLED` | `true` | Enables the idle Default Mode Network (3-stage REM consolidation, bipartite mind-wandering, prospective trigger arming, proactive outreach, and evidence-pinned forgetting) in `dmn_status()`, `dmn_run()`, and background DMN scheduling. |
 | `FEATURES__BATCH_WRITE_SYSTEM1_FASTPATH` | `true` | Fast-paths `/memory/write_batch` (`write_batch()`) through System-1 GPU encoding at `>300 turns/s`, leaving multi-turn LLM extraction to `consolidate_windowed()`. |
 | `FEATURES__WORKING_MEMORY_CONTEXT_BINDING_ENABLED` | `true` | Enables Redis-backed executive working memory (`WorkingMemoryManager`), populating `ReadResponse.working_memory` (`active_goals`, `active_subtasks`, `recent_errors`, `recent_turns`, `entity_focus`). |
 | `FEATURES__CONSTRAINT_EXTRACTION_ENABLED` | `true` | When enabled, the server extracts cognitive constraints (goals, values, policies, states, causal rules) at write time. `ReadResponse.constraints` will contain constraint memories when a decision-style query triggers constraint retrieval. |
@@ -128,6 +131,34 @@ Default thresholds and listener settings for `generate()`, `generate_stream()`, 
 | `SUBCONSCIOUS__NOVELTY_MAX_JACCARD` | `0.45` | Maximum token Jaccard overlap allowed against already-injected cues |
 | `SUBCONSCIOUS__STRIP_RECALL_TAGS` | `true` | Strip internal `[Recalled: ...]` tags from user-facing response text |
 | `SUBCONSCIOUS__RESONANCE_CACHE_TTL_SECONDS` | `60.0` | TTL (seconds) for cached per-tenant resonance projections |
+
+### Default Mode Network (`DMN__*`)
+
+Server-side (and default base settings for embedded `DMNWorker`) thresholds for idle detection, resource gating, synthesis confidence, prospective triggers, and proactive outreach:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DMN__IDLE_QUIET_SECONDS` | `300.0` | Seconds a tenant must have zero foreground activity before idle DMN activates (`1.0`–`86400.0`) |
+| `DMN__POLL_INTERVAL_SECONDS` | `15.0` | Background DMN scheduler poll interval in seconds (`1.0`–`3600.0`) |
+| `DMN__MAX_GPU_UTILIZATION_PCT` | `15.0` | Maximum local GPU SM utilization (%) permitted to start an opportunistic DMN cycle |
+| `DMN__MIN_MEM_AVAILABLE_MB` | `4096` | Minimum host `MemAvailable` (MiB) required before starting a DMN cycle |
+| `DMN__CHECK_INFERENCE_METRICS` | `true` | Probe local vLLM/SGLang `/metrics` to confirm zero active/waiting inference requests |
+| `DMN__COOLDOWN_SECONDS` | `300.0` | Minimum cooldown (seconds) between consecutive automatic DMN cycles for a tenant |
+| `DMN__MAX_PAIRS_PER_CYCLE` | `6` | Maximum bipartite (recent episode × distant graph node) pairs evaluated per DMN cycle (`1`–`32`) |
+| `DMN__MAX_LLM_CALLS_PER_CYCLE` | `4` | Hard cap on internal LLM synthesis calls per DMN cycle (`1`–`20`) |
+| `DMN__MAX_TOKENS_PER_HOUR` | `20000` | Maximum estimated LLM tokens a tenant's background DMN loop may spend per hour |
+| `DMN__MIN_SYNTHESIS_CONFIDENCE` | `0.72` | Minimum validated LLM confidence required to persist a DMN synthesis insight |
+| `DMN__OUTREACH_MIN_CONFIDENCE` | `0.80` | Minimum confidence required for a high-urgency insight to enter proactive outreach |
+| `DMN__MAX_OUTREACH_PER_DAY` | `5` | Maximum proactive outreach alerts enqueued per tenant per 24-hour window |
+| `DMN__OUTREACH_COOLDOWN_HOURS` | `48.0` | Hours to suppress duplicate or dismissed proactive outreach topics |
+| `DMN__PROSPECTIVE_DEFAULT_MAX_FIRES` | `1` | Default number of times an armed DMN prospective trigger fires before consumption |
+| `DMN__PROSPECTIVE_TTL_DAYS` | `30` | Days before an unfired DMN prospective trigger automatically expires |
+| `DMN__RUN_REM_CONSOLIDATION` | `true` | Run Stage-1 episodic-to-semantic consolidation before Stage-2 DMN mind-wandering |
+| `DMN__RUN_REM_FORGETTING` | `true` | Run Stage-3 evidence-pinned forgetting/compression after DMN mind-wandering |
+| `DMN__FORGETTING_GRACE_DAYS` | `7` | Minimum age (days) before consolidated episodic records are eligible for REM pruning |
+| `DMN__OUTREACH_WEBHOOK_URL` | `null` | Optional HTTPS webhook URL for pushing high-urgency DMN proactive outreach payloads |
+| `DMN__OUTREACH_WEBHOOK_SECRET` | `null` | HMAC-SHA256 signing secret for `X-CML-Signature` headers on outbound DMN webhooks |
+| `DMN__OUTREACH_WEBHOOK_ALLOWED_HOSTS` | `[]` | Optional allowlist of hostnames permitted for outbound DMN outreach webhooks |
 
 ## LLM Internal (server-side & embedded, enabled by default)
 

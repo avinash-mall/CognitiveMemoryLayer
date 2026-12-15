@@ -9,8 +9,9 @@ import os
 import re
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
+from unittest.mock import MagicMock
 from urllib.parse import urlparse
 
 import httpx
@@ -298,11 +299,89 @@ class SubconsciousStreamOrchestrator:
         runtime: Any | None = None,
         probe_engine: SubconsciousProbeEngine | None = None,
         http_client: Any | None = None,
+        dmn_prospective_consume_callback: Callable[[str, str], Any] | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.runtime = runtime
         self.probe_engine = probe_engine or SubconsciousProbeEngine()
         self.http_client = http_client
+        self.dmn_prospective_consume_callback = dmn_prospective_consume_callback
+
+    @staticmethod
+    def _is_dmn_prospective_delivery(
+        memory_id: str,
+        index: TenantResonanceIndex,
+        session: SubconsciousSession,
+    ) -> bool:
+        cand = session.accumulator.candidates_by_id.get(memory_id)
+        if cand is not None:
+            meta = cand.metadata or {}
+            if meta.get("dmn_prospective") or (cand.key or "").startswith("prospective_dmn:"):
+                return True
+        row_idx = index.id_to_row.get(memory_id)
+        if row_idx is not None and 0 <= row_idx < len(index.entries):
+            entry = index.entries[row_idx]
+            if entry.metadata.get("dmn_prospective") or entry.key.startswith("prospective_dmn:"):
+                return True
+        return False
+
+    async def _consume_dmn_prospective_on_delivery(
+        self,
+        *,
+        tenant_id: str,
+        memory_id: str,
+        index: TenantResonanceIndex,
+        session: SubconsciousSession,
+        consumed_ids: set[str],
+    ) -> None:
+        if not memory_id or memory_id in consumed_ids:
+            return
+        if not self._is_dmn_prospective_delivery(memory_id, index, session):
+            return
+        consumed_ids.add(memory_id)
+        try:
+            if self.dmn_prospective_consume_callback is not None:
+                res = self.dmn_prospective_consume_callback(tenant_id, memory_id)
+                if inspect.isawaitable(res):
+                    await res
+                get_tenant_resonance_registry().invalidate(tenant_id)
+                return
+
+            dmn_worker = getattr(self.orchestrator, "dmn_worker", None)
+            if dmn_worker is not None and not isinstance(dmn_worker, MagicMock):
+                p_store = getattr(dmn_worker, "prospective_store", None)
+                try_fn = (
+                    getattr(p_store, "try_consume_on_delivery", None)
+                    if p_store is not None
+                    else None
+                )
+                if callable(try_fn):
+                    res = try_fn(tenant_id, memory_id)
+                    if inspect.isawaitable(res):
+                        await res
+                    return
+
+            hipp = getattr(self.orchestrator, "hippocampal", None)
+            store = (
+                getattr(hipp, "store", None) or getattr(hipp, "vector_store", None)
+                if hipp is not None
+                else None
+            )
+            consume_fn = (
+                getattr(store, "dmn_try_consume_trigger", None) if store is not None else None
+            )
+            if callable(consume_fn):
+                res = consume_fn(memory_id)
+                consumed = await res if inspect.isawaitable(res) else res
+                if consumed:
+                    get_tenant_resonance_registry().invalidate(tenant_id)
+        except Exception as exc:
+            _logger.debug(
+                "subconscious_dmn_prospective_consume_failed",
+                tenant_id=tenant_id,
+                memory_id=memory_id,
+                error=str(exc),
+            )
 
     def _get_runtime(self) -> Any | None:
         if self.runtime is not None:
@@ -767,6 +846,7 @@ class SubconsciousStreamOrchestrator:
 
             if cfg.injection_style == "explicit_cue":
                 hf_interrupts += 1
+                _push({"event": "_dmn_consume", "memory_id": cue_ev.memory_id})
                 return {
                     "type": "explicit_cue",
                     "cue_text": f"\n{cue_ev.formatted_cue}\n",
@@ -775,6 +855,7 @@ class SubconsciousStreamOrchestrator:
                 }
             if cfg.injection_style == "latent_steering":
                 hf_interrupts += 1
+                _push({"event": "_dmn_consume", "memory_id": cue_ev.memory_id})
                 emb_list = index.get_embedding(cue_ev.memory_id)
                 return {
                     "type": "latent_steering",
@@ -783,6 +864,7 @@ class SubconsciousStreamOrchestrator:
                 }
 
             # side_channel_only: emit telemetry without mutating KV cache or steering
+            _push({"event": "_dmn_consume", "memory_id": cue_ev.memory_id})
             _push({"event": "subconscious_recall", **cue_ev.to_dict()})
             return None
 
@@ -811,6 +893,7 @@ class SubconsciousStreamOrchestrator:
         clean_stream = ""
         in_thinking = False
         done_payload: dict[str, Any] = {}
+        consumed_dmn_ids: set[str] = set()
         try:
             while True:
                 ev = await queue.get()
@@ -819,7 +902,15 @@ class SubconsciousStreamOrchestrator:
                     raise ev["error"]
                 if kind == "_hf_stream_end":
                     break
-                if kind == "token":
+                if kind == "_dmn_consume":
+                    await self._consume_dmn_prospective_on_delivery(
+                        tenant_id=tenant_id,
+                        memory_id=str(ev.get("memory_id") or ""),
+                        index=index,
+                        session=session,
+                        consumed_ids=consumed_dmn_ids,
+                    )
+                elif kind == "token":
                     delta = str(ev.get("text") or "")
                     clean_stream += delta
                     emit_think, in_thinking = _update_think_state(clean_stream, delta, in_thinking)
@@ -836,6 +927,15 @@ class SubconsciousStreamOrchestrator:
         finally:
             stop_flag.set()
             worker_thread.join(timeout=2.0)
+
+        for delivered_ev in session.events:
+            await self._consume_dmn_prospective_on_delivery(
+                tenant_id=tenant_id,
+                memory_id=delivered_ev.memory_id,
+                index=index,
+                session=session,
+                consumed_ids=consumed_dmn_ids,
+            )
 
         yield {
             "event": "_hf_done",
@@ -1036,6 +1136,7 @@ class SubconsciousStreamOrchestrator:
         probe_state = {"counter": 0, "last_async_tok": 0, "last_sync_tok": -100}
         in_thinking = False
         any_tokens_yielded = False
+        consumed_dmn_ids: set[str] = set()
 
         headers = {"Content-Type": "application/json"}
         if api_key:
@@ -1133,6 +1234,13 @@ class SubconsciousStreamOrchestrator:
                             prompt_anchors=prompt_anchors,
                         )
                         if cue_ev is not None:
+                            await self._consume_dmn_prospective_on_delivery(
+                                tenant_id=tenant_id,
+                                memory_id=cue_ev.memory_id,
+                                index=index,
+                                session=session,
+                                consumed_ids=consumed_dmn_ids,
+                            )
                             yield {"event": "subconscious_recall", **cue_ev.to_dict()}
                             if cfg.injection_style == "explicit_cue":
                                 cue_block = f"\n{cue_ev.formatted_cue}\n"
@@ -1204,6 +1312,7 @@ class SubconsciousStreamOrchestrator:
         tok_idx = 0
         probe_state = {"counter": 0, "last_async_tok": 0, "last_sync_tok": -100}
         in_thinking = False
+        consumed_dmn_ids: set[str] = set()
         provider_used = (
             "anthropic"
             if target_provider in ("anthropic", "claude")
@@ -1248,6 +1357,13 @@ class SubconsciousStreamOrchestrator:
                 prompt_anchors=prompt_anchors,
             )
             if cue_ev is not None:
+                await self._consume_dmn_prospective_on_delivery(
+                    tenant_id=tenant_id,
+                    memory_id=cue_ev.memory_id,
+                    index=index,
+                    session=session,
+                    consumed_ids=consumed_dmn_ids,
+                )
                 recall_payload = cue_ev.to_dict()
                 recall_payload["injection_style"] = "side_channel_only"
                 yield {"event": "subconscious_recall", **recall_payload}

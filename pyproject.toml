@@ -184,6 +184,7 @@ module = [
     "src.api.*",
     "src.consolidation.*",
     "src.core.*",
+    "src.dmn.*",
     "src.extraction.*",
     "src.forgetting.*",
     "src.intrinsic.*",

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from ...core.config import (
     AuthSettings,
     ChunkerSettings,
+    DMNSettings,
     EmbeddingInternalSettings,
     FeatureFlags,
     IntrinsicSettings,
@@ -49,6 +50,7 @@ _WRITE_PROTECTED_FIELDS = frozenset(
         "llm_eval.api_key",
         "auth.api_key",
         "auth.admin_api_key",
+        "dmn.outreach_webhook_secret",
     }
 )
 
@@ -129,6 +131,43 @@ def _subconscious_item(
     )
 
 
+def _dmn_item(
+    dmn_cfg: DMNSettings,
+    field_name: str,
+) -> ConfigItem:
+    """Build a ConfigItem for a DMNSettings field directly from Pydantic metadata."""
+    field_info = DMNSettings.model_fields[field_name]
+    env_var = f"DMN__{field_name.upper()}"
+    if field_name == "outreach_webhook_secret":
+        raw_val = getattr(dmn_cfg, field_name)
+        return ConfigItem(
+            key=f"dmn.{field_name}",
+            value="****" if raw_val else "",
+            default_value="",
+            is_secret=True,
+            is_editable=False,
+            source=_config_source(env_var),
+            description=field_info.description or "",
+            requires_restart=True,
+            is_required=False,
+            env_var=env_var,
+        )
+    default_val = field_info.get_default(call_default_factory=True)
+    is_bool = isinstance(default_val, bool)
+    return ConfigItem(
+        key=f"dmn.{field_name}",
+        value=getattr(dmn_cfg, field_name),
+        default_value=default_val,
+        is_editable=True,
+        source=_config_source(env_var),
+        description=field_info.description or "",
+        requires_restart=True,
+        is_required=False,
+        env_var=env_var,
+        options=["true", "false"] if is_bool else None,
+    )
+
+
 def _validate_config_updates(updates: dict[str, Any]) -> list[str]:
     """Validate config updates. Returns list of error messages."""
     errors: list[str] = []
@@ -197,6 +236,16 @@ def _validate_config_updates(updates: dict[str, Any]) -> list[str]:
         elif key == "intrinsic.steering_scale_factor":
             if not isinstance(val, (int, float)) or val < 0 or val > 2:
                 errors.append("intrinsic.steering_scale_factor must be between 0 and 2")
+        elif key == "dmn.outreach_webhook_allowed_hosts":
+            if isinstance(val, str) and val.strip().startswith("["):
+                try:
+                    parsed = json.loads(val)
+                    if not isinstance(parsed, list):
+                        errors.append(f"{key} must be a list of hostnames")
+                except json.JSONDecodeError as exc:
+                    errors.append(f"{key} must be valid JSON: {exc.msg}")
+            elif val is not None and not isinstance(val, (list, str)):
+                errors.append(f"{key} must be a list of hostnames or comma-separated string")
     return errors
 
 
@@ -946,6 +995,7 @@ async def dashboard_config(
                 _feature_item(feat, "multi_hop_recollection_enabled"),
                 _feature_item(feat, "intrinsic_memory_enabled"),
                 _feature_item(feat, "subconscious_recall_enabled"),
+                _feature_item(feat, "dmn_idle_enabled"),
                 _feature_item(feat, "laya_system1_enabled"),
                 _feature_item(feat, "laya_model_id"),
             ],
@@ -987,6 +1037,15 @@ async def dashboard_config(
         ConfigSection(
             name="Subconscious Resonance",
             items=[_subconscious_item(sub_cfg, sk) for sk in SubconsciousSettings.model_fields],
+        )
+    )
+
+    # ── Default Mode Network (Idle DMN) ───────────────────────────────────────
+    dmn_cfg = getattr(settings, "dmn", None) or DMNSettings()
+    sections.append(
+        ConfigSection(
+            name="Default Mode Network (Idle DMN)",
+            items=[_dmn_item(dmn_cfg, dk) for dk in DMNSettings.model_fields],
         )
     )
 
@@ -1053,6 +1112,25 @@ async def dashboard_config_update(
                     env_updates[env_var] = ""
                 else:
                     env_updates[env_var] = str(val)
+            elif key == "dmn.outreach_webhook_allowed_hosts":
+                if isinstance(val, list):
+                    env_updates[env_var] = json.dumps(
+                        [str(v).strip() for v in val if str(v).strip()]
+                    )
+                elif val is None or str(val).strip() == "":
+                    env_updates[env_var] = "[]"
+                else:
+                    s = str(val).strip()
+                    if s.startswith("["):
+                        env_updates[env_var] = json.dumps(
+                            [str(v).strip() for v in json.loads(s) if str(v).strip()]
+                        )
+                    else:
+                        env_updates[env_var] = json.dumps(
+                            [v.strip() for v in s.split(",") if v.strip()]
+                        )
+            elif key == "dmn.outreach_webhook_url":
+                env_updates[env_var] = "" if val is None else str(val)
             else:
                 env_updates[env_var] = val
 

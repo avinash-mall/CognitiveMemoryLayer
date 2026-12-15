@@ -7,7 +7,7 @@ import hashlib
 import json
 import math
 from collections import OrderedDict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -68,6 +68,8 @@ class SQLiteMemoryStore(MemoryStoreBase):
     async def initialize(self) -> None:
         """Create tables and indexes."""
         self._db = await aiosqlite.connect(self.db_path)
+        await self._db.execute("PRAGMA journal_mode=WAL")
+        await self._db.execute("PRAGMA busy_timeout=5000")
         await self._db.execute("""
             CREATE TABLE IF NOT EXISTS memories (
                 id TEXT PRIMARY KEY,
@@ -258,6 +260,101 @@ class SQLiteMemoryStore(MemoryStoreBase):
             )
             """
         )
+        # DMN Idle Mind-Wandering, Prospective Triggers, Outreach Queue & Worker Leases
+        await self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dmn_state (
+                tenant_id TEXT PRIMARY KEY,
+                write_seq INTEGER NOT NULL DEFAULT 0,
+                last_explored_seq INTEGER NOT NULL DEFAULT 0,
+                last_cycle_at TEXT,
+                tokens_used_hour INTEGER NOT NULL DEFAULT 0,
+                hour_window_started_at TEXT,
+                cycles_completed INTEGER NOT NULL DEFAULT 0,
+                preemptions_count INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        await self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dmn_sampled_pairs (
+                tenant_id TEXT NOT NULL,
+                pair_hash TEXT NOT NULL,
+                verdict TEXT NOT NULL DEFAULT 'none',
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, pair_hash)
+            )
+            """
+        )
+        await self._db.execute(
+            "CREATE INDEX IF NOT EXISTS ix_dmn_sampled_pairs_tenant_created ON dmn_sampled_pairs(tenant_id, created_at)"
+        )
+        await self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dmn_prospective_triggers (
+                memory_id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                namespace TEXT,
+                condition_cue TEXT NOT NULL,
+                insight_summary TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'armed',
+                fire_count INTEGER NOT NULL DEFAULT 0,
+                max_fires INTEGER NOT NULL DEFAULT 1,
+                cooldown_until TEXT,
+                expires_at TEXT,
+                evidence_ids TEXT NOT NULL DEFAULT '[]',
+                last_fired_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        await self._db.execute(
+            "CREATE INDEX IF NOT EXISTS ix_dmn_prospective_triggers_tenant ON dmn_prospective_triggers(tenant_id)"
+        )
+        await self._db.execute(
+            "CREATE INDEX IF NOT EXISTS ix_dmn_prospective_tenant_state ON dmn_prospective_triggers(tenant_id, state)"
+        )
+        await self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dmn_outreach_queue (
+                id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                namespace TEXT,
+                dedup_key TEXT NOT NULL,
+                trigger_memory_id TEXT,
+                insight_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                urgency TEXT NOT NULL DEFAULT 'high',
+                confidence REAL NOT NULL DEFAULT 0.8,
+                status TEXT NOT NULL DEFAULT 'pending',
+                evidence_ids TEXT NOT NULL DEFAULT '[]',
+                feedback_note TEXT,
+                snooze_until TEXT,
+                webhook_delivered_at TEXT,
+                created_at TEXT NOT NULL,
+                acked_at TEXT,
+                UNIQUE(tenant_id, dedup_key)
+            )
+            """
+        )
+        await self._db.execute(
+            "CREATE INDEX IF NOT EXISTS ix_dmn_outreach_queue_tenant ON dmn_outreach_queue(tenant_id)"
+        )
+        await self._db.execute(
+            "CREATE INDEX IF NOT EXISTS ix_dmn_outreach_tenant_status ON dmn_outreach_queue(tenant_id, status)"
+        )
+        await self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dmn_worker_leases (
+                lease_key TEXT PRIMARY KEY,
+                worker_id TEXT NOT NULL,
+                lease_epoch INTEGER NOT NULL DEFAULT 1,
+                acquired_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+            """
+        )
         await self._db.commit()
 
     async def close(self) -> None:
@@ -356,10 +453,31 @@ class SQLiteMemoryStore(MemoryStoreBase):
             query += " AND (valid_to IS NULL OR valid_to >= ?)"
             params.append(datetime.now(UTC).isoformat())
 
+        if filters.get("unconsolidated"):
+            query += (
+                " AND ("
+                "metadata IS NULL OR metadata = '' OR NOT json_valid(metadata) OR ("
+                "json_extract(metadata, '$.consolidated') IS NOT 1 "
+                "AND json_extract(metadata, '$.consolidated') IS NOT 'true' "
+                "AND json_extract(metadata, '$.window_consolidated') IS NOT 1 "
+                "AND json_extract(metadata, '$.window_consolidated') IS NOT 'true'"
+                "))"
+            )
+
         if filters.get("pointer_only"):
             query += (
-                " AND (metadata LIKE '%proustian_cue_pointer%'"
-                " OR metadata LIKE '%prospective_implication%')"
+                " AND json_valid(metadata) AND ("
+                "(json_extract(metadata, '$.proustian_cue_pointer') IS NOT NULL "
+                "AND json_extract(metadata, '$.proustian_cue_pointer') != 0 "
+                "AND json_extract(metadata, '$.proustian_cue_pointer') != '') "
+                "OR (json_extract(metadata, '$.is_prospective_index') IS NOT NULL "
+                "AND json_extract(metadata, '$.is_prospective_index') != 0 "
+                "AND json_extract(metadata, '$.is_prospective_index') != '') "
+                "OR (json_extract(metadata, '$.prospective_implication') IS NOT NULL "
+                "AND json_extract(metadata, '$.prospective_implication') != 0 "
+                "AND json_extract(metadata, '$.prospective_implication') != '') "
+                "OR json_extract(metadata, '$.conway_tier') = 'chapter_gist'"
+                ")"
             )
 
         return query, params
@@ -1099,9 +1217,38 @@ class SQLiteMemoryStore(MemoryStoreBase):
                     r
                     for r in records
                     if (r.metadata or {}).get("proustian_cue_pointer")
+                    or (r.metadata or {}).get("is_prospective_index")
                     or (r.metadata or {}).get("prospective_implication")
+                    or (r.metadata or {}).get("conway_tier") == "chapter_gist"
                 ]
         return records
+
+    async def scan_texts_for_gate(
+        self,
+        tenant_id: str,
+        limit: int = 50,
+    ) -> list[str]:
+        """Fetch only text column for write-gate novelty check, excluding synthetic pointers."""
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        sql = """
+            SELECT text FROM memories
+            WHERE tenant_id = ? AND status = ?
+              AND (
+                  key IS NULL OR (
+                      key NOT LIKE 'prospective:%'
+                      AND key NOT LIKE 'proustian:%'
+                      AND key NOT LIKE 'chapter:%'
+                      AND key NOT LIKE 'prospective_dmn:%'
+                  )
+              )
+            ORDER BY timestamp DESC
+            LIMIT ?
+        """
+        async with self._db.execute(sql, (tenant_id, MemoryStatus.ACTIVE.value, limit)) as cur:
+            rows = await cur.fetchall()
+        return [str(r[0]) for r in rows]
 
     async def count(
         self,
@@ -1142,12 +1289,209 @@ class SQLiteMemoryStore(MemoryStoreBase):
             await self.initialize()
         assert self._db is not None
         rid = str(record_id)
+        like_rid = f"%{rid}%"
+        total = 0
+        self._db.row_factory = aiosqlite.Row
+
+        # 1. Other active memories (supersedes_id, provenance.evidence_refs, metadata.*)
         async with self._db.execute(
-            "SELECT COUNT(*) FROM memories WHERE supersedes_id = ? OR provenance LIKE ?",
-            (rid, f"%{rid}%"),
+            """
+            SELECT id, supersedes_id, provenance, metadata FROM memories
+            WHERE status = ? AND id != ?
+              AND (supersedes_id = ? OR provenance LIKE ? OR metadata LIKE ?)
+            """,
+            (MemoryStatus.ACTIVE.value, rid, rid, like_rid, like_rid),
         ) as cur:
-            row = await cur.fetchone()
-        return int(row[0]) if row else 0
+            mem_rows = await cur.fetchall()
+        for r in mem_rows:
+            if str(r["supersedes_id"] or "") == rid:
+                total += 1
+                continue
+            try:
+                prov = (
+                    json.loads(r["provenance"] or "{}") if isinstance(r["provenance"], str) else {}
+                )
+            except Exception:
+                prov = {}
+            try:
+                meta = json.loads(r["metadata"] or "{}") if isinstance(r["metadata"], str) else {}
+            except Exception:
+                meta = {}
+            prov_refs = (
+                [str(x) for x in (prov.get("evidence_refs") or [])]
+                if isinstance(prov, dict)
+                else []
+            )
+            meta_refs = (
+                [str(x) for x in (meta.get("evidence_refs") or [])]
+                if isinstance(meta, dict)
+                else []
+            )
+            meta_eids = (
+                [str(x) for x in (meta.get("evidence_ids") or [])] if isinstance(meta, dict) else []
+            )
+            parent_ep = str(meta.get("parent_episode_id") or "") if isinstance(meta, dict) else ""
+            if rid in prov_refs or rid in meta_refs or rid in meta_eids or parent_ep == rid:
+                total += 1
+
+        # 2. Current semantic_facts (evidence_ids)
+        try:
+            async with self._db.execute(
+                "SELECT evidence_ids FROM semantic_facts WHERE is_current = 1 AND evidence_ids LIKE ?",
+                (like_rid,),
+            ) as cur:
+                sf_rows = await cur.fetchall()
+            for r in sf_rows:
+                try:
+                    eids = json.loads(r["evidence_ids"] or "[]")
+                except Exception:
+                    eids = []
+                if isinstance(eids, list) and rid in {str(x) for x in eids}:
+                    total += 1
+        except Exception:
+            pass
+
+        # 3. hyperedge_engrams (episode_ids)
+        try:
+            async with self._db.execute(
+                "SELECT episode_ids FROM hyperedge_engrams WHERE episode_ids LIKE ?",
+                (like_rid,),
+            ) as cur:
+                he_rows = await cur.fetchall()
+            for r in he_rows:
+                try:
+                    eids = json.loads(r["episode_ids"] or "[]")
+                except Exception:
+                    eids = []
+                if isinstance(eids, list) and rid in {str(x) for x in eids}:
+                    total += 1
+        except Exception:
+            pass
+
+        # 4. dmn_prospective_triggers (armed/surfaced evidence_ids)
+        try:
+            async with self._db.execute(
+                "SELECT evidence_ids FROM dmn_prospective_triggers WHERE state IN ('armed', 'surfaced') AND evidence_ids LIKE ?",
+                (like_rid,),
+            ) as cur:
+                pt_rows = await cur.fetchall()
+            for r in pt_rows:
+                try:
+                    eids = json.loads(r["evidence_ids"] or "[]")
+                except Exception:
+                    eids = []
+                if isinstance(eids, list) and rid in {str(x) for x in eids}:
+                    total += 1
+        except Exception:
+            pass
+
+        # 5. dmn_outreach_queue (pending/snoozed evidence_ids)
+        try:
+            async with self._db.execute(
+                "SELECT evidence_ids FROM dmn_outreach_queue WHERE status IN ('pending', 'snoozed') AND evidence_ids LIKE ?",
+                (like_rid,),
+            ) as cur:
+                oq_rows = await cur.fetchall()
+            for r in oq_rows:
+                try:
+                    eids = json.loads(r["evidence_ids"] or "[]")
+                except Exception:
+                    eids = []
+                if isinstance(eids, list) and rid in {str(x) for x in eids}:
+                    total += 1
+        except Exception:
+            pass
+
+        return total
+
+    async def bulk_dependency_counts(
+        self,
+        tenant_id: str,
+        memory_ids: list[str],
+    ) -> dict[str, int]:
+        """Count cross-store references to each memory ID for ``tenant_id``."""
+        counts: dict[str, int] = {str(mid): 0 for mid in memory_ids if mid}
+        targets = set(counts.keys())
+        if not targets:
+            return {}
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        self._db.row_factory = aiosqlite.Row
+
+        # 1. Other active memories
+        async with self._db.execute(
+            "SELECT id, supersedes_id, provenance, metadata FROM memories WHERE tenant_id = ? AND status = ?",
+            (tenant_id, MemoryStatus.ACTIVE.value),
+        ) as cur:
+            mem_rows = await cur.fetchall()
+        for r in mem_rows:
+            src_id = str(r["id"])
+            refs: set[str] = set()
+            sup_id = str(r["supersedes_id"] or "")
+            if sup_id in targets:
+                refs.add(sup_id)
+            try:
+                prov = (
+                    json.loads(r["provenance"] or "{}") if isinstance(r["provenance"], str) else {}
+                )
+            except Exception:
+                prov = {}
+            try:
+                meta = json.loads(r["metadata"] or "{}") if isinstance(r["metadata"], str) else {}
+            except Exception:
+                meta = {}
+            if isinstance(prov, dict):
+                for x in prov.get("evidence_refs") or []:
+                    sx = str(x)
+                    if sx in targets:
+                        refs.add(sx)
+            if isinstance(meta, dict):
+                for field in ("evidence_refs", "evidence_ids"):
+                    for x in meta.get(field) or []:
+                        sx = str(x)
+                        if sx in targets:
+                            refs.add(sx)
+                pep = str(meta.get("parent_episode_id") or "")
+                if pep in targets:
+                    refs.add(pep)
+            refs.discard(src_id)
+            for ref_id in refs:
+                counts[ref_id] += 1
+
+        # 2-5. Cross-table evidence JSON lists
+        cross_queries = (
+            (
+                "SELECT evidence_ids AS ids FROM semantic_facts WHERE tenant_id = ? AND is_current = 1",
+                (tenant_id,),
+            ),
+            ("SELECT episode_ids AS ids FROM hyperedge_engrams WHERE tenant_id = ?", (tenant_id,)),
+            (
+                "SELECT evidence_ids AS ids FROM dmn_prospective_triggers WHERE tenant_id = ? AND state IN ('armed', 'surfaced')",
+                (tenant_id,),
+            ),
+            (
+                "SELECT evidence_ids AS ids FROM dmn_outreach_queue WHERE tenant_id = ? AND status IN ('pending', 'snoozed')",
+                (tenant_id,),
+            ),
+        )
+        for sql, q_params in cross_queries:
+            try:
+                async with self._db.execute(sql, q_params) as cur:
+                    rows = await cur.fetchall()
+                for r in rows:
+                    try:
+                        raw_list = json.loads(r["ids"] or "[]")
+                    except Exception:
+                        raw_list = []
+                    if isinstance(raw_list, list):
+                        for eid in {str(x) for x in raw_list}:
+                            if eid in targets:
+                                counts[eid] += 1
+            except Exception:
+                pass
+
+        return counts
 
     async def increment_access_counts(
         self, record_ids: list[UUID], last_accessed_at: datetime | None = None
@@ -1503,3 +1847,809 @@ class SQLiteMemoryStore(MemoryStoreBase):
             if affected:
                 await self._db.commit()
             return affected
+
+    # ── DMN Idle Mind-Wandering, Prospective Triggers & Outreach Queue ──────
+
+    @staticmethod
+    def _dmn_aware_utc(dt: datetime | None) -> datetime | None:
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+
+    def _dmn_dt_iso(self, dt: datetime | None) -> str | None:
+        aware = self._dmn_aware_utc(dt)
+        if aware is None:
+            return None
+        return aware.isoformat(timespec="microseconds")
+
+    def _dmn_parse_dt(self, val: Any) -> datetime | None:
+        if val is None:
+            return None
+        if isinstance(val, datetime):
+            return self._dmn_aware_utc(val)
+        parsed = self._parse_dt(str(val))
+        return self._dmn_aware_utc(parsed)
+
+    def _dmn_state_row_to_dict(self, row: Any) -> dict[str, Any]:
+        return {
+            "tenant_id": str(row["tenant_id"]),
+            "write_seq": int(row["write_seq"] or 0),
+            "last_explored_seq": int(row["last_explored_seq"] or 0),
+            "last_cycle_at": self._dmn_parse_dt(row["last_cycle_at"]),
+            "tokens_used_hour": int(row["tokens_used_hour"] or 0),
+            "hour_window_started_at": self._dmn_parse_dt(row["hour_window_started_at"]),
+            "cycles_completed": int(row["cycles_completed"] or 0),
+            "preemptions_count": int(row["preemptions_count"] or 0),
+        }
+
+    def _dmn_trigger_row_to_dict(self, row: Any) -> dict[str, Any]:
+        raw_eids = row["evidence_ids"]
+        if isinstance(raw_eids, str):
+            try:
+                raw_eids = json.loads(raw_eids or "[]")
+            except Exception:
+                raw_eids = []
+        return {
+            "memory_id": str(row["memory_id"]),
+            "tenant_id": str(row["tenant_id"]),
+            "namespace": row["namespace"],
+            "condition_cue": str(row["condition_cue"]),
+            "insight_summary": str(row["insight_summary"]),
+            "state": str(row["state"]),
+            "fire_count": int(row["fire_count"] or 0),
+            "max_fires": int(row["max_fires"] or 1),
+            "cooldown_until": self._dmn_parse_dt(row["cooldown_until"]),
+            "expires_at": self._dmn_parse_dt(row["expires_at"]),
+            "evidence_ids": [str(x) for x in (raw_eids or [])],
+            "last_fired_at": self._dmn_parse_dt(row["last_fired_at"]),
+            "created_at": self._dmn_parse_dt(row["created_at"]) or datetime.now(UTC),
+        }
+
+    def _dmn_outreach_row_to_dict(self, row: Any) -> dict[str, Any]:
+        raw_eids = row["evidence_ids"]
+        if isinstance(raw_eids, str):
+            try:
+                raw_eids = json.loads(raw_eids or "[]")
+            except Exception:
+                raw_eids = []
+        return {
+            "id": str(row["id"]),
+            "tenant_id": str(row["tenant_id"]),
+            "namespace": row["namespace"],
+            "dedup_key": str(row["dedup_key"]),
+            "trigger_memory_id": row["trigger_memory_id"],
+            "insight_type": str(row["insight_type"]),
+            "title": str(row["title"]),
+            "message": str(row["message"]),
+            "urgency": str(row["urgency"]),
+            "confidence": float(row["confidence"]),
+            "status": str(row["status"]),
+            "evidence_ids": [str(x) for x in (raw_eids or [])],
+            "feedback_note": row["feedback_note"],
+            "snooze_until": self._dmn_parse_dt(row["snooze_until"]),
+            "webhook_delivered_at": self._dmn_parse_dt(row["webhook_delivered_at"]),
+            "created_at": self._dmn_parse_dt(row["created_at"]) or datetime.now(UTC),
+            "acked_at": self._dmn_parse_dt(row["acked_at"]),
+        }
+
+    async def dmn_get_or_init_state(self, tenant_id: str) -> dict[str, Any]:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        async with self._lock:
+            self._db.row_factory = aiosqlite.Row
+            await self._db.execute(
+                "INSERT OR IGNORE INTO dmn_state (tenant_id) VALUES (?)",
+                (tenant_id,),
+            )
+            await self._db.commit()
+            async with self._db.execute(
+                "SELECT * FROM dmn_state WHERE tenant_id = ?",
+                (tenant_id,),
+            ) as cur:
+                row = await cur.fetchone()
+        assert row is not None
+        return self._dmn_state_row_to_dict(row)
+
+    async def dmn_bump_write_seq(self, tenant_id: str, delta: int = 1) -> int:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        async with self._lock:
+            await self._db.execute(
+                """
+                INSERT INTO dmn_state (tenant_id, write_seq) VALUES (?, ?)
+                ON CONFLICT(tenant_id) DO UPDATE SET
+                    write_seq = dmn_state.write_seq + excluded.write_seq
+                """,
+                (tenant_id, int(delta)),
+            )
+            await self._db.commit()
+            async with self._db.execute(
+                "SELECT write_seq FROM dmn_state WHERE tenant_id = ?",
+                (tenant_id,),
+            ) as cur:
+                row = await cur.fetchone()
+        return int(row[0]) if row else 0
+
+    async def dmn_update_state(
+        self,
+        tenant_id: str,
+        *,
+        last_explored_seq: int | None = None,
+        last_cycle_at: datetime | None = None,
+        tokens_delta: int = 0,
+        cycles_delta: int = 0,
+        preemptions_delta: int = 0,
+    ) -> dict[str, Any]:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_utc = datetime.now(UTC)
+        async with self._lock:
+            self._db.row_factory = aiosqlite.Row
+            await self._db.execute(
+                "INSERT OR IGNORE INTO dmn_state (tenant_id) VALUES (?)",
+                (tenant_id,),
+            )
+            async with self._db.execute(
+                "SELECT * FROM dmn_state WHERE tenant_id = ?",
+                (tenant_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            assert row is not None
+            cur_state = self._dmn_state_row_to_dict(row)
+
+            win_start = cur_state["hour_window_started_at"]
+            if win_start is None or (now_utc - win_start).total_seconds() >= 3600:
+                new_tokens = max(0, int(tokens_delta))
+                new_win_start = now_utc
+            else:
+                new_tokens = max(0, cur_state["tokens_used_hour"] + int(tokens_delta))
+                new_win_start = win_start
+
+            new_explored = (
+                int(last_explored_seq)
+                if last_explored_seq is not None
+                else cur_state["last_explored_seq"]
+            )
+            new_cycle_at = (
+                self._dmn_aware_utc(last_cycle_at)
+                if last_cycle_at is not None
+                else cur_state["last_cycle_at"]
+            )
+            new_cycles = max(0, cur_state["cycles_completed"] + int(cycles_delta))
+            new_preemptions = max(0, cur_state["preemptions_count"] + int(preemptions_delta))
+
+            await self._db.execute(
+                """
+                UPDATE dmn_state
+                SET last_explored_seq = ?,
+                    last_cycle_at = ?,
+                    tokens_used_hour = ?,
+                    hour_window_started_at = ?,
+                    cycles_completed = ?,
+                    preemptions_count = ?
+                WHERE tenant_id = ?
+                """,
+                (
+                    new_explored,
+                    self._dmn_dt_iso(new_cycle_at),
+                    new_tokens,
+                    self._dmn_dt_iso(new_win_start),
+                    new_cycles,
+                    new_preemptions,
+                    tenant_id,
+                ),
+            )
+            await self._db.commit()
+            async with self._db.execute(
+                "SELECT * FROM dmn_state WHERE tenant_id = ?",
+                (tenant_id,),
+            ) as cur:
+                updated = await cur.fetchone()
+        assert updated is not None
+        return self._dmn_state_row_to_dict(updated)
+
+    async def dmn_get_sampled_pair_hashes(
+        self,
+        tenant_id: str,
+        pair_hashes: list[str] | None = None,
+        limit: int = 10000,
+    ) -> set[str]:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        out: set[str] = set()
+        if pair_hashes is not None:
+            if not pair_hashes:
+                return out
+            unique_hashes = list(dict.fromkeys(str(h) for h in pair_hashes))
+            for i in range(0, len(unique_hashes), 500):
+                chunk = unique_hashes[i : i + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                async with self._db.execute(
+                    f"SELECT pair_hash FROM dmn_sampled_pairs WHERE tenant_id = ? AND pair_hash IN ({placeholders})",
+                    [tenant_id, *chunk],
+                ) as cur:
+                    rows = await cur.fetchall()
+                out.update(str(r[0]) for r in rows)
+            return out
+
+        async with self._db.execute(
+            "SELECT pair_hash FROM dmn_sampled_pairs WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?",
+            (tenant_id, int(limit)),
+        ) as cur:
+            rows = await cur.fetchall()
+        out.update(str(r[0]) for r in rows)
+        return out
+
+    async def dmn_record_sampled_pairs(
+        self,
+        tenant_id: str,
+        pairs: list[tuple[str, str]],
+        max_retained: int = 10000,
+    ) -> int:
+        if not pairs:
+            return 0
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_iso = self._dmn_dt_iso(datetime.now(UTC))
+        async with self._lock:
+            for pair_hash, verdict in pairs:
+                await self._db.execute(
+                    """
+                    INSERT INTO dmn_sampled_pairs (tenant_id, pair_hash, verdict, created_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, pair_hash) DO UPDATE SET
+                        verdict = excluded.verdict,
+                        created_at = excluded.created_at
+                    """,
+                    (tenant_id, str(pair_hash), str(verdict), now_iso),
+                )
+            if max_retained >= 0:
+                await self._db.execute(
+                    """
+                    DELETE FROM dmn_sampled_pairs
+                    WHERE tenant_id = ?
+                      AND pair_hash NOT IN (
+                          SELECT pair_hash FROM dmn_sampled_pairs
+                          WHERE tenant_id = ?
+                          ORDER BY created_at DESC
+                          LIMIT ?
+                      )
+                    """,
+                    (tenant_id, tenant_id, int(max_retained)),
+                )
+            await self._db.commit()
+        return len(pairs)
+
+    async def dmn_register_prospective_trigger(
+        self,
+        *,
+        memory_id: str,
+        tenant_id: str,
+        namespace: str | None,
+        condition_cue: str,
+        insight_summary: str,
+        evidence_ids: list[str],
+        max_fires: int = 1,
+        expires_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_iso = self._dmn_dt_iso(datetime.now(UTC))
+        exp_iso = self._dmn_dt_iso(expires_at)
+        eids_json = json.dumps([str(e) for e in (evidence_ids or [])])
+        mid = str(memory_id)
+        async with self._lock:
+            self._db.row_factory = aiosqlite.Row
+            await self._db.execute(
+                """
+                INSERT INTO dmn_prospective_triggers (
+                    memory_id, tenant_id, namespace, condition_cue, insight_summary,
+                    state, fire_count, max_fires, cooldown_until, expires_at,
+                    evidence_ids, last_fired_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, 'armed', 0, ?, NULL, ?, ?, NULL, ?)
+                ON CONFLICT(memory_id) DO UPDATE SET
+                    tenant_id = excluded.tenant_id,
+                    namespace = excluded.namespace,
+                    condition_cue = excluded.condition_cue,
+                    insight_summary = excluded.insight_summary,
+                    state = 'armed',
+                    fire_count = 0,
+                    max_fires = excluded.max_fires,
+                    cooldown_until = NULL,
+                    expires_at = excluded.expires_at,
+                    evidence_ids = excluded.evidence_ids,
+                    last_fired_at = NULL,
+                    created_at = excluded.created_at
+                """,
+                (
+                    mid,
+                    tenant_id,
+                    namespace,
+                    condition_cue,
+                    insight_summary,
+                    max(1, int(max_fires)),
+                    exp_iso,
+                    eids_json,
+                    now_iso,
+                ),
+            )
+            await self._db.commit()
+            async with self._db.execute(
+                "SELECT * FROM dmn_prospective_triggers WHERE memory_id = ?",
+                (mid,),
+            ) as cur:
+                row = await cur.fetchone()
+        assert row is not None
+        return self._dmn_trigger_row_to_dict(row)
+
+    async def dmn_list_active_trigger_states(
+        self,
+        tenant_id: str,
+        memory_ids: list[str] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        if memory_ids is not None and not memory_ids:
+            return {}
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_utc = self._dmn_aware_utc(now) or datetime.now(UTC)
+        now_iso = self._dmn_dt_iso(now_utc)
+        assert now_iso is not None
+        async with self._lock:
+            self._db.row_factory = aiosqlite.Row
+            await self._db.execute(
+                """
+                UPDATE dmn_prospective_triggers
+                SET state = 'expired'
+                WHERE tenant_id = ?
+                  AND state IN ('armed', 'surfaced')
+                  AND expires_at IS NOT NULL
+                  AND expires_at <= ?
+                """,
+                (tenant_id, now_iso),
+            )
+            await self._db.commit()
+
+            base_sql = """
+                SELECT * FROM dmn_prospective_triggers
+                WHERE tenant_id = ?
+                  AND state IN ('armed', 'surfaced')
+                  AND fire_count < max_fires
+                  AND (expires_at IS NULL OR expires_at > ?)
+                  AND (cooldown_until IS NULL OR cooldown_until <= ?)
+            """
+            rows: list[Any] = []
+            if memory_ids is None:
+                async with self._db.execute(base_sql, (tenant_id, now_iso, now_iso)) as cur:
+                    rows = list(await cur.fetchall())
+            else:
+                str_ids = [str(m) for m in memory_ids]
+                for i in range(0, len(str_ids), 500):
+                    chunk = str_ids[i : i + 500]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    async with self._db.execute(
+                        f"{base_sql} AND memory_id IN ({placeholders})",
+                        [tenant_id, now_iso, now_iso, *chunk],
+                    ) as cur:
+                        rows.extend(await cur.fetchall())
+
+        return {str(r["memory_id"]): self._dmn_trigger_row_to_dict(r) for r in rows}
+
+    async def dmn_count_armed_triggers(
+        self,
+        tenant_id: str,
+        now: datetime | None = None,
+    ) -> int:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_utc = self._dmn_aware_utc(now) or datetime.now(UTC)
+        now_iso = self._dmn_dt_iso(now_utc)
+        async with self._db.execute(
+            """
+            SELECT COUNT(*) FROM dmn_prospective_triggers
+            WHERE tenant_id = ?
+              AND state IN ('armed', 'surfaced')
+              AND fire_count < max_fires
+              AND (expires_at IS NULL OR expires_at > ?)
+            """,
+            (tenant_id, now_iso),
+        ) as cur:
+            row = await cur.fetchone()
+        return int(row[0]) if row else 0
+
+    async def dmn_try_consume_trigger(
+        self,
+        memory_id: str,
+        *,
+        cooldown_seconds: float = 0.0,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_utc = self._dmn_aware_utc(now) or datetime.now(UTC)
+        now_iso = self._dmn_dt_iso(now_utc)
+        cd_iso = (
+            self._dmn_dt_iso(now_utc + timedelta(seconds=float(cooldown_seconds)))
+            if cooldown_seconds > 0
+            else None
+        )
+        mid = str(memory_id)
+        async with self._lock:
+            self._db.row_factory = aiosqlite.Row
+            cur = await self._db.execute(
+                """
+                UPDATE dmn_prospective_triggers
+                SET fire_count = fire_count + 1,
+                    state = CASE WHEN fire_count + 1 >= max_fires THEN 'consumed' ELSE 'surfaced' END,
+                    last_fired_at = ?,
+                    cooldown_until = CASE WHEN fire_count + 1 >= max_fires THEN NULL ELSE ? END
+                WHERE memory_id = ?
+                  AND state IN ('armed', 'surfaced')
+                  AND fire_count < max_fires
+                  AND (cooldown_until IS NULL OR cooldown_until <= ?)
+                  AND (expires_at IS NULL OR expires_at > ?)
+                """,
+                (now_iso, cd_iso, mid, now_iso, now_iso),
+            )
+            if cur.rowcount != 1:
+                await self._db.commit()
+                return None
+            async with self._db.execute(
+                "SELECT * FROM dmn_prospective_triggers WHERE memory_id = ?",
+                (mid,),
+            ) as sel_cur:
+                row = await sel_cur.fetchone()
+            if row is not None and str(row["state"]) == "consumed":
+                await self._db.execute(
+                    "UPDATE memories SET status = ? WHERE id = ?",
+                    (MemoryStatus.ARCHIVED.value, mid),
+                )
+            await self._db.commit()
+        return self._dmn_trigger_row_to_dict(row) if row is not None else None
+
+    async def dmn_enqueue_outreach(
+        self,
+        *,
+        item_id: str,
+        tenant_id: str,
+        namespace: str | None,
+        dedup_key: str,
+        trigger_memory_id: str | None,
+        insight_type: str,
+        title: str,
+        message: str,
+        urgency: str,
+        confidence: float,
+        evidence_ids: list[str],
+        cooldown_hours: float = 48.0,
+        max_per_day: int = 5,
+    ) -> dict[str, Any] | None:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_utc = datetime.now(UTC)
+        now_iso = self._dmn_dt_iso(now_utc)
+        day_ago_iso = self._dmn_dt_iso(now_utc - timedelta(hours=24))
+        cooldown_cutoff = now_utc - timedelta(hours=float(cooldown_hours))
+        eids_json = json.dumps([str(e) for e in (evidence_ids or [])])
+
+        async with self._lock:
+            self._db.row_factory = aiosqlite.Row
+            async with self._db.execute(
+                "SELECT COUNT(*) FROM dmn_outreach_queue WHERE tenant_id = ? AND created_at >= ?",
+                (tenant_id, day_ago_iso),
+            ) as cnt_cur:
+                cnt_row = await cnt_cur.fetchone()
+            if cnt_row and int(cnt_row[0]) >= int(max_per_day):
+                return None
+
+            async with self._db.execute(
+                "SELECT * FROM dmn_outreach_queue WHERE tenant_id = ? AND dedup_key = ?",
+                (tenant_id, dedup_key),
+            ) as ex_cur:
+                existing = await ex_cur.fetchone()
+
+            if existing is not None:
+                ex_status = str(existing["status"])
+                if ex_status in ("pending", "delivered", "snoozed"):
+                    return None
+                ex_acked = self._dmn_parse_dt(existing["acked_at"])
+                if (
+                    ex_status in ("acked", "dismissed")
+                    and ex_acked is not None
+                    and ex_acked > cooldown_cutoff
+                ):
+                    return None
+                await self._db.execute(
+                    """
+                    UPDATE dmn_outreach_queue
+                    SET id = ?,
+                        namespace = ?,
+                        trigger_memory_id = ?,
+                        insight_type = ?,
+                        title = ?,
+                        message = ?,
+                        urgency = ?,
+                        confidence = ?,
+                        status = 'pending',
+                        evidence_ids = ?,
+                        feedback_note = NULL,
+                        snooze_until = NULL,
+                        webhook_delivered_at = NULL,
+                        created_at = ?,
+                        acked_at = NULL
+                    WHERE tenant_id = ? AND dedup_key = ?
+                    """,
+                    (
+                        str(item_id),
+                        namespace,
+                        trigger_memory_id,
+                        insight_type,
+                        title,
+                        message,
+                        urgency,
+                        float(confidence),
+                        eids_json,
+                        now_iso,
+                        tenant_id,
+                        dedup_key,
+                    ),
+                )
+            else:
+                await self._db.execute(
+                    """
+                    INSERT INTO dmn_outreach_queue (
+                        id, tenant_id, namespace, dedup_key, trigger_memory_id,
+                        insight_type, title, message, urgency, confidence,
+                        status, evidence_ids, feedback_note, snooze_until,
+                        webhook_delivered_at, created_at, acked_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?, NULL)
+                    """,
+                    (
+                        str(item_id),
+                        tenant_id,
+                        namespace,
+                        dedup_key,
+                        trigger_memory_id,
+                        insight_type,
+                        title,
+                        message,
+                        urgency,
+                        float(confidence),
+                        eids_json,
+                        now_iso,
+                    ),
+                )
+            await self._db.commit()
+            async with self._db.execute(
+                "SELECT * FROM dmn_outreach_queue WHERE tenant_id = ? AND dedup_key = ?",
+                (tenant_id, dedup_key),
+            ) as out_cur:
+                out_row = await out_cur.fetchone()
+        return self._dmn_outreach_row_to_dict(out_row) if out_row is not None else None
+
+    async def dmn_list_outreach(
+        self,
+        tenant_id: str,
+        *,
+        namespace: str | None = None,
+        status: str | None = "pending",
+        limit: int = 20,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_utc = self._dmn_aware_utc(now) or datetime.now(UTC)
+        now_iso = self._dmn_dt_iso(now_utc)
+        async with self._lock:
+            self._db.row_factory = aiosqlite.Row
+            await self._db.execute(
+                """
+                UPDATE dmn_outreach_queue
+                SET status = 'pending', snooze_until = NULL
+                WHERE tenant_id = ? AND status = 'snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?
+                """,
+                (tenant_id, now_iso),
+            )
+            await self._db.commit()
+
+            sql = "SELECT * FROM dmn_outreach_queue WHERE tenant_id = ?"
+            params: list[Any] = [tenant_id]
+            if namespace is not None:
+                sql += " AND namespace = ?"
+                params.append(namespace)
+            if status is not None and status != "all":
+                sql += " AND status = ?"
+                params.append(status)
+            sql += " ORDER BY created_at DESC LIMIT ?"
+            params.append(int(limit))
+            async with self._db.execute(sql, params) as cur:
+                rows = await cur.fetchall()
+        return [self._dmn_outreach_row_to_dict(r) for r in rows]
+
+    async def dmn_count_pending_outreach(
+        self,
+        tenant_id: str,
+        now: datetime | None = None,
+    ) -> int:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_utc = self._dmn_aware_utc(now) or datetime.now(UTC)
+        now_iso = self._dmn_dt_iso(now_utc)
+        async with self._db.execute(
+            """
+            SELECT COUNT(*) FROM dmn_outreach_queue
+            WHERE tenant_id = ?
+              AND (
+                  status = 'pending'
+                  OR (status = 'snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?)
+              )
+            """,
+            (tenant_id, now_iso),
+        ) as cur:
+            row = await cur.fetchone()
+        return int(row[0]) if row else 0
+
+    async def dmn_ack_outreach(
+        self,
+        tenant_id: str,
+        outreach_id: str,
+        *,
+        action: str = "ack",
+        snooze_seconds: int | None = None,
+        feedback_note: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_utc = self._dmn_aware_utc(now) or datetime.now(UTC)
+        act = action.strip().lower()
+        if act in ("ack", "acked"):
+            new_status = "acked"
+            acked_iso = self._dmn_dt_iso(now_utc)
+            snooze_iso = None
+        elif act in ("dismiss", "dismissed"):
+            new_status = "dismissed"
+            acked_iso = self._dmn_dt_iso(now_utc)
+            snooze_iso = None
+        elif act in ("snooze", "snoozed"):
+            new_status = "snoozed"
+            acked_iso = None
+            dur = max(0, int(snooze_seconds if snooze_seconds is not None else 3600))
+            snooze_iso = self._dmn_dt_iso(now_utc + timedelta(seconds=dur))
+        elif act == "delivered":
+            new_status = "delivered"
+            acked_iso = None
+            snooze_iso = None
+        else:
+            raise ValueError(f"Unsupported outreach action: {action}")
+
+        async with self._lock:
+            self._db.row_factory = aiosqlite.Row
+            cur = await self._db.execute(
+                """
+                UPDATE dmn_outreach_queue
+                SET status = ?,
+                    acked_at = ?,
+                    snooze_until = ?,
+                    feedback_note = COALESCE(?, feedback_note)
+                WHERE tenant_id = ? AND id = ?
+                """,
+                (new_status, acked_iso, snooze_iso, feedback_note, tenant_id, str(outreach_id)),
+            )
+            await self._db.commit()
+            if cur.rowcount == 0:
+                return None
+            async with self._db.execute(
+                "SELECT * FROM dmn_outreach_queue WHERE tenant_id = ? AND id = ?",
+                (tenant_id, str(outreach_id)),
+            ) as sel_cur:
+                row = await sel_cur.fetchone()
+        return self._dmn_outreach_row_to_dict(row) if row is not None else None
+
+    async def dmn_mark_outreach_webhook_delivered(
+        self,
+        tenant_id: str,
+        outreach_id: str,
+        delivered_at: datetime | None = None,
+    ) -> None:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        del_iso = self._dmn_dt_iso(delivered_at or datetime.now(UTC))
+        async with self._lock:
+            await self._db.execute(
+                "UPDATE dmn_outreach_queue SET webhook_delivered_at = ? WHERE tenant_id = ? AND id = ?",
+                (del_iso, tenant_id, str(outreach_id)),
+            )
+            await self._db.commit()
+
+    async def dmn_try_acquire_lease(
+        self,
+        lease_key: str,
+        worker_id: str,
+        ttl_seconds: float = 60.0,
+    ) -> int | None:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_utc = datetime.now(UTC)
+        now_iso = self._dmn_dt_iso(now_utc)
+        exp_iso = self._dmn_dt_iso(now_utc + timedelta(seconds=float(ttl_seconds)))
+        async with self._lock:
+            async with self._db.execute(
+                """
+                INSERT INTO dmn_worker_leases (lease_key, worker_id, lease_epoch, acquired_at, expires_at)
+                VALUES (?, ?, 1, ?, ?)
+                ON CONFLICT(lease_key) DO UPDATE SET
+                    worker_id = excluded.worker_id,
+                    lease_epoch = dmn_worker_leases.lease_epoch + 1,
+                    acquired_at = excluded.acquired_at,
+                    expires_at = excluded.expires_at
+                WHERE dmn_worker_leases.expires_at <= ? OR dmn_worker_leases.worker_id = excluded.worker_id
+                RETURNING lease_epoch
+                """,
+                (lease_key, worker_id, now_iso, exp_iso, now_iso),
+            ) as cur:
+                row = await cur.fetchone()
+            await self._db.commit()
+        return int(row[0]) if row is not None else None
+
+    async def dmn_renew_lease(
+        self,
+        lease_key: str,
+        worker_id: str,
+        lease_epoch: int,
+        ttl_seconds: float = 60.0,
+    ) -> bool:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_utc = datetime.now(UTC)
+        now_iso = self._dmn_dt_iso(now_utc)
+        exp_iso = self._dmn_dt_iso(now_utc + timedelta(seconds=float(ttl_seconds)))
+        async with self._lock:
+            cur = await self._db.execute(
+                """
+                UPDATE dmn_worker_leases
+                SET expires_at = ?
+                WHERE lease_key = ? AND worker_id = ? AND lease_epoch = ? AND expires_at > ?
+                """,
+                (exp_iso, lease_key, worker_id, int(lease_epoch), now_iso),
+            )
+            await self._db.commit()
+        return bool(cur.rowcount and cur.rowcount == 1)
+
+    async def dmn_release_lease(
+        self,
+        lease_key: str,
+        worker_id: str,
+        lease_epoch: int,
+    ) -> bool:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        async with self._lock:
+            cur = await self._db.execute(
+                """
+                DELETE FROM dmn_worker_leases
+                WHERE lease_key = ? AND worker_id = ? AND lease_epoch = ?
+                """,
+                (lease_key, worker_id, int(lease_epoch)),
+            )
+            await self._db.commit()
+        return bool(cur.rowcount and cur.rowcount == 1)

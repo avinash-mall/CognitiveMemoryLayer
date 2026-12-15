@@ -2,11 +2,13 @@
 
 import hashlib
 from collections import OrderedDict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy import and_, case, delete, func, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.orm import defer
 
 from ..consolidation.epistemic_fidelity import normalize_write_provenance_metadata
@@ -14,7 +16,14 @@ from ..core.enums import MemorySource, MemoryStatus, MemoryType
 from ..core.schemas import EntityMention, MemoryRecord, MemoryRecordCreate, Provenance, Relation
 from ..utils.logging_config import get_logger
 from .base import MemoryStoreBase
-from .models import MemoryRecordModel
+from .models import (
+    DMNOutreachQueueModel,
+    DMNProspectiveTriggerModel,
+    DMNSampledPairModel,
+    DMNStateModel,
+    DMNWorkerLeaseModel,
+    MemoryRecordModel,
+)
 from .utils import naive_utc as _naive_utc
 
 _logger = get_logger(__name__)
@@ -1037,6 +1046,7 @@ class PostgresMemoryStore(MemoryStoreBase):
                             ~MemoryRecordModel.key.like("prospective:%"),
                             ~MemoryRecordModel.key.like("proustian:%"),
                             ~MemoryRecordModel.key.like("chapter:%"),
+                            ~MemoryRecordModel.key.like("prospective_dmn:%"),
                         ),
                     ),
                 )
@@ -1161,24 +1171,88 @@ class PostgresMemoryStore(MemoryStoreBase):
 
     async def count_references_to(self, record_id: UUID) -> int:
         """
-        Count how many other memory records reference this one (supersedes_id or evidence_refs).
-        Used to block delete when dependencies exist.
+        Count how many active records, semantic facts, hyperedges, and DMN artifacts
+        reference this memory record. Used to pin evidence against destructive forgetting.
         """
+        rid = str(record_id)
+        total = 0
         async with self.session_factory() as session:
-            # supersedes_id or metadata.evidence_refs array contains record_id
-            refs_contains = text(
-                "(metadata::jsonb)->'evidence_refs' IS NOT NULL AND EXISTS ("
-                "SELECT 1 FROM jsonb_array_elements_text((metadata::jsonb)->'evidence_refs') AS elem "
-                "WHERE elem = :rid)"
-            ).bindparams(rid=str(record_id))
-            q = select(func.count(MemoryRecordModel.id)).where(
-                or_(
-                    MemoryRecordModel.supersedes_id == record_id,
-                    refs_contains,
-                )
+            mem_sql = text(
+                """
+                SELECT COUNT(*) FROM memory_records
+                WHERE status = 'active'
+                  AND CAST(id AS text) != :rid
+                  AND (
+                      CAST(supersedes_id AS text) = :rid
+                      OR (metadata::jsonb)->>'parent_episode_id' = :rid
+                      OR EXISTS (
+                          SELECT 1 FROM jsonb_array_elements_text(
+                              CASE WHEN jsonb_typeof((provenance::jsonb)->'evidence_refs') = 'array'
+                                   THEN (provenance::jsonb)->'evidence_refs'
+                                   ELSE '[]'::jsonb END
+                          ) AS e WHERE e = :rid
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM jsonb_array_elements_text(
+                              CASE WHEN jsonb_typeof((metadata::jsonb)->'evidence_refs') = 'array'
+                                   THEN (metadata::jsonb)->'evidence_refs'
+                                   ELSE '[]'::jsonb END
+                          ) AS e WHERE e = :rid
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM jsonb_array_elements_text(
+                              CASE WHEN jsonb_typeof((metadata::jsonb)->'evidence_ids') = 'array'
+                                   THEN (metadata::jsonb)->'evidence_ids'
+                                   ELSE '[]'::jsonb END
+                          ) AS e WHERE e = :rid
+                      )
+                  )
+                """
             )
-            r = await session.execute(q)
-            return r.scalar() or 0
+            res = await session.execute(mem_sql, {"rid": rid})
+            total += int(res.scalar() or 0)
+
+            optional_queries = (
+                "SELECT COUNT(*) FROM semantic_facts WHERE is_current IS TRUE AND :rid = ANY(evidence_ids)",
+                """
+                SELECT COUNT(*) FROM hyperedge_engrams
+                WHERE EXISTS (
+                    SELECT 1 FROM jsonb_array_elements_text(
+                        CASE WHEN jsonb_typeof(episode_ids::jsonb) = 'array'
+                             THEN episode_ids::jsonb ELSE '[]'::jsonb END
+                    ) AS e WHERE e = :rid
+                )
+                """,
+                """
+                SELECT COUNT(*) FROM dmn_prospective_triggers
+                WHERE state IN ('armed', 'surfaced')
+                  AND EXISTS (
+                      SELECT 1 FROM jsonb_array_elements_text(
+                          CASE WHEN jsonb_typeof(evidence_ids::jsonb) = 'array'
+                               THEN evidence_ids::jsonb ELSE '[]'::jsonb END
+                      ) AS e WHERE e = :rid
+                  )
+                """,
+                """
+                SELECT COUNT(*) FROM dmn_outreach_queue
+                WHERE status IN ('pending', 'snoozed')
+                  AND EXISTS (
+                      SELECT 1 FROM jsonb_array_elements_text(
+                          CASE WHEN jsonb_typeof(evidence_ids::jsonb) = 'array'
+                               THEN evidence_ids::jsonb ELSE '[]'::jsonb END
+                      ) AS e WHERE e = :rid
+                  )
+                """,
+            )
+            for sql in optional_queries:
+                try:
+                    async with session.begin_nested():
+                        r = await session.execute(text(sql), {"rid": rid})
+                        total += int(r.scalar() or 0)
+                except (ProgrammingError, DBAPIError):
+                    pass
+
+        return total
 
     async def increment_access_counts(
         self, record_ids: list[UUID], last_accessed_at: datetime | None = None
@@ -1437,60 +1511,859 @@ class PostgresMemoryStore(MemoryStoreBase):
         tenant_id: str,
         memory_ids: list[str],
     ) -> dict[str, int]:
-        """Count references to each memory ID in a single DB query.
-
-        Counts two reference types:
-        1. ``supersedes_id`` — direct version chains.
-        2. ``metadata.evidence_refs`` — JSON array back-references.
-
-        Returns ``{memory_id: reference_count}``.
-        """
+        """Count cross-store references to each memory ID for ``tenant_id``."""
         if not memory_ids:
             return {}
 
-        query_str = """
-        WITH target_ids AS (
-            SELECT unnest(:ids ::text[]) AS target_id
-        ),
-        supersede_counts AS (
-            SELECT
-                CAST(supersedes_id AS text) AS target_id,
-                COUNT(*) AS cnt
+        counts: dict[str, int] = {str(mid): 0 for mid in memory_ids if mid}
+        ids_list = list(counts.keys())
+        if not ids_list:
+            return {}
+
+        mem_query = """
+        WITH mem_refs AS (
+            SELECT CAST(supersedes_id AS text) AS target_id, CAST(id AS text) AS src_id
             FROM memory_records
             WHERE tenant_id = :tenant_id
+              AND status = 'active'
               AND supersedes_id IS NOT NULL
               AND CAST(supersedes_id AS text) = ANY(:ids)
-            GROUP BY supersedes_id
-        ),
-        evidence_counts AS (
-            SELECT
-                ref.value #>> '{}' AS target_id,
-                COUNT(*) AS cnt
-            FROM memory_records,
-                 jsonb_array_elements(
-                     COALESCE((metadata::jsonb) -> 'evidence_refs', '[]'::jsonb)
-                 ) AS ref(value)
+              AND CAST(id AS text) != CAST(supersedes_id AS text)
+            UNION
+            SELECT (metadata::jsonb)->>'parent_episode_id' AS target_id, CAST(id AS text) AS src_id
+            FROM memory_records
             WHERE tenant_id = :tenant_id
-              AND ref.value #>> '{}' = ANY(:ids)
-            GROUP BY ref.value #>> '{}'
+              AND status = 'active'
+              AND (metadata::jsonb)->>'parent_episode_id' = ANY(:ids)
+              AND CAST(id AS text) != (metadata::jsonb)->>'parent_episode_id'
+            UNION
+            SELECT ref.val AS target_id, CAST(id AS text) AS src_id
+            FROM memory_records,
+                 jsonb_array_elements_text(
+                     CASE WHEN jsonb_typeof((provenance::jsonb)->'evidence_refs') = 'array'
+                          THEN (provenance::jsonb)->'evidence_refs'
+                          ELSE '[]'::jsonb END
+                 ) AS ref(val)
+            WHERE tenant_id = :tenant_id
+              AND status = 'active'
+              AND ref.val = ANY(:ids)
+              AND CAST(id AS text) != ref.val
+            UNION
+            SELECT ref.val AS target_id, CAST(id AS text) AS src_id
+            FROM memory_records,
+                 jsonb_array_elements_text(
+                     CASE WHEN jsonb_typeof((metadata::jsonb)->'evidence_refs') = 'array'
+                          THEN (metadata::jsonb)->'evidence_refs'
+                          ELSE '[]'::jsonb END
+                 ) AS ref(val)
+            WHERE tenant_id = :tenant_id
+              AND status = 'active'
+              AND ref.val = ANY(:ids)
+              AND CAST(id AS text) != ref.val
+            UNION
+            SELECT ref.val AS target_id, CAST(id AS text) AS src_id
+            FROM memory_records,
+                 jsonb_array_elements_text(
+                     CASE WHEN jsonb_typeof((metadata::jsonb)->'evidence_ids') = 'array'
+                          THEN (metadata::jsonb)->'evidence_ids'
+                          ELSE '[]'::jsonb END
+                 ) AS ref(val)
+            WHERE tenant_id = :tenant_id
+              AND status = 'active'
+              AND ref.val = ANY(:ids)
+              AND CAST(id AS text) != ref.val
         )
-        SELECT
-            t.target_id,
-            COALESCE(s.cnt, 0) + COALESCE(e.cnt, 0) AS total_refs
-        FROM target_ids t
-        LEFT JOIN supersede_counts s ON t.target_id = s.target_id
-        LEFT JOIN evidence_counts e ON t.target_id = e.target_id
+        SELECT target_id, COUNT(*) AS cnt
+        FROM mem_refs
+        GROUP BY target_id
         """
+
+        cross_queries = (
+            """
+            SELECT elem AS target_id, COUNT(*) AS cnt
+            FROM semantic_facts, unnest(evidence_ids) AS elem
+            WHERE tenant_id = :tenant_id
+              AND is_current IS TRUE
+              AND elem = ANY(:ids)
+            GROUP BY elem
+            """,
+            """
+            SELECT elem AS target_id, COUNT(*) AS cnt
+            FROM hyperedge_engrams,
+                 jsonb_array_elements_text(
+                     CASE WHEN jsonb_typeof(episode_ids::jsonb) = 'array'
+                          THEN episode_ids::jsonb ELSE '[]'::jsonb END
+                 ) AS elem
+            WHERE tenant_id = :tenant_id
+              AND elem = ANY(:ids)
+            GROUP BY elem
+            """,
+            """
+            SELECT elem AS target_id, COUNT(*) AS cnt
+            FROM dmn_prospective_triggers,
+                 jsonb_array_elements_text(
+                     CASE WHEN jsonb_typeof(evidence_ids::jsonb) = 'array'
+                          THEN evidence_ids::jsonb ELSE '[]'::jsonb END
+                 ) AS elem
+            WHERE tenant_id = :tenant_id
+              AND state IN ('armed', 'surfaced')
+              AND elem = ANY(:ids)
+            GROUP BY elem
+            """,
+            """
+            SELECT elem AS target_id, COUNT(*) AS cnt
+            FROM dmn_outreach_queue,
+                 jsonb_array_elements_text(
+                     CASE WHEN jsonb_typeof(evidence_ids::jsonb) = 'array'
+                          THEN evidence_ids::jsonb ELSE '[]'::jsonb END
+                 ) AS elem
+            WHERE tenant_id = :tenant_id
+              AND status IN ('pending', 'snoozed')
+              AND elem = ANY(:ids)
+            GROUP BY elem
+            """,
+        )
 
         async with self.session_factory() as session:
             result = await session.execute(
-                text(query_str),
-                {"tenant_id": tenant_id, "ids": memory_ids},
+                text(mem_query),
+                {"tenant_id": tenant_id, "ids": ids_list},
             )
-            counts: dict[str, int] = {}
             for row in result:
-                counts[row.target_id] = int(row.total_refs or 0)
-            # Ensure every requested ID has an entry
-            for mid in memory_ids:
-                counts.setdefault(mid, 0)
-            return counts
+                if row.target_id in counts:
+                    counts[row.target_id] += int(row.cnt or 0)
+
+            for sql in cross_queries:
+                try:
+                    async with session.begin_nested():
+                        res = await session.execute(
+                            text(sql),
+                            {"tenant_id": tenant_id, "ids": ids_list},
+                        )
+                        for row in res:
+                            if row.target_id in counts:
+                                counts[row.target_id] += int(row.cnt or 0)
+                except (ProgrammingError, DBAPIError):
+                    pass
+
+        return counts
+
+    # ── DMN Idle Mind-Wandering, Prospective Triggers & Outreach Queue ──────
+
+    @staticmethod
+    def _aware_utc(dt: datetime | None) -> datetime | None:
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+
+    def _dmn_state_to_dict(self, row: DMNStateModel) -> dict[str, Any]:
+        return {
+            "tenant_id": str(row.tenant_id),
+            "write_seq": int(row.write_seq or 0),
+            "last_explored_seq": int(row.last_explored_seq or 0),
+            "last_cycle_at": self._aware_utc(row.last_cycle_at),
+            "tokens_used_hour": int(row.tokens_used_hour or 0),
+            "hour_window_started_at": self._aware_utc(row.hour_window_started_at),
+            "cycles_completed": int(row.cycles_completed or 0),
+            "preemptions_count": int(row.preemptions_count or 0),
+        }
+
+    def _dmn_trigger_to_dict(self, row: DMNProspectiveTriggerModel) -> dict[str, Any]:
+        return {
+            "memory_id": str(row.memory_id),
+            "tenant_id": str(row.tenant_id),
+            "namespace": row.namespace,
+            "condition_cue": str(row.condition_cue),
+            "insight_summary": str(row.insight_summary),
+            "state": str(row.state),
+            "fire_count": int(row.fire_count or 0),
+            "max_fires": int(row.max_fires or 1),
+            "cooldown_until": self._aware_utc(row.cooldown_until),
+            "expires_at": self._aware_utc(row.expires_at),
+            "evidence_ids": [str(x) for x in (row.evidence_ids or [])],
+            "last_fired_at": self._aware_utc(row.last_fired_at),
+            "created_at": self._aware_utc(row.created_at) or datetime.now(UTC),
+        }
+
+    def _dmn_outreach_to_dict(self, row: DMNOutreachQueueModel) -> dict[str, Any]:
+        return {
+            "id": str(row.id),
+            "tenant_id": str(row.tenant_id),
+            "namespace": row.namespace,
+            "dedup_key": str(row.dedup_key),
+            "trigger_memory_id": row.trigger_memory_id,
+            "insight_type": str(row.insight_type),
+            "title": str(row.title),
+            "message": str(row.message),
+            "urgency": str(row.urgency),
+            "confidence": float(row.confidence),
+            "status": str(row.status),
+            "evidence_ids": [str(x) for x in (row.evidence_ids or [])],
+            "feedback_note": row.feedback_note,
+            "snooze_until": self._aware_utc(row.snooze_until),
+            "webhook_delivered_at": self._aware_utc(row.webhook_delivered_at),
+            "created_at": self._aware_utc(row.created_at) or datetime.now(UTC),
+            "acked_at": self._aware_utc(row.acked_at),
+        }
+
+    async def dmn_get_or_init_state(self, tenant_id: str) -> dict[str, Any]:
+        async with self.session_factory() as session:
+            stmt = (
+                pg_insert(DMNStateModel)
+                .values(
+                    tenant_id=tenant_id,
+                    write_seq=0,
+                    last_explored_seq=0,
+                    tokens_used_hour=0,
+                    cycles_completed=0,
+                    preemptions_count=0,
+                )
+                .on_conflict_do_nothing(index_elements=[DMNStateModel.tenant_id])
+            )
+            await session.execute(stmt)
+            await session.commit()
+            res = await session.execute(
+                select(DMNStateModel).where(DMNStateModel.tenant_id == tenant_id)
+            )
+            row = res.scalar_one()
+            return self._dmn_state_to_dict(row)
+
+    async def dmn_bump_write_seq(self, tenant_id: str, delta: int = 1) -> int:
+        async with self.session_factory() as session:
+            stmt = (
+                pg_insert(DMNStateModel)
+                .values(
+                    tenant_id=tenant_id,
+                    write_seq=int(delta),
+                    last_explored_seq=0,
+                    tokens_used_hour=0,
+                    cycles_completed=0,
+                    preemptions_count=0,
+                )
+                .on_conflict_do_update(
+                    index_elements=[DMNStateModel.tenant_id],
+                    set_={"write_seq": DMNStateModel.write_seq + int(delta)},
+                )
+                .returning(DMNStateModel.write_seq)
+            )
+            res = await session.execute(stmt)
+            new_seq = int(res.scalar_one())
+            await session.commit()
+            return new_seq
+
+    async def dmn_update_state(
+        self,
+        tenant_id: str,
+        *,
+        last_explored_seq: int | None = None,
+        last_cycle_at: datetime | None = None,
+        tokens_delta: int = 0,
+        cycles_delta: int = 0,
+        preemptions_delta: int = 0,
+    ) -> dict[str, Any]:
+        now_utc = datetime.now(UTC)
+        async with self.session_factory() as session:
+            await session.execute(
+                pg_insert(DMNStateModel)
+                .values(
+                    tenant_id=tenant_id,
+                    write_seq=0,
+                    last_explored_seq=0,
+                    tokens_used_hour=0,
+                    cycles_completed=0,
+                    preemptions_count=0,
+                )
+                .on_conflict_do_nothing(index_elements=[DMNStateModel.tenant_id])
+            )
+            res = await session.execute(
+                select(DMNStateModel).where(DMNStateModel.tenant_id == tenant_id).with_for_update()
+            )
+            row = res.scalar_one()
+
+            win_start = self._aware_utc(row.hour_window_started_at)
+            if win_start is None or (now_utc - win_start).total_seconds() >= 3600:
+                row.tokens_used_hour = max(0, int(tokens_delta))
+                row.hour_window_started_at = _naive_utc(now_utc)
+            else:
+                row.tokens_used_hour = max(0, int(row.tokens_used_hour or 0) + int(tokens_delta))
+
+            if last_explored_seq is not None:
+                row.last_explored_seq = int(last_explored_seq)
+            if last_cycle_at is not None:
+                row.last_cycle_at = _naive_utc(last_cycle_at)
+            row.cycles_completed = max(0, int(row.cycles_completed or 0) + int(cycles_delta))
+            row.preemptions_count = max(0, int(row.preemptions_count or 0) + int(preemptions_delta))
+
+            await session.commit()
+            await session.refresh(row)
+            return self._dmn_state_to_dict(row)
+
+    async def dmn_get_sampled_pair_hashes(
+        self,
+        tenant_id: str,
+        pair_hashes: list[str] | None = None,
+        limit: int = 10000,
+    ) -> set[str]:
+        async with self.session_factory() as session:
+            if pair_hashes is not None:
+                if not pair_hashes:
+                    return set()
+                q = select(DMNSampledPairModel.pair_hash).where(
+                    DMNSampledPairModel.tenant_id == tenant_id,
+                    DMNSampledPairModel.pair_hash.in_([str(h) for h in pair_hashes]),
+                )
+            else:
+                q = (
+                    select(DMNSampledPairModel.pair_hash)
+                    .where(DMNSampledPairModel.tenant_id == tenant_id)
+                    .order_by(DMNSampledPairModel.created_at.desc())
+                    .limit(int(limit))
+                )
+            res = await session.execute(q)
+            return {str(r[0]) for r in res.all()}
+
+    async def dmn_record_sampled_pairs(
+        self,
+        tenant_id: str,
+        pairs: list[tuple[str, str]],
+        max_retained: int = 10000,
+    ) -> int:
+        if not pairs:
+            return 0
+        now_naive = _naive_utc(datetime.now(UTC))
+        assert now_naive is not None
+        async with self.session_factory() as session:
+            values = [
+                {
+                    "tenant_id": tenant_id,
+                    "pair_hash": str(pair_hash),
+                    "verdict": str(verdict),
+                    "created_at": now_naive,
+                }
+                for pair_hash, verdict in pairs
+            ]
+            stmt = pg_insert(DMNSampledPairModel).values(values)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[DMNSampledPairModel.tenant_id, DMNSampledPairModel.pair_hash],
+                set_={
+                    "verdict": stmt.excluded.verdict,
+                    "created_at": stmt.excluded.created_at,
+                },
+            )
+            await session.execute(stmt)
+            if max_retained >= 0:
+                keep_subq = (
+                    select(DMNSampledPairModel.pair_hash)
+                    .where(DMNSampledPairModel.tenant_id == tenant_id)
+                    .order_by(DMNSampledPairModel.created_at.desc())
+                    .limit(int(max_retained))
+                )
+                await session.execute(
+                    delete(DMNSampledPairModel).where(
+                        DMNSampledPairModel.tenant_id == tenant_id,
+                        ~DMNSampledPairModel.pair_hash.in_(keep_subq),
+                    )
+                )
+            await session.commit()
+        return len(pairs)
+
+    async def dmn_register_prospective_trigger(
+        self,
+        *,
+        memory_id: str,
+        tenant_id: str,
+        namespace: str | None,
+        condition_cue: str,
+        insight_summary: str,
+        evidence_ids: list[str],
+        max_fires: int = 1,
+        expires_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        now_naive = _naive_utc(datetime.now(UTC))
+        assert now_naive is not None
+        exp_naive = _naive_utc(expires_at)
+        eids = [str(e) for e in (evidence_ids or [])]
+        mid = str(memory_id)
+        async with self.session_factory() as session:
+            stmt = pg_insert(DMNProspectiveTriggerModel).values(
+                memory_id=mid,
+                tenant_id=tenant_id,
+                namespace=namespace,
+                condition_cue=condition_cue,
+                insight_summary=insight_summary,
+                state="armed",
+                fire_count=0,
+                max_fires=max(1, int(max_fires)),
+                cooldown_until=None,
+                expires_at=exp_naive,
+                evidence_ids=eids,
+                last_fired_at=None,
+                created_at=now_naive,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[DMNProspectiveTriggerModel.memory_id],
+                set_={
+                    "tenant_id": stmt.excluded.tenant_id,
+                    "namespace": stmt.excluded.namespace,
+                    "condition_cue": stmt.excluded.condition_cue,
+                    "insight_summary": stmt.excluded.insight_summary,
+                    "state": "armed",
+                    "fire_count": 0,
+                    "max_fires": stmt.excluded.max_fires,
+                    "cooldown_until": None,
+                    "expires_at": stmt.excluded.expires_at,
+                    "evidence_ids": stmt.excluded.evidence_ids,
+                    "last_fired_at": None,
+                    "created_at": stmt.excluded.created_at,
+                },
+            )
+            await session.execute(stmt)
+            await session.commit()
+            res = await session.execute(
+                select(DMNProspectiveTriggerModel).where(
+                    DMNProspectiveTriggerModel.memory_id == mid
+                )
+            )
+            row = res.scalar_one()
+            return self._dmn_trigger_to_dict(row)
+
+    async def dmn_list_active_trigger_states(
+        self,
+        tenant_id: str,
+        memory_ids: list[str] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        if memory_ids is not None and not memory_ids:
+            return {}
+        now_naive = _naive_utc(now or datetime.now(UTC))
+        assert now_naive is not None
+        async with self.session_factory() as session:
+            await session.execute(
+                update(DMNProspectiveTriggerModel)
+                .where(
+                    DMNProspectiveTriggerModel.tenant_id == tenant_id,
+                    DMNProspectiveTriggerModel.state.in_(("armed", "surfaced")),
+                    DMNProspectiveTriggerModel.expires_at.is_not(None),
+                    DMNProspectiveTriggerModel.expires_at <= now_naive,
+                )
+                .values(state="expired")
+            )
+            await session.commit()
+
+            q = select(DMNProspectiveTriggerModel).where(
+                DMNProspectiveTriggerModel.tenant_id == tenant_id,
+                DMNProspectiveTriggerModel.state.in_(("armed", "surfaced")),
+                DMNProspectiveTriggerModel.fire_count < DMNProspectiveTriggerModel.max_fires,
+                or_(
+                    DMNProspectiveTriggerModel.expires_at.is_(None),
+                    DMNProspectiveTriggerModel.expires_at > now_naive,
+                ),
+                or_(
+                    DMNProspectiveTriggerModel.cooldown_until.is_(None),
+                    DMNProspectiveTriggerModel.cooldown_until <= now_naive,
+                ),
+            )
+            if memory_ids is not None:
+                q = q.where(DMNProspectiveTriggerModel.memory_id.in_([str(m) for m in memory_ids]))
+            res = await session.execute(q)
+            rows = res.scalars().all()
+            return {str(r.memory_id): self._dmn_trigger_to_dict(r) for r in rows}
+
+    async def dmn_count_armed_triggers(
+        self,
+        tenant_id: str,
+        now: datetime | None = None,
+    ) -> int:
+        now_naive = _naive_utc(now or datetime.now(UTC))
+        assert now_naive is not None
+        async with self.session_factory() as session:
+            res = await session.execute(
+                select(func.count(DMNProspectiveTriggerModel.memory_id)).where(
+                    DMNProspectiveTriggerModel.tenant_id == tenant_id,
+                    DMNProspectiveTriggerModel.state.in_(("armed", "surfaced")),
+                    DMNProspectiveTriggerModel.fire_count < DMNProspectiveTriggerModel.max_fires,
+                    or_(
+                        DMNProspectiveTriggerModel.expires_at.is_(None),
+                        DMNProspectiveTriggerModel.expires_at > now_naive,
+                    ),
+                )
+            )
+            return int(res.scalar() or 0)
+
+    async def dmn_try_consume_trigger(
+        self,
+        memory_id: str,
+        *,
+        cooldown_seconds: float = 0.0,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        now_utc = self._aware_utc(now) or datetime.now(UTC)
+        now_naive = _naive_utc(now_utc)
+        assert now_naive is not None
+        cd_naive = (
+            _naive_utc(now_utc + timedelta(seconds=float(cooldown_seconds)))
+            if cooldown_seconds > 0
+            else None
+        )
+        mid = str(memory_id)
+        async with self.session_factory() as session:
+            next_state = case(
+                (
+                    DMNProspectiveTriggerModel.fire_count + 1
+                    >= DMNProspectiveTriggerModel.max_fires,
+                    "consumed",
+                ),
+                else_="surfaced",
+            )
+            next_cd = case(
+                (
+                    DMNProspectiveTriggerModel.fire_count + 1
+                    >= DMNProspectiveTriggerModel.max_fires,
+                    None,
+                ),
+                else_=cd_naive,
+            )
+            stmt = (
+                update(DMNProspectiveTriggerModel)
+                .where(
+                    DMNProspectiveTriggerModel.memory_id == mid,
+                    DMNProspectiveTriggerModel.state.in_(("armed", "surfaced")),
+                    DMNProspectiveTriggerModel.fire_count < DMNProspectiveTriggerModel.max_fires,
+                    or_(
+                        DMNProspectiveTriggerModel.cooldown_until.is_(None),
+                        DMNProspectiveTriggerModel.cooldown_until <= now_naive,
+                    ),
+                    or_(
+                        DMNProspectiveTriggerModel.expires_at.is_(None),
+                        DMNProspectiveTriggerModel.expires_at > now_naive,
+                    ),
+                )
+                .values(
+                    fire_count=DMNProspectiveTriggerModel.fire_count + 1,
+                    state=next_state,
+                    last_fired_at=now_naive,
+                    cooldown_until=next_cd,
+                )
+                .returning(DMNProspectiveTriggerModel)
+            )
+            res = await session.execute(stmt)
+            row = res.scalar_one_or_none()
+            if row is None:
+                await session.commit()
+                return None
+            if row.state == "consumed":
+                try:
+                    mem_uuid = UUID(mid)
+                except ValueError:
+                    mem_uuid = None
+                if mem_uuid is not None:
+                    await session.execute(
+                        update(MemoryRecordModel)
+                        .where(MemoryRecordModel.id == mem_uuid)
+                        .values(status=MemoryStatus.ARCHIVED.value)
+                    )
+            await session.commit()
+            return self._dmn_trigger_to_dict(row)
+
+    async def dmn_enqueue_outreach(
+        self,
+        *,
+        item_id: str,
+        tenant_id: str,
+        namespace: str | None,
+        dedup_key: str,
+        trigger_memory_id: str | None,
+        insight_type: str,
+        title: str,
+        message: str,
+        urgency: str,
+        confidence: float,
+        evidence_ids: list[str],
+        cooldown_hours: float = 48.0,
+        max_per_day: int = 5,
+    ) -> dict[str, Any] | None:
+        now_utc = datetime.now(UTC)
+        now_naive = _naive_utc(now_utc)
+        day_ago_naive = _naive_utc(now_utc - timedelta(hours=24))
+        cooldown_cutoff = now_utc - timedelta(hours=float(cooldown_hours))
+        assert now_naive is not None and day_ago_naive is not None
+        eids = [str(e) for e in (evidence_ids or [])]
+
+        async with self.session_factory() as session:
+            cnt_res = await session.execute(
+                select(func.count(DMNOutreachQueueModel.id)).where(
+                    DMNOutreachQueueModel.tenant_id == tenant_id,
+                    DMNOutreachQueueModel.created_at >= day_ago_naive,
+                )
+            )
+            if int(cnt_res.scalar() or 0) >= int(max_per_day):
+                return None
+
+            ex_res = await session.execute(
+                select(DMNOutreachQueueModel)
+                .where(
+                    DMNOutreachQueueModel.tenant_id == tenant_id,
+                    DMNOutreachQueueModel.dedup_key == dedup_key,
+                )
+                .with_for_update()
+            )
+            existing = ex_res.scalar_one_or_none()
+
+            if existing is not None:
+                if existing.status in ("pending", "delivered", "snoozed"):
+                    return None
+                acked_aware = self._aware_utc(existing.acked_at)
+                if (
+                    existing.status in ("acked", "dismissed")
+                    and acked_aware is not None
+                    and acked_aware > cooldown_cutoff
+                ):
+                    return None
+                existing.id = str(item_id)
+                existing.namespace = namespace
+                existing.trigger_memory_id = trigger_memory_id
+                existing.insight_type = insight_type
+                existing.title = title
+                existing.message = message
+                existing.urgency = urgency
+                existing.confidence = float(confidence)
+                existing.status = "pending"
+                existing.evidence_ids = eids
+                existing.feedback_note = None
+                existing.snooze_until = None
+                existing.webhook_delivered_at = None
+                existing.created_at = now_naive
+                existing.acked_at = None
+                await session.commit()
+                await session.refresh(existing)
+                return self._dmn_outreach_to_dict(existing)
+
+            new_row = DMNOutreachQueueModel(
+                id=str(item_id),
+                tenant_id=tenant_id,
+                namespace=namespace,
+                dedup_key=dedup_key,
+                trigger_memory_id=trigger_memory_id,
+                insight_type=insight_type,
+                title=title,
+                message=message,
+                urgency=urgency,
+                confidence=float(confidence),
+                status="pending",
+                evidence_ids=eids,
+                feedback_note=None,
+                snooze_until=None,
+                webhook_delivered_at=None,
+                created_at=now_naive,
+                acked_at=None,
+            )
+            session.add(new_row)
+            await session.commit()
+            await session.refresh(new_row)
+            return self._dmn_outreach_to_dict(new_row)
+
+    async def dmn_list_outreach(
+        self,
+        tenant_id: str,
+        *,
+        namespace: str | None = None,
+        status: str | None = "pending",
+        limit: int = 20,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        now_naive = _naive_utc(now or datetime.now(UTC))
+        assert now_naive is not None
+        async with self.session_factory() as session:
+            await session.execute(
+                update(DMNOutreachQueueModel)
+                .where(
+                    DMNOutreachQueueModel.tenant_id == tenant_id,
+                    DMNOutreachQueueModel.status == "snoozed",
+                    DMNOutreachQueueModel.snooze_until.is_not(None),
+                    DMNOutreachQueueModel.snooze_until <= now_naive,
+                )
+                .values(status="pending", snooze_until=None)
+            )
+            await session.commit()
+
+            q = select(DMNOutreachQueueModel).where(DMNOutreachQueueModel.tenant_id == tenant_id)
+            if namespace is not None:
+                q = q.where(DMNOutreachQueueModel.namespace == namespace)
+            if status is not None and status != "all":
+                q = q.where(DMNOutreachQueueModel.status == status)
+            q = q.order_by(DMNOutreachQueueModel.created_at.desc()).limit(int(limit))
+            res = await session.execute(q)
+            return [self._dmn_outreach_to_dict(r) for r in res.scalars().all()]
+
+    async def dmn_count_pending_outreach(
+        self,
+        tenant_id: str,
+        now: datetime | None = None,
+    ) -> int:
+        now_naive = _naive_utc(now or datetime.now(UTC))
+        assert now_naive is not None
+        async with self.session_factory() as session:
+            res = await session.execute(
+                select(func.count(DMNOutreachQueueModel.id)).where(
+                    DMNOutreachQueueModel.tenant_id == tenant_id,
+                    or_(
+                        DMNOutreachQueueModel.status == "pending",
+                        and_(
+                            DMNOutreachQueueModel.status == "snoozed",
+                            DMNOutreachQueueModel.snooze_until.is_not(None),
+                            DMNOutreachQueueModel.snooze_until <= now_naive,
+                        ),
+                    ),
+                )
+            )
+            return int(res.scalar() or 0)
+
+    async def dmn_ack_outreach(
+        self,
+        tenant_id: str,
+        outreach_id: str,
+        *,
+        action: str = "ack",
+        snooze_seconds: int | None = None,
+        feedback_note: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        now_utc = self._aware_utc(now) or datetime.now(UTC)
+        now_naive = _naive_utc(now_utc)
+        act = action.strip().lower()
+        if act in ("ack", "acked"):
+            new_status = "acked"
+            acked_val: datetime | None = now_naive
+            snooze_val: datetime | None = None
+        elif act in ("dismiss", "dismissed"):
+            new_status = "dismissed"
+            acked_val = now_naive
+            snooze_val = None
+        elif act in ("snooze", "snoozed"):
+            new_status = "snoozed"
+            acked_val = None
+            dur = max(0, int(snooze_seconds if snooze_seconds is not None else 3600))
+            snooze_val = _naive_utc(now_utc + timedelta(seconds=dur))
+        elif act == "delivered":
+            new_status = "delivered"
+            acked_val = None
+            snooze_val = None
+        else:
+            raise ValueError(f"Unsupported outreach action: {action}")
+
+        async with self.session_factory() as session:
+            res = await session.execute(
+                select(DMNOutreachQueueModel).where(
+                    DMNOutreachQueueModel.tenant_id == tenant_id,
+                    DMNOutreachQueueModel.id == str(outreach_id),
+                )
+            )
+            row = res.scalar_one_or_none()
+            if row is None:
+                return None
+            row.status = new_status
+            row.acked_at = acked_val
+            row.snooze_until = snooze_val
+            if feedback_note is not None:
+                row.feedback_note = feedback_note
+            await session.commit()
+            await session.refresh(row)
+            return self._dmn_outreach_to_dict(row)
+
+    async def dmn_mark_outreach_webhook_delivered(
+        self,
+        tenant_id: str,
+        outreach_id: str,
+        delivered_at: datetime | None = None,
+    ) -> None:
+        del_naive = _naive_utc(delivered_at or datetime.now(UTC))
+        async with self.session_factory() as session:
+            await session.execute(
+                update(DMNOutreachQueueModel)
+                .where(
+                    DMNOutreachQueueModel.tenant_id == tenant_id,
+                    DMNOutreachQueueModel.id == str(outreach_id),
+                )
+                .values(webhook_delivered_at=del_naive)
+            )
+            await session.commit()
+
+    async def dmn_try_acquire_lease(
+        self,
+        lease_key: str,
+        worker_id: str,
+        ttl_seconds: float = 60.0,
+    ) -> int | None:
+        now_utc = datetime.now(UTC)
+        now_naive = _naive_utc(now_utc)
+        exp_naive = _naive_utc(now_utc + timedelta(seconds=float(ttl_seconds)))
+        assert now_naive is not None and exp_naive is not None
+        async with self.session_factory() as session:
+            base_stmt = pg_insert(DMNWorkerLeaseModel).values(
+                lease_key=lease_key,
+                worker_id=worker_id,
+                lease_epoch=1,
+                acquired_at=now_naive,
+                expires_at=exp_naive,
+            )
+            upsert_stmt = base_stmt.on_conflict_do_update(
+                index_elements=[DMNWorkerLeaseModel.lease_key],
+                set_={
+                    "worker_id": base_stmt.excluded.worker_id,
+                    "lease_epoch": DMNWorkerLeaseModel.lease_epoch + 1,
+                    "acquired_at": base_stmt.excluded.acquired_at,
+                    "expires_at": base_stmt.excluded.expires_at,
+                },
+                where=or_(
+                    DMNWorkerLeaseModel.expires_at <= now_naive,
+                    DMNWorkerLeaseModel.worker_id == worker_id,
+                ),
+            ).returning(DMNWorkerLeaseModel.lease_epoch)
+            res = await session.execute(upsert_stmt)
+            epoch = res.scalar_one_or_none()
+            await session.commit()
+            return int(epoch) if epoch is not None else None
+
+    async def dmn_renew_lease(
+        self,
+        lease_key: str,
+        worker_id: str,
+        lease_epoch: int,
+        ttl_seconds: float = 60.0,
+    ) -> bool:
+        now_utc = datetime.now(UTC)
+        now_naive = _naive_utc(now_utc)
+        exp_naive = _naive_utc(now_utc + timedelta(seconds=float(ttl_seconds)))
+        assert now_naive is not None and exp_naive is not None
+        async with self.session_factory() as session:
+            res = await session.execute(
+                update(DMNWorkerLeaseModel)
+                .where(
+                    DMNWorkerLeaseModel.lease_key == lease_key,
+                    DMNWorkerLeaseModel.worker_id == worker_id,
+                    DMNWorkerLeaseModel.lease_epoch == int(lease_epoch),
+                    DMNWorkerLeaseModel.expires_at > now_naive,
+                )
+                .values(expires_at=exp_naive)
+            )
+            await session.commit()
+            return bool(res.rowcount and res.rowcount == 1)
+
+    async def dmn_release_lease(
+        self,
+        lease_key: str,
+        worker_id: str,
+        lease_epoch: int,
+    ) -> bool:
+        async with self.session_factory() as session:
+            res = await session.execute(
+                delete(DMNWorkerLeaseModel).where(
+                    DMNWorkerLeaseModel.lease_key == lease_key,
+                    DMNWorkerLeaseModel.worker_id == worker_id,
+                    DMNWorkerLeaseModel.lease_epoch == int(lease_epoch),
+                )
+            )
+            await session.commit()
+            return bool(res.rowcount and res.rowcount == 1)

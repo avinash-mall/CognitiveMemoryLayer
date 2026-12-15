@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import time
 from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -15,6 +17,11 @@ from cml._embedded_engine import ensure_engine_available
 from cml.embedded_config import EmbeddedConfig
 from cml.exceptions import NotFoundError, ValidationError
 from cml.models import (
+    DMNOutreachAckResponse,
+    DMNOutreachItem,
+    DMNOutreachListResponse,
+    DMNRunResponse,
+    DMNStatusResponse,
     ForgetResponse,
     IntrinsicCalibrateResponse,
     IntrinsicGenerateResponse,
@@ -207,6 +214,16 @@ def _subconscious_result_to_response(
     )
 
 
+def _has_real_attr(obj: Any, attr: str) -> bool:
+    """Return True if ``attr`` is an actual attribute or class member (ignoring MagicMock auto-attrs)."""
+    if obj is None:
+        return False
+    obj_dict = getattr(obj, "__dict__", None)
+    if isinstance(obj_dict, dict) and attr in obj_dict:
+        return True
+    return getattr(type(obj), attr, None) is not None
+
+
 class EmbeddedCognitiveMemoryLayer:
     """In-process CognitiveMemoryLayer engine. No server, no HTTP."""
 
@@ -392,6 +409,73 @@ class EmbeddedCognitiveMemoryLayer:
             embedding_client,
             llm_client,
         )
+
+        activity_tracker = (
+            getattr(self._orchestrator, "activity_tracker", None)
+            if _has_real_attr(self._orchestrator, "activity_tracker")
+            else None
+        )
+        if activity_tracker is None and _has_real_attr(self._orchestrator, "retriever"):
+            from src.dmn.activity_tracker import SalienceActivityTracker
+
+            activity_tracker = SalienceActivityTracker()
+            self._orchestrator.activity_tracker = activity_tracker
+
+        dmn_worker = (
+            getattr(self._orchestrator, "dmn_worker", None)
+            if _has_real_attr(self._orchestrator, "dmn_worker")
+            else None
+        )
+        if (
+            dmn_worker is None
+            and activity_tracker is not None
+            and _has_real_attr(self._orchestrator, "retriever")
+        ):
+            from src.core.config import DMNSettings
+            from src.core.config import get_settings as get_dmn_app_settings
+            from src.dmn.worker import DMNWorker
+
+            try:
+                base_dmn = getattr(get_dmn_app_settings(), "dmn", None) or DMNSettings()
+            except Exception:
+                base_dmn = DMNSettings()
+            dmn_settings = base_dmn.model_copy(
+                update={"idle_quiet_seconds": float(self._config.dmn_idle_quiet_seconds)}
+            )
+            try:
+                from src.subconscious.resonance_index import invalidate_tenant_resonance
+
+                tombstone_cb: Any = invalidate_tenant_resonance
+            except Exception:
+                tombstone_cb = None
+
+            dmn_llm = (
+                getattr(getattr(self._orchestrator, "retriever", None), "llm_client", None)
+                or llm_client
+            )
+            dmn_worker = DMNWorker(
+                self._sqlite_store,
+                activity_tracker=activity_tracker,
+                llm_client=dmn_llm,
+                embedding_client=embedding_client,
+                settings=dmn_settings,
+                windowed_consolidator=getattr(self._orchestrator, "windowed_consolidator", None),
+                consolidation_worker=getattr(self._orchestrator, "consolidation", None),
+                forgetting_worker=getattr(self._orchestrator, "forgetting", None),
+                neocortical_store=getattr(self._orchestrator, "neocortical", None),
+                on_tombstones_propagated=tombstone_cb,
+            )
+            self._orchestrator.dmn_worker = dmn_worker
+        elif (
+            dmn_worker is not None
+            and "dmn_idle_quiet_seconds" in self._config.model_fields_set
+            and _has_real_attr(dmn_worker, "settings")
+        ):
+            with contextlib.suppress(Exception):
+                dmn_worker.settings = dmn_worker.settings.model_copy(
+                    update={"idle_quiet_seconds": float(self._config.dmn_idle_quiet_seconds)}
+                )
+
         self._initialized = True
 
         if self._config.auto_consolidate:
@@ -402,6 +486,12 @@ class EmbeddedCognitiveMemoryLayer:
         if self._config.auto_forget:
             task = asyncio.create_task(_forgetting_loop(self._orchestrator, self._config.tenant_id))
             self._background_tasks.append(task)
+        if (
+            self._config.auto_dmn
+            and dmn_worker is not None
+            and _has_real_attr(dmn_worker, "start_background_worker")
+        ):
+            await dmn_worker.start_background_worker()
 
     def _ensure_initialized(self) -> None:
         if not self._initialized or self._orchestrator is None:
@@ -410,15 +500,98 @@ class EmbeddedCognitiveMemoryLayer:
                 "Use `async with` or call `await memory.initialize()` first."
             )
 
+    def _require_dmn_worker(self) -> Any:
+        dmn_worker = getattr(self._orchestrator, "dmn_worker", None)
+        if dmn_worker is None or not _has_real_attr(self._orchestrator, "dmn_worker"):
+            raise RuntimeError("DMNWorker is not initialized on this orchestrator.")
+        return dmn_worker
+
+    @asynccontextmanager
+    async def _track_foreground(self, *, is_mutation: bool = False) -> AsyncIterator[None]:
+        tracker = (
+            getattr(self._orchestrator, "activity_tracker", None)
+            if self._orchestrator is not None
+            and _has_real_attr(self._orchestrator, "activity_tracker")
+            else None
+        )
+        if tracker is not None and _has_real_attr(tracker, "track_foreground"):
+            ctx = tracker.track_foreground(
+                self._config.tenant_id,
+                is_mutation=is_mutation,
+                store=self._sqlite_store,
+            )
+            if hasattr(ctx, "__aenter__") and hasattr(ctx, "__aexit__"):
+                async with ctx:
+                    yield
+                return
+        yield
+
+    async def _maybe_consume_prospective_recall(
+        self,
+        recall: Any,
+        *,
+        seen_ids: set[str] | None = None,
+    ) -> None:
+        dmn_worker = (
+            getattr(self._orchestrator, "dmn_worker", None)
+            if self._orchestrator is not None and _has_real_attr(self._orchestrator, "dmn_worker")
+            else None
+        )
+        prospective_store = (
+            getattr(dmn_worker, "prospective_store", None)
+            if dmn_worker is not None and _has_real_attr(dmn_worker, "prospective_store")
+            else None
+        )
+        if prospective_store is None or not _has_real_attr(
+            prospective_store, "try_consume_on_delivery"
+        ):
+            return
+
+        if isinstance(recall, dict):
+            raw_id = recall.get("memory_id")
+            mem_type = recall.get("memory_type")
+            is_prospective = (
+                mem_type in ("dmn_prospective", "hypothesis")
+                or bool(recall.get("dmn_prospective"))
+                or bool((recall.get("metadata") or {}).get("dmn_prospective"))
+            )
+        else:
+            raw_id = getattr(recall, "memory_id", None)
+            mem_type = getattr(recall, "memory_type", None)
+            is_prospective = (
+                mem_type in ("dmn_prospective", "hypothesis")
+                or bool(getattr(recall, "dmn_prospective", False))
+                or bool((getattr(recall, "metadata", None) or {}).get("dmn_prospective"))
+            )
+        if not raw_id or not is_prospective:
+            return
+        mem_id = str(raw_id)
+        if seen_ids is not None:
+            if mem_id in seen_ids:
+                return
+            seen_ids.add(mem_id)
+        try:
+            await prospective_store.try_consume_on_delivery(self._config.tenant_id, mem_id)
+        except Exception as exc:
+            logger.debug("dmn_prospective_consume_failed: memory_id=%s error=%s", mem_id, exc)
+
     async def close(self) -> None:
         """Shutdown storage and workers."""
-        import contextlib
-
         for t in self._background_tasks:
             t.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await t
         self._background_tasks.clear()
+        dmn_worker = (
+            getattr(self._orchestrator, "dmn_worker", None)
+            if self._orchestrator is not None and _has_real_attr(self._orchestrator, "dmn_worker")
+            else None
+        )
+        if dmn_worker is not None and _has_real_attr(dmn_worker, "stop_background_worker"):
+            with contextlib.suppress(Exception):
+                res = dmn_worker.stop_background_worker()
+                if inspect.isawaitable(res):
+                    await res
         if self._sqlite_store is not None and hasattr(self._sqlite_store, "close"):
             await self._sqlite_store.close()
         self._orchestrator = None
@@ -449,20 +622,21 @@ class EmbeddedCognitiveMemoryLayer:
     ) -> WriteResponse:
         """Store a memory. When eval_mode=True, response includes eval_outcome and eval_reason from the write gate."""
         self._ensure_initialized()
-        result = await self._orchestrator.write(
-            tenant_id=self._config.tenant_id,
-            content=content,
-            context_tags=context_tags,
-            session_id=session_id,
-            memory_type=memory_type,
-            metadata=metadata,
-            turn_id=turn_id,
-            agent_id=agent_id,
-            namespace=namespace,
-            timestamp=timestamp,
-            eval_mode=eval_mode,
-            media=media,
-        )
+        async with self._track_foreground(is_mutation=True):
+            result = await self._orchestrator.write(
+                tenant_id=self._config.tenant_id,
+                content=content,
+                context_tags=context_tags,
+                session_id=session_id,
+                memory_type=memory_type,
+                metadata=metadata,
+                turn_id=turn_id,
+                agent_id=agent_id,
+                namespace=namespace,
+                timestamp=timestamp,
+                eval_mode=eval_mode,
+                media=media,
+            )
         mid = result.get("memory_id")
         return WriteResponse(
             success=True,
@@ -518,24 +692,25 @@ class EmbeddedCognitiveMemoryLayer:
             read_kwargs["include_pending"] = True
         if record_access is not None:
             read_kwargs["record_access"] = record_access
-        try:
-            packet = await self._orchestrator.read(**read_kwargs)
-        except TypeError as exc:
-            err_msg = str(exc)
-            popped = False
-            if "target_model" in err_msg and "target_model" in read_kwargs:
-                read_kwargs.pop("target_model", None)
-                popped = True
-            if "include_pending" in err_msg and "include_pending" in read_kwargs:
-                read_kwargs.pop("include_pending", None)
-                popped = True
-            if "record_access" in err_msg and "record_access" in read_kwargs:
-                read_kwargs.pop("record_access", None)
-                popped = True
-            if popped:
+        async with self._track_foreground(is_mutation=False):
+            try:
                 packet = await self._orchestrator.read(**read_kwargs)
-            else:
-                raise
+            except TypeError as exc:
+                err_msg = str(exc)
+                popped = False
+                if "target_model" in err_msg and "target_model" in read_kwargs:
+                    read_kwargs.pop("target_model", None)
+                    popped = True
+                if "include_pending" in err_msg and "include_pending" in read_kwargs:
+                    read_kwargs.pop("include_pending", None)
+                    popped = True
+                if "record_access" in err_msg and "record_access" in read_kwargs:
+                    read_kwargs.pop("record_access", None)
+                    popped = True
+                if popped:
+                    packet = await self._orchestrator.read(**read_kwargs)
+                else:
+                    raise
         elapsed_ms = (time.perf_counter() - t0) * 1000
         effective_format = response_format if response_format is not None else format
         return _packet_to_read_response(query, packet, elapsed_ms, effective_format)
@@ -569,7 +744,8 @@ class EmbeddedCognitiveMemoryLayer:
         }
         if target_model is not None:
             turn_kwargs["target_model"] = target_model
-        result = await provider.process_turn(**turn_kwargs)
+        async with self._track_foreground(is_mutation=True):
+            result = await provider.process_turn(**turn_kwargs)
         raw_intrinsic = getattr(result, "intrinsic_injection", None)
         return TurnResponse(
             memory_context=result.memory_context,
@@ -594,15 +770,16 @@ class EmbeddedCognitiveMemoryLayer:
         from src.core.exceptions import MemoryAccessDenied, MemoryNotFoundError
 
         try:
-            result = await self._orchestrator.update(
-                tenant_id=self._config.tenant_id,
-                memory_id=memory_id,
-                text=text,
-                confidence=confidence,
-                importance=importance,
-                metadata=metadata,
-                feedback=feedback,
-            )
+            async with self._track_foreground(is_mutation=True):
+                result = await self._orchestrator.update(
+                    tenant_id=self._config.tenant_id,
+                    memory_id=memory_id,
+                    text=text,
+                    confidence=confidence,
+                    importance=importance,
+                    metadata=metadata,
+                    feedback=feedback,
+                )
         except (MemoryNotFoundError, MemoryAccessDenied) as exc:
             raise NotFoundError(str(exc)) from exc
         return UpdateResponse(
@@ -623,13 +800,14 @@ class EmbeddedCognitiveMemoryLayer:
         if not memory_ids and not query and before is None:
             raise ValidationError("At least one of memory_ids, query, or before must be provided")
         self._ensure_initialized()
-        result = await self._orchestrator.forget(
-            tenant_id=self._config.tenant_id,
-            memory_ids=memory_ids,
-            query=query,
-            before=before,
-            action=action,
-        )
+        async with self._track_foreground(is_mutation=True):
+            result = await self._orchestrator.forget(
+                tenant_id=self._config.tenant_id,
+                memory_ids=memory_ids,
+                query=query,
+                before=before,
+                action=action,
+            )
         return ForgetResponse(
             success=True,
             affected_count=result.get("affected_count", 0),
@@ -888,11 +1066,12 @@ class EmbeddedCognitiveMemoryLayer:
             session_id=session_id,
             namespace=namespace,
         )
-        result = await self._orchestrator.write_batch(
-            tenant_id=self._config.tenant_id,
-            turns=normalized_turns,
-            eval_mode=eval_mode,
-        )
+        async with self._track_foreground(is_mutation=True):
+            result = await self._orchestrator.write_batch(
+                tenant_id=self._config.tenant_id,
+                turns=normalized_turns,
+                eval_mode=eval_mode,
+            )
         return WriteBatchResponse(**result)
 
     async def batch_write(
@@ -996,25 +1175,31 @@ class EmbeddedCognitiveMemoryLayer:
                 self._orchestrator,
                 runtime=_resolve_optional_intrinsic_runtime(),
             )
-            result = await stream_orch.generate(
-                tenant_id=self._config.tenant_id,
-                prompt=prompt,
-                query=query,
-                target_model=effective_model,
-                provider=provider,
-                system_prompt=system_prompt,
-                session_id=session_id,
-                namespace=namespace,
-                max_results=max_results,
-                max_new_tokens=max_new_tokens,
-                temperature=temperature,
-                fast_mode=fast_mode,
-                store_turn=store_turn,
-                subconscious_config=sub_cfg,
-                llm_base_url=self._config.llm.base_url,
-                llm_api_key=self._config.llm.api_key,
-                extra_body=self._config.llm.extra_body,
-            )
+            async with self._track_foreground(is_mutation=store_turn):
+                result = await stream_orch.generate(
+                    tenant_id=self._config.tenant_id,
+                    prompt=prompt,
+                    query=query,
+                    target_model=effective_model,
+                    provider=provider,
+                    system_prompt=system_prompt,
+                    session_id=session_id,
+                    namespace=namespace,
+                    max_results=max_results,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    fast_mode=fast_mode,
+                    store_turn=store_turn,
+                    subconscious_config=sub_cfg,
+                    llm_base_url=self._config.llm.base_url,
+                    llm_api_key=self._config.llm.api_key,
+                    extra_body=self._config.llm.extra_body,
+                )
+                seen_prospective_ids: set[str] = set()
+                for recall in result.get("subconscious_recalls") or []:
+                    await self._maybe_consume_prospective_recall(
+                        recall, seen_ids=seen_prospective_ids
+                    )
             return _subconscious_result_to_response(
                 result,
                 fallback_model=effective_model,
@@ -1035,17 +1220,18 @@ class EmbeddedCognitiveMemoryLayer:
         if session_id is not None:
             read_kwargs["working_memory_scope_id"] = session_id
 
-        try:
-            packet = await self._orchestrator.read(**read_kwargs)
-        except TypeError as exc:
-            err_msg = str(exc)
-            if "target_model" in err_msg:
-                read_kwargs.pop("target_model", None)
-            if "skip_llm_probing" in err_msg:
-                read_kwargs.pop("skip_llm_probing", None)
-            if "working_memory_scope_id" in err_msg:
-                read_kwargs.pop("working_memory_scope_id", None)
-            packet = await self._orchestrator.read(**read_kwargs)
+        async with self._track_foreground(is_mutation=False):
+            try:
+                packet = await self._orchestrator.read(**read_kwargs)
+            except TypeError as exc:
+                err_msg = str(exc)
+                if "target_model" in err_msg:
+                    read_kwargs.pop("target_model", None)
+                if "skip_llm_probing" in err_msg:
+                    read_kwargs.pop("skip_llm_probing", None)
+                if "working_memory_scope_id" in err_msg:
+                    read_kwargs.pop("working_memory_scope_id", None)
+                packet = await self._orchestrator.read(**read_kwargs)
 
         raw_spec = (getattr(packet, "retrieval_meta", None) or {}).get("intrinsic_injection")
         spec_dict: dict[str, Any] = dict(raw_spec) if isinstance(raw_spec, dict) else {}
@@ -1186,14 +1372,15 @@ class EmbeddedCognitiveMemoryLayer:
             provider_used = "openai_compatible" if provider == "auto" else provider
 
         if store_turn:
-            await self._orchestrator.write(
-                tenant_id=self._config.tenant_id,
-                content=f"User: {prompt}\nAssistant: {generated_text}",
-                session_id=session_id,
-                namespace=namespace,
-                context_tags=["conversation", "intrinsic_generate"],
-                metadata={"target_model": effective_model, "provider": provider_used},
-            )
+            async with self._track_foreground(is_mutation=True):
+                await self._orchestrator.write(
+                    tenant_id=self._config.tenant_id,
+                    content=f"User: {prompt}\nAssistant: {generated_text}",
+                    session_id=session_id,
+                    namespace=namespace,
+                    context_tags=["conversation", "intrinsic_generate"],
+                    metadata={"target_model": effective_model, "provider": provider_used},
+                )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
         return IntrinsicGenerateResponse(
@@ -1256,26 +1443,39 @@ class EmbeddedCognitiveMemoryLayer:
             self._orchestrator,
             runtime=_resolve_optional_intrinsic_runtime(),
         )
-        async for event in stream_orch.stream_generate(
-            tenant_id=self._config.tenant_id,
-            prompt=prompt,
-            query=query,
-            target_model=effective_model,
-            provider=provider,
-            system_prompt=system_prompt,
-            session_id=session_id,
-            namespace=namespace,
-            max_results=max_results,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            fast_mode=fast_mode,
-            store_turn=store_turn,
-            subconscious_config=sub_cfg,
-            llm_base_url=self._config.llm.base_url,
-            llm_api_key=self._config.llm.api_key,
-            extra_body=self._config.llm.extra_body,
-        ):
-            yield event
+        seen_prospective_ids: set[str] = set()
+        async with self._track_foreground(is_mutation=store_turn):
+            async for event in stream_orch.stream_generate(
+                tenant_id=self._config.tenant_id,
+                prompt=prompt,
+                query=query,
+                target_model=effective_model,
+                provider=provider,
+                system_prompt=system_prompt,
+                session_id=session_id,
+                namespace=namespace,
+                max_results=max_results,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                fast_mode=fast_mode,
+                store_turn=store_turn,
+                subconscious_config=sub_cfg,
+                llm_base_url=self._config.llm.base_url,
+                llm_api_key=self._config.llm.api_key,
+                extra_body=self._config.llm.extra_body,
+            ):
+                if isinstance(event, dict):
+                    kind = event.get("event")
+                    if kind == "subconscious_recall":
+                        await self._maybe_consume_prospective_recall(
+                            event, seen_ids=seen_prospective_ids
+                        )
+                    elif kind == "summary":
+                        for recall in event.get("subconscious_recalls") or []:
+                            await self._maybe_consume_prospective_recall(
+                                recall, seen_ids=seen_prospective_ids
+                            )
+                yield event
 
     async def calibrate_intrinsic(
         self,
@@ -1519,25 +1719,156 @@ class EmbeddedCognitiveMemoryLayer:
             self._orchestrator,
             runtime=_resolve_optional_intrinsic_runtime(),
         )
-        res = await verifier.verify(
-            tenant_id=self._config.tenant_id,
-            prompt=prompt,
-            query=query,
-            target_model=effective_model,
-            provider=provider,
-            system_prompt=system_prompt,
-            namespace=namespace,
-            session_id=session_id,
-            expected_anchors=list(expected_anchors or []),
-            max_results=max_results,
-            max_new_tokens=max_new_tokens,
-            include_sham_control=include_sham_control,
-            sham_cue_text=sham_cue_text,
-            zero_prompt_ablation=zero_prompt_ablation,
-            top_k_logits=top_k_logits,
-            fast_mode=fast_mode,
-            llm_base_url=self._config.llm.base_url,
-            llm_api_key=self._config.llm.api_key,
-            extra_body=self._config.llm.extra_body,
-        )
+        async with self._track_foreground(is_mutation=False):
+            res = await verifier.verify(
+                tenant_id=self._config.tenant_id,
+                prompt=prompt,
+                query=query,
+                target_model=effective_model,
+                provider=provider,
+                system_prompt=system_prompt,
+                namespace=namespace,
+                session_id=session_id,
+                expected_anchors=list(expected_anchors or []),
+                max_results=max_results,
+                max_new_tokens=max_new_tokens,
+                include_sham_control=include_sham_control,
+                sham_cue_text=sham_cue_text,
+                zero_prompt_ablation=zero_prompt_ablation,
+                top_k_logits=top_k_logits,
+                fast_mode=fast_mode,
+                llm_base_url=self._config.llm.base_url,
+                llm_api_key=self._config.llm.api_key,
+                extra_body=self._config.llm.extra_body,
+            )
         return SteeringVerificationResponse.model_validate(res)
+
+    async def dmn_status(self, *, tenant_id: str | None = None) -> DMNStatusResponse:
+        """Return current Default Mode Network status, quiescence, and resource telemetry."""
+        self._ensure_initialized()
+        tid = tenant_id or self._config.tenant_id
+        dmn_worker = self._require_dmn_worker()
+        return cast("DMNStatusResponse", await dmn_worker.get_status(tid))
+
+    async def dmn_run(
+        self,
+        *,
+        tenant_id: str | None = None,
+        namespace: str | None = None,
+        force: bool = False,
+        use_llm: bool | None = None,
+        run_rem_chain: bool = True,
+        max_pairs: int | None = None,
+    ) -> DMNRunResponse:
+        """Trigger a Default Mode Network idle consolidation and mind-wandering cycle."""
+        self._ensure_initialized()
+        ep.build_dmn_run_body(
+            namespace=namespace,
+            force=force,
+            use_llm=use_llm,
+            run_rem_chain=run_rem_chain,
+            max_pairs=max_pairs,
+        )
+        tid = tenant_id or self._config.tenant_id
+        dmn_worker = self._require_dmn_worker()
+        return cast(
+            "DMNRunResponse",
+            await dmn_worker.run_cycle(
+                tid,
+                namespace=namespace,
+                force=force,
+                use_llm=use_llm,
+                run_rem_chain=run_rem_chain,
+                max_pairs=max_pairs,
+            ),
+        )
+
+    async def dmn_outreach(
+        self,
+        *,
+        tenant_id: str | None = None,
+        namespace: str | None = None,
+        status: str = "pending",
+        limit: int = 20,
+    ) -> DMNOutreachListResponse:
+        """List proactive Default Mode Network outreach items."""
+        self._ensure_initialized()
+        tid = tenant_id or self._config.tenant_id
+        dmn_worker = self._require_dmn_worker()
+        items = list(
+            await dmn_worker.list_outreach(
+                tid,
+                namespace=namespace,
+                status=status,
+                limit=limit,
+            )
+        )
+        return DMNOutreachListResponse(
+            tenant_id=tid,
+            items=items,
+            total_count=len(items),
+        )
+
+    async def dmn_ack_outreach(
+        self,
+        outreach_id: str,
+        *,
+        tenant_id: str | None = None,
+        action: str = "ack",
+        snooze_seconds: int | None = None,
+        feedback_note: str | None = None,
+    ) -> DMNOutreachAckResponse:
+        """Acknowledge, dismiss, or snooze a proactive DMN outreach item."""
+        self._ensure_initialized()
+        ep.build_dmn_ack_body(
+            action=action,
+            snooze_seconds=snooze_seconds,
+            feedback_note=feedback_note,
+        )
+        tid = tenant_id or self._config.tenant_id
+        dmn_worker = self._require_dmn_worker()
+        item = await dmn_worker.ack_outreach(
+            tid,
+            outreach_id,
+            action=action,
+            snooze_seconds=snooze_seconds,
+            feedback_note=feedback_note,
+        )
+        return DMNOutreachAckResponse(success=item is not None, item=item)
+
+    async def dmn_outreach_stream(
+        self,
+        *,
+        tenant_id: str | None = None,
+        namespace: str | None = None,
+        include_pending: bool = True,
+        max_events: int | None = None,
+    ) -> AsyncIterator[DMNOutreachItem]:
+        """Stream pending and live proactive DMN outreach items in embedded mode."""
+        self._ensure_initialized()
+        if max_events is not None and max_events <= 0:
+            return
+        tid = tenant_id or self._config.tenant_id
+        dmn_worker = self._require_dmn_worker()
+        seen_ids: set[str] = set()
+        yielded = 0
+        if include_pending:
+            pending = await dmn_worker.list_outreach(
+                tid,
+                namespace=namespace,
+                status="pending",
+                limit=50,
+            )
+            for item in pending:
+                seen_ids.add(item.id)
+                yield item
+                yielded += 1
+                if max_events is not None and yielded >= max_events:
+                    return
+        async for item in dmn_worker.subscribe_outreach(tid, namespace=namespace):
+            if item.id not in seen_ids:
+                seen_ids.add(item.id)
+                yield item
+                yielded += 1
+                if max_events is not None and yielded >= max_events:
+                    return

@@ -1303,3 +1303,146 @@ class DashboardEvaluationSummary(BaseModel):
     latest_report: str | None = None
     artifacts: list[DashboardEvaluationArtifact] = Field(default_factory=list)
     comparisons: list[dict[str, Any]] = Field(default_factory=list)
+
+
+# --- Default Mode Network (Idle Mind-Wandering & Consolidation) Contracts ---
+
+
+class ResourceProbeSnapshot(BaseModel):
+    """Host and local inference resource telemetry snapshot for idle DMN gating."""
+
+    has_local_gpu: bool = False
+    gpu_utilization_pct: float | None = None
+    mem_available_mb: float | None = None
+    cpu_load_ratio: float | None = None
+    inference_requests_running: int | None = None
+    inference_requests_waiting: int | None = None
+    eligible: bool = True
+    block_reason: str | None = None
+
+
+class DMNSynthesizedInsight(BaseModel):
+    """Structured insight produced by a DMN bipartite mind-wandering synthesis step."""
+
+    insight_id: str
+    verdict: Literal[
+        "prospective_trigger",
+        "unfinished_task",
+        "recurring_pattern",
+        "contradiction_candidate",
+        "cross_episode_link",
+    ]
+    confidence: float = Field(ge=0.0, le=1.0)
+    urgency: Literal["low", "medium", "high"] = "low"
+    condition_cue: str | None = None
+    insight_summary: str
+    shared_mechanism: str = ""
+    source_ids: list[str] = Field(default_factory=list)
+    prospective_memory_id: str | None = None
+    outreach_id: str | None = None
+
+
+class DMNRunRequest(BaseModel):
+    """Request to manually trigger or configure a DMN idle consolidation cycle."""
+
+    namespace: str | None = None
+    force: bool = Field(
+        default=False,
+        description="Bypass idle/GPU/quiescence gates for manual execution.",
+    )
+    use_llm: bool | None = None
+    run_rem_chain: bool = True
+    max_pairs: int | None = Field(default=None, ge=1, le=32)
+
+
+class DMNRunResponse(BaseModel):
+    """Summary metrics and insights from a DMN idle consolidation cycle."""
+
+    tenant_id: str
+    status: Literal[
+        "completed",
+        "quiescent",
+        "preempted",
+        "cooldown",
+        "resource_busy",
+        "budget_exhausted",
+        "lease_busy",
+        "disabled",
+    ]
+    preempted: bool = False
+    block_reason: str | None = None
+    rem_episodes_consolidated: int = 0
+    rem_facts_created: int = 0
+    rem_swr_links: int = 0
+    pairs_evaluated: int = 0
+    insights_created: int = 0
+    prospective_triggers_armed: int = 0
+    contradictions_flagged: int = 0
+    outreach_queued: int = 0
+    forgetting_compressed: int = 0
+    tokens_used: int = 0
+    elapsed_ms: float = 0.0
+    insights: list[DMNSynthesizedInsight] = Field(default_factory=list)
+
+
+class DMNStatusResponse(BaseModel):
+    """Current status and telemetry for a tenant's Default Mode Network loop."""
+
+    tenant_id: str
+    enabled: bool
+    scheduler_running: bool
+    state: Literal["idle", "running", "quiescent", "cooldown", "active_foreground", "disabled"]
+    active_foreground_requests: int = 0
+    tenant_quiet_seconds: float | None = None
+    quiescent: bool = False
+    write_seq: int = 0
+    last_explored_seq: int = 0
+    tokens_used_last_hour: int = 0
+    cycles_completed: int = 0
+    preemptions_count: int = 0
+    armed_triggers_count: int = 0
+    pending_outreach_count: int = 0
+    last_cycle_at: datetime | None = None
+    resource_probe: ResourceProbeSnapshot | None = None
+
+
+class DMNOutreachItem(BaseModel):
+    """A proactive outreach item queued by the DMN for user delivery."""
+
+    id: str
+    tenant_id: str
+    namespace: str | None = None
+    trigger_memory_id: str | None = None
+    insight_type: str
+    title: str
+    message: str
+    urgency: Literal["low", "medium", "high"] = "high"
+    confidence: float = Field(ge=0.0, le=1.0)
+    status: Literal["pending", "delivered", "acked", "dismissed", "snoozed"] = "pending"
+    evidence_ids: list[str] = Field(default_factory=list)
+    snooze_until: datetime | None = None
+    created_at: datetime
+    acked_at: datetime | None = None
+
+
+class DMNOutreachListResponse(BaseModel):
+    """List response for DMN proactive outreach items."""
+
+    tenant_id: str
+    items: list[DMNOutreachItem] = Field(default_factory=list)
+    total_count: int = 0
+
+
+class DMNOutreachAckRequest(BaseModel):
+    """Request to acknowledge, dismiss, or snooze a DMN proactive outreach item."""
+
+    action: Literal["ack", "dismiss", "snooze"] = "ack"
+    snooze_seconds: int | None = Field(default=None, ge=60, le=2592000)
+    feedback_note: str | None = Field(default=None, max_length=500)
+
+
+class DMNOutreachAckResponse(BaseModel):
+    """Response from acknowledging, dismissing, or snoozing a DMN outreach item."""
+
+    success: bool
+    item: DMNOutreachItem | None = None

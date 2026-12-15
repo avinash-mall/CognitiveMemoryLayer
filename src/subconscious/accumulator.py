@@ -347,13 +347,29 @@ class FirstPersonCueFormatter:
     @staticmethod
     def format_cue(candidate: ResonanceCandidate, max_chars: int = 160) -> str:
         """Convert candidate text into a bracket-safe [Recalled: ...] block within max_chars."""
-        raw = (candidate.text or "").strip()
-        raw = _DIALOGUE_PREFIX_RE.sub("", raw)
-        raw = re.sub(r"\s+", " ", raw).strip()
-        raw = raw.replace("[", "").replace("]", "").strip()
-        body = _normalize_first_person(raw)
-        if not body:
-            body = "Relevant memory context"
+        meta = candidate.metadata or {}
+        is_dmn_prospective = bool(
+            meta.get("dmn_prospective") or (candidate.key or "").startswith("prospective_dmn:")
+        )
+        if is_dmn_prospective:
+            raw_insight = str(meta.get("insight_summary") or candidate.text or "").strip()
+            raw_insight = _DIALOGUE_PREFIX_RE.sub("", raw_insight)
+            raw_insight = re.sub(r"\s+", " ", raw_insight).strip()
+            raw_insight = raw_insight.replace("[", "").replace("]", "").strip()
+            if not raw_insight:
+                raw_insight = "Relevant prospective insight"
+            if raw_insight.lower().startswith("prospective insight:"):
+                body = raw_insight
+            else:
+                body = f"Prospective insight: {raw_insight}"
+        else:
+            raw = (candidate.text or "").strip()
+            raw = _DIALOGUE_PREFIX_RE.sub("", raw)
+            raw = re.sub(r"\s+", " ", raw).strip()
+            raw = raw.replace("[", "").replace("]", "").strip()
+            body = _normalize_first_person(raw)
+            if not body:
+                body = "Relevant memory context"
 
         budget = max(24, max_chars - len("[Recalled: ]"))
         if len(body) > budget:
@@ -520,6 +536,7 @@ class SubconsciousAccumulator:
                 ep_state in {"pending", "unverified", "quarantined"}
                 or bool(meta.get("tombstone_hidden"))
                 or bool(meta.get("caveat_superseded_by"))
+                or bool(meta.get("prospective_consumed"))
             ):
                 continue
 

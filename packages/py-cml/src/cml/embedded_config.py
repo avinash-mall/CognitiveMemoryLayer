@@ -147,6 +147,16 @@ class EmbeddedConfig(BaseModel):
         default=False,
         description="Automatically run active forgetting periodically",
     )
+    auto_dmn: bool = Field(
+        default=False,
+        description="Run opportunistic idle Default Mode Network (REM consolidation + mind-wandering + outreach) loop automatically in the background.",
+    )
+    dmn_idle_quiet_seconds: float = Field(
+        default=300.0,
+        ge=1.0,
+        le=86400.0,
+        description="Seconds of foreground inactivity before embedded auto_dmn triggers a cycle.",
+    )
 
     @model_validator(mode="before")
     @classmethod

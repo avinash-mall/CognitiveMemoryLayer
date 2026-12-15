@@ -28,6 +28,16 @@ def _is_quarantined(mem: RetrievedMemory) -> bool:
     return _get_epistemic_state(mem) in _QUARANTINED_STATES
 
 
+def _is_dmn_prospective(mem: RetrievedMemory) -> bool:
+    """Return True if *mem* is a DMN prospective insight trigger."""
+    rec = getattr(mem, "record", None)
+    if rec is None:
+        return False
+    meta = getattr(rec, "metadata", None) or {}
+    key = str(getattr(rec, "key", None) or "")
+    return bool(meta.get("dmn_prospective") or key.startswith("prospective_dmn:"))
+
+
 def _parse_utc_dt(val: datetime | str | None) -> datetime | None:
     """Parse an optional datetime or ISO-8601 string into timezone-aware UTC."""
     if val is None:
@@ -293,7 +303,7 @@ def extract_typed_constraints(packet: MemoryPacket) -> list[dict[str, Any]]:
         if rec is None:
             continue
         c_meta = getattr(rec, "metadata", None) or {}
-        if c_meta.get("proustian_cue_pointer"):
+        if c_meta.get("proustian_cue_pointer") or _is_dmn_prospective(c):
             continue
         marker = get_serve_status_marker(c)
         is_mandatory = (
@@ -1531,7 +1541,9 @@ class MemoryPacketBuilder:
         # prompt (see gist-demotion tests in tests/unit/test_gist_demotion.py).
         sections_budget = max_chars - len(main_header)
         has_real_constraints = any(
-            not (c.record.metadata or {}).get("proustian_cue_pointer") for c in packet.constraints
+            not (c.record.metadata or {}).get("proustian_cue_pointer")
+            and not _is_dmn_prospective(c)
+            for c in packet.constraints
         )
         try:
             from ..core.config import get_settings
@@ -1605,12 +1617,18 @@ class MemoryPacketBuilder:
             if str(c.record.id) not in seen_ep_ids
             and c.retrieval_source != "constraints"
             and not (c.record.metadata or {}).get("proustian_cue_pointer")
+            and not _is_dmn_prospective(c)
             and (
                 "turn_idx" in (c.record.metadata or {})
                 or str((c.record.metadata or {}).get("source_turn_id") or "").startswith("turn_")
             )
         ]
-        candidate_episodes = list(packet.recent_episodes) + verbatim_constraint_eps
+        prospective_insights = [m for m in packet.all_memories if _is_dmn_prospective(m)]
+        candidate_episodes = [
+            e
+            for e in (list(packet.recent_episodes) + verbatim_constraint_eps)
+            if not _is_dmn_prospective(e)
+        ]
         relevant_episodes = [
             e
             for e in candidate_episodes
@@ -1669,6 +1687,7 @@ class MemoryPacketBuilder:
                 c
                 for c in packet.constraints
                 if not (c.record.metadata or {}).get("proustian_cue_pointer")
+                and not _is_dmn_prospective(c)
             ]
             if prefix_stable:
                 has_explicit_c_prec = any(
@@ -1980,6 +1999,36 @@ class MemoryPacketBuilder:
                         used += len(s_block)
                         remaining -= len(s_block)
 
+        def _render_prospective_insights_section() -> None:
+            nonlocal used, remaining
+            if not (prospective_insights and remaining > 100):
+                return
+            header = "## Prospective Insights (Inferred)\n"
+            items = list(prospective_insights)
+            if prefix_stable:
+                items.sort(key=_durable_sort_key)
+            p_lines: list[str] = []
+            for m in items[:5]:
+                m_meta = getattr(m.record, "metadata", None) or {}
+                txt = str(m_meta.get("insight_summary") or m.record.text or "").strip()
+                if not txt:
+                    continue
+                sig = _surface_stem_sig(txt)
+                if _is_duplicate_surface(sig, seen_surface_stems):
+                    continue
+                line = f"- [Prospective Insight - inferred] {txt} (confidence: {m.record.confidence:.2f})\n"
+                if len(header) + sum(len(x) for x in p_lines) + len(line) <= remaining:
+                    p_lines.append(line)
+                    if sig:
+                        seen_surface_stems.append(sig)
+                else:
+                    break
+            if p_lines:
+                s = header + "".join(p_lines) + "\n"
+                sections.append(s)
+                used += len(s)
+                remaining -= len(s)
+
         def _render_preplay_and_tom_sections() -> None:
             nonlocal used, remaining
             preplay_notes = list(rmeta.get("preplay_alerts") or [])
@@ -2034,10 +2083,11 @@ class MemoryPacketBuilder:
             stable_chars = len(stable_prefix_str)
             stable_prefix_hash = hashlib.sha256(stable_prefix_str.encode("utf-8")).hexdigest()[:16]
 
-            # Volatile per-turn suffix: Warnings -> Working Memory -> Recent Events -> Preplay/ToM
+            # Volatile per-turn suffix: Warnings -> Working Memory -> Recent Events -> Prospective -> Preplay/ToM
             _render_warnings_section()
             _render_working_memory_section()
             _render_episodes_section()
+            _render_prospective_insights_section()
             _render_preplay_and_tom_sections()
 
             result = main_header + "".join(sections)
@@ -2078,6 +2128,7 @@ class MemoryPacketBuilder:
             _render_episodes_section()
 
         _render_dmn_section()
+        _render_prospective_insights_section()
         if not procedures_rendered:
             _render_procedures_section()
         _render_preplay_and_tom_sections()

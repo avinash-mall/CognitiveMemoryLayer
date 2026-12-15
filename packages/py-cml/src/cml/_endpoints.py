@@ -7,6 +7,7 @@ type-safe, and free of duplicated logic.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Literal
@@ -15,7 +16,7 @@ from uuid import UUID
 from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 
-from cml.exceptions import ValidationError
+from cml.exceptions import ServerError, ValidationError
 from cml.models import (
     CreateSessionRequest,
     DashboardFeedbackRequest,
@@ -24,6 +25,9 @@ from cml.models import (
     DashboardSimulateRequest,
     DashboardWindowConsolidateRequest,
     DashboardWriteSimulationRequest,
+    DMNOutreachAckRequest,
+    DMNOutreachItem,
+    DMNRunRequest,
     FeedbackRequest,
     ForgetRequest,
     IntrinsicCalibrateRequest,
@@ -840,3 +844,93 @@ def build_iter_memories_params(
     if memory_types:
         params["type"] = memory_types[0].value
     return params
+
+
+def build_dmn_run_body(
+    *,
+    namespace: str | None = None,
+    force: bool = False,
+    use_llm: bool | None = None,
+    run_rem_chain: bool = True,
+    max_pairs: int | None = None,
+) -> dict[str, Any]:
+    return _dump_request(
+        DMNRunRequest,
+        namespace=namespace,
+        force=force,
+        use_llm=use_llm,
+        run_rem_chain=run_rem_chain,
+        max_pairs=max_pairs,
+    )
+
+
+def build_dmn_outreach_params(
+    *,
+    namespace: str | None = None,
+    status: str = "pending",
+    limit: int = 20,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"status": status, "limit": limit}
+    if namespace is not None:
+        params["namespace"] = namespace
+    return params
+
+
+def build_dmn_ack_body(
+    *,
+    action: str = "ack",
+    snooze_seconds: int | None = None,
+    feedback_note: str | None = None,
+) -> dict[str, Any]:
+    return _dump_request(
+        DMNOutreachAckRequest,
+        action=action,
+        snooze_seconds=snooze_seconds,
+        feedback_note=feedback_note,
+    )
+
+
+def build_dmn_outreach_stream_params(
+    *,
+    namespace: str | None = None,
+    include_pending: bool = True,
+    max_events: int | None = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"include_pending": include_pending}
+    if namespace is not None:
+        params["namespace"] = namespace
+    if max_events is not None:
+        params["max_events"] = max_events
+    return params
+
+
+def parse_dmn_outreach_sse_line(
+    line: str, event_type: str
+) -> tuple[str, DMNOutreachItem | None, bool]:
+    """Parse one SSE line from ``GET /memory/dmn/outreach/stream``.
+
+    Returns ``(next_event_type, parsed_item_or_none, should_stop)``.
+    """
+    if not line or line.startswith(":"):
+        return event_type, None, False
+    if line.startswith("event:"):
+        return line[6:].strip(), None, False
+    if line.startswith("data:"):
+        raw_data = line[5:].strip()
+        if not raw_data:
+            return event_type, None, False
+        if event_type == "error":
+            try:
+                err_payload = json.loads(raw_data)
+                detail = (
+                    err_payload.get("detail", "Stream error")
+                    if isinstance(err_payload, dict)
+                    else str(err_payload)
+                )
+            except json.JSONDecodeError:
+                detail = raw_data
+            raise ServerError(detail, status_code=500)
+        if event_type == "done":
+            return event_type, None, True
+        return "message", DMNOutreachItem.model_validate_json(raw_data), False
+    return event_type, None, False

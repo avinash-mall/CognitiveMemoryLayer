@@ -5,7 +5,12 @@ import os
 import structlog
 from fastapi import Request
 
-from ...core.config import FeatureFlags, IntrinsicSettings, SubconsciousSettings
+from ...core.config import (
+    DMNSettings,
+    FeatureFlags,
+    IntrinsicSettings,
+    SubconsciousSettings,
+)
 from ...storage.connection import DatabaseManager
 from ..schemas import (
     BulkActionRequest,
@@ -200,6 +205,7 @@ _EDITABLE_SETTINGS = frozenset(
         *(f"features.{fk}" for fk in FeatureFlags.model_fields),
         *(f"intrinsic.{ik}" for ik in IntrinsicSettings.model_fields),
         *(f"subconscious.{sk}" for sk in SubconsciousSettings.model_fields),
+        *(f"dmn.{dk}" for dk in DMNSettings.model_fields if dk != "outreach_webhook_secret"),
     }
 )
 
@@ -263,6 +269,8 @@ for _ik in IntrinsicSettings.model_fields:
     _CONFIG_KEY_TO_ENV[f"intrinsic.{_ik}"] = f"INTRINSIC__{_ik.upper()}"
 for _sk in SubconsciousSettings.model_fields:
     _CONFIG_KEY_TO_ENV[f"subconscious.{_sk}"] = f"SUBCONSCIOUS__{_sk.upper()}"
+for _dk in DMNSettings.model_fields:
+    _CONFIG_KEY_TO_ENV[f"dmn.{_dk}"] = f"DMN__{_dk.upper()}"
 _CONFIG_KEY_TO_ENV["perirhinal_media_root"] = "FEATURES__PERIRHINAL_MEDIA_ROOT"
 
 # Fields whose values must be masked in the config output.
