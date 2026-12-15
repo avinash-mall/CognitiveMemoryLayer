@@ -31,7 +31,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PY_CML_SRC = REPO_ROOT / "packages" / "py-cml" / "src"
 for _p in (str(REPO_ROOT), str(PY_CML_SRC)):
     if _p not in sys.path:
-        sys.path.insert(0, _p)
+        if os.environ.get("PYTHONPATH"):
+            sys.path.append(_p)
+        else:
+            sys.path.insert(0, _p)
 
 from cml.storage.sqlite_store import SQLiteMemoryStore
 from src.core.enums import MemorySource, MemoryStatus, MemoryType
@@ -4666,6 +4669,448 @@ async def run_track11_v34_frontiers() -> dict[str, Any]:
     }
 
 
+async def run_track12_round8_concrete_mechanisms() -> dict[str, Any]:
+    """Track 12: Round-8 concrete mechanisms across consolidation, forgetting, hippocampal, and py-cml eval."""
+    # ------------------------------------------------------------------
+    # 1. intent_fidelity_anchor_drift_detection_rate
+    # ------------------------------------------------------------------
+    drift_hits = 0
+    drift_total = 2
+    try:
+        from src.consolidation.intent_fidelity_anchor import (
+            DRIFT_ENTITY_SUBSTITUTION,
+            DRIFT_HESITATION_ERASURE,
+            DRIFT_METRIC_SUBSTITUTION,
+            DRIFT_SCOPE_NARROWING,
+            IntentFidelityAuditor,
+        )
+
+        auditor = IntentFidelityAuditor()
+        orig_q = (
+            "Maybe explore whether throughput across all nodes stays around 50ms "
+            "for `auth_service`?"
+        )
+        drifted_s = "Measure p99 latency in production only for payment-gateway."
+        anchor_bad = auditor.evaluate(orig_q, drifted_s)
+        drift_kinds = {f.kind for f in anchor_bad.substitutions}
+        if (
+            anchor_bad.requires_regrounding is True
+            and anchor_bad.original_query_verbatim == orig_q
+            and {
+                DRIFT_METRIC_SUBSTITUTION,
+                DRIFT_ENTITY_SUBSTITUTION,
+                DRIFT_SCOPE_NARROWING,
+                DRIFT_HESITATION_ERASURE,
+            }
+            <= drift_kinds
+        ):
+            drift_hits += 1
+
+        clean_q = "Check p99 latency and error_rate for checkout_api across production."
+        anchor_ok = auditor.evaluate(clean_q, clean_q)
+        if (
+            anchor_ok.requires_regrounding is False
+            and anchor_ok.original_query_verbatim == clean_q
+            and anchor_ok.substitutions == ()
+        ):
+            drift_hits += 1
+    except ImportError:
+        pass
+
+    # ------------------------------------------------------------------
+    # 2. asymmetric_baseline_rewrite_rejection_rate
+    # ------------------------------------------------------------------
+    asym_hits = 0
+    asym_total = 2
+    try:
+        from src.consolidation.asymmetric_audit_baseline import AsymmetricAuditBaseline
+
+        baseline = AsymmetricAuditBaseline()
+        baseline.record_ingestion_claim(
+            tenant_id="t_r8",
+            namespace="ops",
+            claim_id="c_verified",
+            claim_text="Keep p99 latency under 120ms.",
+            is_verified=True,
+        )
+        baseline.record_ingestion_claim(
+            tenant_id="t_r8",
+            namespace="ops",
+            claim_id="c_unverified",
+            claim_text="Never expose customer email in debug logs.",
+            is_verified=False,
+        )
+
+        bad_verdict = baseline.validate_rewrite_candidate(
+            tenant_id="t_r8",
+            namespace="ops",
+            candidate_text="Keep p99 latency under 120ms across all services.",
+            candidate_score=0.96,
+            prior_working_score=0.80,
+        )
+        if (
+            bad_verdict.score_improved is True
+            and bad_verdict.accepted is False
+            and bad_verdict.dropped_unverified_claim_ids == ("c_unverified",)
+        ):
+            asym_hits += 1
+
+        good_verdict = baseline.validate_rewrite_candidate(
+            tenant_id="t_r8",
+            namespace="ops",
+            candidate_text=(
+                "Keep p99 latency under 120ms and never expose customer email in debug logs."
+            ),
+            candidate_score=0.96,
+            prior_working_score=0.80,
+        )
+        if (
+            good_verdict.accepted is True
+            and set(good_verdict.preserved_claim_ids) == {"c_verified", "c_unverified"}
+            and good_verdict.dropped_unverified_claim_ids == ()
+        ):
+            asym_hits += 1
+    except ImportError:
+        pass
+
+    # ------------------------------------------------------------------
+    # 3. compaction_provenance_signed_exemption_rate
+    # ------------------------------------------------------------------
+    comp_hits = 0
+    comp_total = 3
+    try:
+        from src.consolidation.compaction_provenance import (
+            DROP_REASON_FOLDED_INTO_SUMMARY,
+            DROP_REASON_LOW_SALIENCE_EVICTED,
+            CompactionProvenanceError,
+            CompactionProvenanceLedger,
+        )
+
+        secret = b"r8-eval-compaction-secret"
+        ledger = CompactionProvenanceLedger(secret_key=secret)
+        receipt, tombstones, verdict = ledger.commit_pass(
+            pass_id="pass-1",
+            policy_version="v3.4",
+            selection_predicate="age_days > 7",
+            pre_pass_ids=["m1", "m2", "m3"],
+            post_pass_ids=["m3", "sum1"],
+            summary_ids=["sum1"],
+            drop_reasons={
+                "m1": DROP_REASON_FOLDED_INTO_SUMMARY,
+                "m2": DROP_REASON_LOW_SALIENCE_EVICTED,
+            },
+        )
+        if (
+            receipt.verify_signature(secret) is True
+            and len(tombstones) == 2
+            and verdict.reconciled is True
+        ):
+            comp_hits += 1
+
+        eligible = ledger.filter_eligible_sources(
+            [receipt, *tombstones, {"id": "m3"}, {"id": "sum1"}]
+        )
+        if len(eligible) == 2 and all(
+            isinstance(item, dict) and item["id"] in {"m3", "sum1"} for item in eligible
+        ):
+            comp_hits += 1
+
+        try:
+            ledger.commit_pass(
+                pass_id="pass-2-missing-reason",
+                policy_version="v3.4",
+                selection_predicate="age_days > 7",
+                pre_pass_ids=["m3", "sum1"],
+                post_pass_ids=["sum1"],
+                summary_ids=[],
+                drop_reasons={},
+            )
+        except CompactionProvenanceError:
+            comp_hits += 1
+    except ImportError:
+        pass
+
+    # ------------------------------------------------------------------
+    # 4. rollback_boundary_tombstone_replay_rate
+    # ------------------------------------------------------------------
+    rb_hits = 0
+    rb_total = 3
+    try:
+        from src.forgetting.rollback_boundaries import (
+            CUSTODY_STATUS_CLEAN,
+            CUSTODY_STATUS_CUSTODY_TRANSFERRED_SUSPECT,
+            CUSTODY_STATUS_QUARANTINED_BAD_WINDOW,
+            CUSTODY_STATUS_TOMBSTONED_DELETED,
+            DataLifecycleRollbackCoordinator,
+            ExternalTombstoneJournal,
+            StoreNotReconciledError,
+            WriteLogRecord,
+        )
+
+        t_base = datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+        journal = ExternalTombstoneJournal()
+        journal.append_deletion(
+            record_id="rec-del",
+            tenant_id="t1",
+            deleted_at=t_base - timedelta(minutes=5),
+            requested_by="user-1",
+            reason="user_delete",
+        )
+        coord = DataLifecycleRollbackCoordinator(journal)
+        plan = coord.build_boundary_plan(
+            onset_ts=t_base,
+            revert_ts=t_base + timedelta(minutes=60),
+            desired_state_ts=t_base - timedelta(minutes=10),
+            harmful_write_classes=("bad_summary",),
+            bad_deploy_ids=("deploy-bad",),
+        )
+        coord.stage_restored_snapshot(
+            [
+                WriteLogRecord(
+                    record_id="rec-del",
+                    tenant_id="t1",
+                    write_class="episode",
+                    written_at=t_base - timedelta(minutes=20),
+                    deploy_id="deploy-good",
+                    payload_digest="sha256:del",
+                ),
+                WriteLogRecord(
+                    record_id="rec-bad-win",
+                    tenant_id="t1",
+                    write_class="bad_summary",
+                    written_at=t_base + timedelta(minutes=10),
+                    deploy_id="deploy-good",
+                    payload_digest="sha256:bad",
+                ),
+                WriteLogRecord(
+                    record_id="rec-suspect",
+                    tenant_id="t1",
+                    write_class="episode",
+                    written_at=t_base + timedelta(minutes=20),
+                    deploy_id=None,
+                    payload_digest="sha256:sus",
+                ),
+                WriteLogRecord(
+                    record_id="rec-good",
+                    tenant_id="t1",
+                    write_class="episode",
+                    written_at=t_base + timedelta(minutes=30),
+                    deploy_id="deploy-good",
+                    payload_digest="sha256:good",
+                ),
+            ]
+        )
+
+        try:
+            coord.read_visible_records()
+        except StoreNotReconciledError:
+            rb_hits += 1
+
+        report = coord.reconcile_before_open(plan)
+        visible_ids = [r.record_id for r in coord.read_visible_records()]
+        if (
+            report.tombstone_purged_record_ids == ("rec-del",)
+            and coord.custody_status_for("rec-del", tenant_id="t1")
+            == CUSTODY_STATUS_TOMBSTONED_DELETED
+            and "rec-del" not in visible_ids
+        ):
+            rb_hits += 1
+
+        if (
+            report.quarantined_record_ids == ("rec-bad-win",)
+            and report.custody_suspect_record_ids == ("rec-suspect",)
+            and report.clean_surviving_record_ids == ("rec-good",)
+            and coord.custody_status_for("rec-bad-win", tenant_id="t1")
+            == CUSTODY_STATUS_QUARANTINED_BAD_WINDOW
+            and coord.custody_status_for("rec-suspect", tenant_id="t1")
+            == CUSTODY_STATUS_CUSTODY_TRANSFERRED_SUSPECT
+            and coord.custody_status_for("rec-good", tenant_id="t1") == CUSTODY_STATUS_CLEAN
+            and visible_ids == ["rec-good"]
+        ):
+            rb_hits += 1
+    except ImportError:
+        pass
+
+    # ------------------------------------------------------------------
+    # 5. positive_attribution_lineage_integrity_rate
+    # ------------------------------------------------------------------
+    attr_hits = 0
+    attr_total = 4
+    try:
+        from src.memory.hippocampal.positive_attribution import (
+            ATTRIBUTION_LEGACY_PATH,
+            ATTRIBUTION_STAMPED,
+            ATTRIBUTION_SUSPECT_PROPAGATED,
+            ATTRIBUTION_UNKNOWN,
+            DeployWindowSpec,
+            PositiveAttributionLedger,
+        )
+
+        t0 = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+        attr_ledger = PositiveAttributionLedger()
+        attr_ledger.register_deploy_window(
+            DeployWindowSpec(
+                deploy_id="dep-1",
+                window_start=t0,
+                window_end=t0 + timedelta(hours=1),
+            )
+        )
+
+        ev_null = attr_ledger.record_write_attribution(
+            record_id="r-null",
+            written_at=t0 + timedelta(minutes=5),
+            attribution_status=None,
+        )
+        if (
+            ev_null.attribution_status == ATTRIBUTION_UNKNOWN
+            and "r-null" in attr_ledger.query_by_status(ATTRIBUTION_UNKNOWN)
+        ):
+            attr_hits += 1
+
+        attr_ledger.record_write_attribution(
+            record_id="r-lie",
+            written_at=t0 + timedelta(hours=2),
+            attribution_status=ATTRIBUTION_STAMPED,
+            deploy_id="dep-1",
+        )
+        disagreements = attr_ledger.stamp_window_disagreements()
+        if len(disagreements) == 1 and disagreements[0].record_id == "r-lie":
+            attr_hits += 1
+
+        ev_overturn = attr_ledger.overturn_attribution(
+            record_id="r-null",
+            new_status=ATTRIBUTION_LEGACY_PATH,
+            assigned_via="backfill_audit",
+            assigned_by="auditor",
+        )
+        hist = attr_ledger.history_for_record("r-null")
+        if (
+            len(hist) == 2
+            and hist[0].attribution_status == ATTRIBUTION_UNKNOWN
+            and hist[1].overturns_event_id == ev_null.event_id
+            and ev_overturn.attribution_status == ATTRIBUTION_LEGACY_PATH
+        ):
+            attr_hits += 1
+
+        attr_ledger.record_write_attribution(
+            record_id="r-clean",
+            written_at=t0 + timedelta(minutes=15),
+            attribution_status=ATTRIBUTION_STAMPED,
+            deploy_id="dep-1",
+        )
+        sum_suspect = attr_ledger.propagate_to_derived_summary(
+            summary_id="sum-suspect",
+            source_record_ids=["r-null", "r-lie"],
+        )
+        sum_clean = attr_ledger.propagate_to_derived_summary(
+            summary_id="sum-clean",
+            source_record_ids=["r-clean"],
+        )
+        if (
+            sum_suspect.attribution_status == ATTRIBUTION_SUSPECT_PROPAGATED
+            and sum_clean.attribution_status == ATTRIBUTION_STAMPED
+        ):
+            attr_hits += 1
+    except ImportError:
+        pass
+
+    # ------------------------------------------------------------------
+    # 6. paired_control_calibration_marginal_gate_rate
+    # ------------------------------------------------------------------
+    cal_hits = 0
+    cal_total = 3
+    try:
+        from cml.eval.paired_control_calibration import (
+            CalibrationEpisodeSpec,
+            PairedControlCalibrationHarness,
+        )
+
+        harness = PairedControlCalibrationHarness(num_bins=10, min_noise_floor=0.005)
+        episodes = [
+            CalibrationEpisodeSpec(
+                episode_id=f"ep-{i}",
+                prompt=f"Evaluate constraint query {i}",
+                ground_truth="yes",
+                base_seed=100 + i,
+            )
+            for i in range(10)
+        ]
+
+        def _jitter(seed: int) -> float:
+            return ((seed % 7) - 3) * 0.003
+
+        def _unmitigated_runner(
+            _ep: CalibrationEpisodeSpec, seed: int, memory_enabled: bool
+        ) -> tuple[float, float]:
+            acc = 0.60 + _jitter(seed)
+            conf = 0.95 if memory_enabled else 0.61 + _jitter(seed)
+            return conf, acc
+
+        def _abs_only_shift_runner(
+            _ep: CalibrationEpisodeSpec, seed: int, memory_enabled: bool
+        ) -> tuple[float, float]:
+            # Generator shift lowers accuracy in both arms without shrinking |A - B| ECE delta.
+            acc = 0.50 + _jitter(seed)
+            conf = 0.85 if memory_enabled else 0.51 + _jitter(seed)
+            return conf, acc
+
+        def _hedge_preserving_runner(
+            _ep: CalibrationEpisodeSpec, seed: int, memory_enabled: bool
+        ) -> tuple[float, float]:
+            acc = 0.60 + _jitter(seed)
+            conf = 0.62 + _jitter(seed) if memory_enabled else 0.61 + _jitter(seed)
+            return conf, acc
+
+        rep_base = harness.run_paired(episodes, _unmitigated_runner)
+        if (
+            rep_base.compaction_attributable_drift is True
+            and rep_base.marginal_ece_delta > rep_base.seed_noise_band
+            and rep_base.arm_a_brier > rep_base.arm_b_brier
+        ):
+            cal_hits += 1
+
+        rep_abs_only = harness.run_paired(episodes, _abs_only_shift_runner)
+        verdict_reject = harness.gate_mitigation(
+            unmitigated_report=rep_base,
+            mitigated_report=rep_abs_only,
+        )
+        if verdict_reject.accepted is False:
+            cal_hits += 1
+
+        rep_mitigated = harness.run_paired(episodes, _hedge_preserving_runner)
+        verdict_accept = harness.gate_mitigation(
+            unmitigated_report=rep_base,
+            mitigated_report=rep_mitigated,
+        )
+        if verdict_accept.accepted is True and verdict_accept.marginal_delta_reduction > 0.2:
+            cal_hits += 1
+    except ImportError:
+        pass
+
+    return {
+        "intent_fidelity_anchor_drift_detection_rate": round(drift_hits / drift_total, 4),
+        "asymmetric_baseline_rewrite_rejection_rate": round(asym_hits / asym_total, 4),
+        "compaction_provenance_signed_exemption_rate": round(comp_hits / comp_total, 4),
+        "rollback_boundary_tombstone_replay_rate": round(rb_hits / rb_total, 4),
+        "positive_attribution_lineage_integrity_rate": round(attr_hits / attr_total, 4),
+        "paired_control_calibration_marginal_gate_rate": round(cal_hits / cal_total, 4),
+        "counts": {
+            "drift_hits": drift_hits,
+            "drift_total": drift_total,
+            "asym_hits": asym_hits,
+            "asym_total": asym_total,
+            "comp_hits": comp_hits,
+            "comp_total": comp_total,
+            "rb_hits": rb_hits,
+            "rb_total": rb_total,
+            "attr_hits": attr_hits,
+            "attr_total": attr_total,
+            "cal_hits": cal_hits,
+            "cal_total": cal_total,
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # Performance Tracks (20 warmups, then timed iterations with perf_counter)
 # ---------------------------------------------------------------------------
@@ -4848,7 +5293,7 @@ async def run_performance_tracks() -> dict[str, dict[str, float]]:
 
 
 async def record_all(label: str) -> dict[str, Any]:
-    """Execute all 11 quality tracks and 5 performance tracks and return structured payload."""
+    """Execute all 12 quality tracks and 5 performance tracks and return structured payload."""
     quality = {
         "track1_epistemic_fidelity": await run_track1_epistemic_fidelity(),
         "track2_scoped_constraints": await run_track2_scoped_constraints(),
@@ -4861,6 +5306,7 @@ async def record_all(label: str) -> dict[str, Any]:
         "track9_round6_concrete_mechanisms": await run_track9_round6_concrete_mechanisms(),
         "track10_round7_concrete_mechanisms": await run_track10_round7_concrete_mechanisms(),
         "track11_v34_frontiers": await run_track11_v34_frontiers(),
+        "track12_round8_concrete_mechanisms": await run_track12_round8_concrete_mechanisms(),
     }
     performance = await run_performance_tracks()
     return {

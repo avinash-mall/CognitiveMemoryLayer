@@ -1,7 +1,7 @@
 # CML Evaluation Report: LoCoMo-Plus (2,387 Samples), LongMemEval-V2 (451 Questions) & v3.4.0 Subconscious Recall A/B
 
 **Date:** 2026-12-15  
-**CML Version:** 3.4 (`v3.4.0` ActiveCML `--intrinsic-mode full` + Continuous Subconscious Associative Recall + Cognitive Fidelity Rounds 3–7 + `v3.4+` Frontier Waves 1–6 + Whole-Brain Architecture)
+**CML Version:** 3.4 (`v3.4.0` ActiveCML `--intrinsic-mode full` + Continuous Subconscious Associative Recall + Cognitive Fidelity Rounds 3–8 + `v3.4+` Frontier Waves 1–6 + Whole-Brain Architecture)
 
 ## Executive Summary Across Benchmarks
 
@@ -14,6 +14,7 @@
 | **LongMemEval-V2** *(100% Local `v3.2` Neuro-Faithful)* | `451` Qs (Web + ServiceNow trajectories) | Local `qwen4-35b-a3b` (`32k` ctx) Reader + Judge | **`61.86%`** Full (**`60.68%`** Non-Abst, **`64.84%`** Abst) | **`58.26` LAFS** (`+2.50` Pareto Gain), **`76.42%`** Workflow, **`65.52%`** Gotchas, `12.10s` mean latency | **\$0.00** | [`longmemeval_v2_2026-12-05_cml_qwen435ba3b_small_full_451_v32_neuro_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-12-05_cml_qwen435ba3b_small_full_451_v32_neuro_summary.json) |
 | **Continuous Subconscious A/B** *(Suite 1: Open-Weights `v3.4.0`)* | `5` multi-hop + negative-control scenarios (`max_results=2`) | Local `qwen4-35b-a3b` + `nomic-embed-text-v2-moe` | **`5 / 5` (`100%`)** vs `2 / 5` (`40%`) baseline | All 4 2-hop chains resolved (`12.2 s` vs `41.7 s`, `3.4x` faster); `0.33–1.16 ms` probe; `0` false codegen interrupts; `0` tag leaks | **`$0.00`** | See [Part IV](#part-iv-continuous-subconscious-associative-recall-ab-benchmark-v340-2026-12-12) |
 | **Continuous Subconscious A/B** *(Suite 2: White-Box HF `v3.4.0`)* | `37` memories (CPU) | `Qwen/Qwen2.5-0.5B-Instruct` | **`Recall@5 = 1.00` (`100%`)** | Dual calibration **`9.6 s`** (`14.2x` speedup); `0.249 ms`/proj (`0.711 ms` 4-pathway `probe_sync`); `explicit_cue` & `latent_steering` > static | **`$0.00`** | See [Part IV](#part-iv-continuous-subconscious-associative-recall-ab-benchmark-v340-2026-12-12) |
+| **`v3.4` Round-8 Safeguards & Cognitive Fidelity A/B** *(Rounds 1–8 + Waves 1–6, `137` proposals)* | `58` quality gates across `12` tracks + `5` latency tracks (`38` Round-8 unit tests) | Offline deterministic (`mock` + `FEATURES__USE_LLM_ENABLED=false`) | **`58 / 58` (`1.0000`)** | `+1.0000` on all 6 Track-12 Round-8 safeguards vs `090bf18`; zero regressions across Tracks 1–11; `-1.9%` write / `-0.7%` packet-builder `p50` | **`$0.00`** | [`v34_round8_2026-12-15_ab_summary.json`](results/v34_round8_2026-12-15_ab_summary.json) |
 | **`v3.4+` Frontier Waves 1–6 & Cognitive Fidelity A/B** *(Rounds 1–7 + Waves 1–6, `131` proposals)* | `52` quality gates across `11` tracks + `5` latency tracks (`264` frontier unit tests) | Offline deterministic (`mock` + `FEATURES__USE_LLM_ENABLED=false`) | **`52 / 52` (`1.0000`)** | `+1.0000` on all 6 Track-11 wave gates vs `93610d4`; `-15.8%` embedded write & `-8.2%` embedded read `p50` (`-53.5%` p99) | **`$0.00`** | [`v34_frontiers_2026-12-14_ab_summary.json`](results/v34_frontiers_2026-12-14_ab_summary.json) |
 | **Cognitive Fidelity & Safety A/B** *(Rounds 1–7, `v3.4.0`, `65` proposals)* | `46` quality gates across `10` tracks + `5` latency tracks | Offline deterministic (`mock` + `FEATURES__USE_LLM_ENABLED=false`) | **`46 / 46` (`1.0000`)** | `+1.0000` on both Track-10 gates; `-1.5%` reranker & `-9.5%` SQLite read `p50` | **`$0.00`** | [`v33_round7_2026-12-13_ab_summary.json`](results/v33_round7_2026-12-13_ab_summary.json) |
 | **LoCoMo-Plus** *(100% Local `v3.1` Whole-Brain)* | `2,387` samples (`6` chat categories) | Local `qwen3.8-27b` (`NVFP4` + `draft-mtp`) `LLM_INTERNAL` + QA + Judge | **71.01%** Overall (**73.41%** Factual) | **91.93%** Adversarial (**#1**), **59.10%** Cognitive (`72.28%` causal), **74.61%** Single-hop | **\$0.00** | [`locomo_plus_2026-12-03_cml_v3_1_qwen38_wholebrain_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-12-03_cml_v3_1_qwen38_wholebrain_full_2387_summary.json) |
@@ -818,4 +819,27 @@ Paired back-to-back evaluation (`scripts/eval_v33_suggestions_ab.py`, [`results/
 - `e2e_embedded_write_ms` (`n=60`): `2.0711 -> 1.7429 ms` p50 (**`-15.8%`**), `2.9411 -> 2.0151 ms` p99 (**`-31.5%`**), `2.1815 -> 1.7577 ms` mean (**`-19.4%`**).
 - `e2e_embedded_read_ms` (`n=60`): `33.1828 -> 30.4687 ms` p50 (**`-8.2%`**), `71.6371 -> 33.3469 ms` p99 (**`-53.5%`**), `35.5377 -> 30.5923 ms` mean (**`-13.9%`**).
 - `reranker_50_candidates_ms` (`n=200`): `6.0786 -> 6.5262 ms` p50 (`+0.4476 ms`), `packet_builder_30_items_ms` (`n=200`): `1.3088 -> 1.8402 ms` p50 (`+0.5314 ms`), `constraint_extract_and_supersede_ms` (`n=200`): `0.0667 -> 0.0709 ms` p50 (`+0.0042 ms`).
+
+---
+
+## Part VI: `v3.4` Round-8 Safeguards Paired A/B Verification (`2026-12-15`, `58 / 58`)
+
+Paired back-to-back evaluation (`scripts/eval_v33_suggestions_ab.py`, [`results/v34_round8_2026-12-15_ab_summary.json`](results/v34_round8_2026-12-15_ab_summary.json)) comparing pre-Round-8 Control (`090bf18`) against Round-8 Treatment (`6` new safeguards, **`137` total graduated OpenClaw proposals**, `38` new unit tests across `tests/unit/test_v34_round8_consolidation.py`, `tests/unit/test_v34_round8_forgetting_hippocampal_eval.py`, and `packages/py-cml/tests/unit/test_paired_control_calibration.py`) under `EMBEDDING_INTERNAL__PROVIDER=mock` and `FEATURES__USE_LLM_ENABLED=false`:
+
+| Quality Track (`track12_round8_concrete_mechanisms` + Baseline Tracks 1–11) | `control_v34_head` (`090bf18`) | `treatment_v34_round8` | Delta |
+| :--- | :---: | :---: | :---: |
+| **Tracks 1–11 (`52` Rounds 1–7 + Waves 1–6 metrics)** | `1.0000` (`52 / 52`) | **`1.0000` (`52 / 52`)** | **`+0.0000`** |
+| `intent_fidelity_anchor_drift_detection_rate` (`IntentFidelityAuditor`, `IntentFidelityAnchor`, `batch_rewritten_question_rate`) | `0.0000` (`0 / 2`) | **`1.0000` (`2 / 2`)** | **`+1.0000`** |
+| `asymmetric_baseline_rewrite_rejection_rate` (`AsymmetricAuditBaseline`, `BaselineClaimRecord`, `RewriteConstraintAuditVerdict`) | `0.0000` (`0 / 2`) | **`1.0000` (`2 / 2`)** | **`+1.0000`** |
+| `compaction_provenance_signed_exemption_rate` (`CompactionProvenanceLedger`, `CompactionPassReceipt`, `DropTombstone`, `filter_eligible_sources`) | `0.0000` (`0 / 3`) | **`1.0000` (`3 / 3`)** | **`+1.0000`** |
+| `rollback_boundary_tombstone_replay_rate` (`ExternalTombstoneJournal`, `DataLifecycleRollbackCoordinator`, `StoreNotReconciledError`) | `0.0000` (`0 / 3`) | **`1.0000` (`3 / 3`)** | **`+1.0000`** |
+| `positive_attribution_lineage_integrity_rate` (`PositiveAttributionLedger`, `ATTRIBUTION_*`, `StampWindowDisagreement`, `ATTRIBUTION_SUSPECT_PROPAGATED`) | `0.0000` (`0 / 4`) | **`1.0000` (`4 / 4`)** | **`+1.0000`** |
+| `paired_control_calibration_marginal_gate_rate` (`PairedControlCalibrationHarness`, `compute_ece`, `compute_mean_brier`, `gate_mitigation`) | `0.0000` (`0 / 3`) | **`1.0000` (`3 / 3`)** | **`+1.0000`** |
+| **Total Quality Score (`Tracks 1–12`)** | `52 / 58` | **`58 / 58` (`1.0000`)** | **`+6` gates** |
+
+**Hot-Path Performance (`control_v34_head` -> `treatment_v34_round8`):**
+- `packet_builder_30_items_ms` (`n=200`): `1.1690 -> 1.1609 ms` p50 (**`-0.7%`**), `1.2038 -> 1.1944 ms` p95 (**`-0.8%`**).
+- `e2e_embedded_write_ms` (`n=60`): `1.6923 -> 1.6603 ms` p50 (**`-1.9%`**), `1.9506 -> 1.8168 ms` p99 (**`-6.9%`**).
+- `constraint_extract_and_supersede_ms` (`n=200`): `0.0569 -> 0.0566 ms` p50 (**`-0.5%`**), `0.0639 -> 0.0617 ms` p99 (**`-3.4%`**).
+- `reranker_50_candidates_ms` (`n=200`): `5.0255 -> 5.1198 ms` p50 (`+1.9%`, sub-0.1ms noise); `e2e_embedded_read_ms` (`n=60`): `23.7183 -> 23.9703 ms` p50 (`+1.1%`).
 

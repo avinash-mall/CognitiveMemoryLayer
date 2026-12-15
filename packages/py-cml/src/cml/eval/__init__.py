@@ -10,6 +10,17 @@ from cml.eval.model_swap_continuity import (
     SwapStepComparison,
     TrajectoryStep,
 )
+from cml.eval.paired_control_calibration import (
+    ArmRunnerFn,
+    CalibrationArmOutcome,
+    CalibrationEpisodeSpec,
+    CalibrationMitigationGateVerdict,
+    PairedCalibrationReport,
+    PairedControlCalibrationHarness,
+    PairedEpisodeCalibrationDelta,
+    compute_ece,
+    compute_mean_brier,
+)
 from cml.eval.types import EvalPipelineConfig, FullEvalConfig, LocomoConfig, LocomoEvalConfig
 
 
@@ -44,6 +55,10 @@ def validate_outputs(*args, **kwargs):
 
 
 __all__ = [
+    "ArmRunnerFn",
+    "CalibrationArmOutcome",
+    "CalibrationEpisodeSpec",
+    "CalibrationMitigationGateVerdict",
     "EvalPipelineConfig",
     "FullEvalConfig",
     "LocomoConfig",
@@ -52,11 +67,16 @@ __all__ = [
     "ModelStepOutput",
     "ModelSwapContinuityBenchmark",
     "ModelSwapContinuityReport",
+    "PairedCalibrationReport",
+    "PairedControlCalibrationHarness",
+    "PairedEpisodeCalibrationDelta",
     "SharedMemoryEntry",
     "SharedMemorySubstrate",
     "SwapStepComparison",
     "TrajectoryStep",
     "compare_locomo_scores",
+    "compute_ece",
+    "compute_mean_brier",
     "generate_locomo_report",
     "run_full_eval",
     "run_locomo_plus",

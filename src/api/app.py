@@ -64,16 +64,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     # which also documents the single-worker assumption.
     if get_settings().features.consolidation_scheduler_enabled:
         await orchestrator.consolidation.start_background_worker()
-    if (
-        get_settings().features.dmn_idle_enabled
-        and getattr(orchestrator, "dmn_worker", None) is not None
-    ):
-        await orchestrator.dmn_worker.start_background_worker()
+    dmn_worker = getattr(orchestrator, "dmn_worker", None)
+    if get_settings().features.dmn_idle_enabled and dmn_worker is not None:
+        await dmn_worker.start_background_worker()
 
     yield
 
-    if getattr(orchestrator, "dmn_worker", None) is not None:
-        await orchestrator.dmn_worker.stop_background_worker()
+    dmn_worker = getattr(orchestrator, "dmn_worker", None)
+    if dmn_worker is not None:
+        await dmn_worker.stop_background_worker()
     await orchestrator.consolidation.stop_background_worker()
     await db_manager.close()
 

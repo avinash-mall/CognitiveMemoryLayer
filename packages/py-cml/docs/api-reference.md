@@ -245,6 +245,13 @@ Every `CMLError` exposes structured failure-code diagnostics (`cml.failure_codes
 - `classify_failure_code(exc_or_status, *, operation=None)` — deterministically maps exceptions, HTTP statuses, response dicts, or strings to `OpFailureCode`.
 - `FailureCodeRollup` — thread-safe diagnostic aggregator (`rollup.record(err, operation="write", is_retry=...)` and `rollup.summary(retry_rate_threshold=0.5)`) to cluster root causes and flag retry storms in background crons.
 
+## Evaluation Helpers (`cml.eval`)
+
+Pure-SDK evaluation benchmarks exported from `cml.eval`:
+
+- `ModelSwapContinuityBenchmark`, `ModelSwapContinuityReport`, `SharedMemorySubstrate`, `SharedMemoryEntry`, `TrajectoryStep`, `ModelStepOutput`, `SwapStepComparison` (`cml.eval.model_swap_continuity`) — measures constraint adherence survival and retrieval-interpretation drift across mid-task model checkpoint swaps (`Model A -> Model B`).
+- `PairedControlCalibrationHarness`, `CalibrationEpisodeSpec`, `CalibrationArmOutcome`, `PairedEpisodeCalibrationDelta`, `PairedCalibrationReport`, `CalibrationMitigationGateVerdict`, `compute_ece`, `compute_mean_brier` (`cml.eval.paired_control_calibration`) — deterministic identical-seed paired A/B calibration runner comparing `arm_a` (memory/compaction enabled) vs. `arm_b` (memory disabled) to isolate compaction-attributable ECE/Brier drift above the empirical `seed_noise_band` and accept mitigations via `gate_mitigation()` only when `|marginal_ece_delta|` shrinks beyond noise.
+
 ## Configuration
 
 **CMLConfig** — api_key, base_url, tenant_id, timeout, max_retries, retry_delay, admin_api_key, verify_ssl. See [Configuration](configuration.md) for env vars.

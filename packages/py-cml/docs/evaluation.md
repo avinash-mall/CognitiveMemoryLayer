@@ -204,6 +204,36 @@ report = bench.run(
 print(report.continuity_score, report.constraint_adherence_survival, report.bounded_drift_passed)
 ```
 
+### `PairedControlCalibrationHarness` (`cml.eval.paired_control_calibration`)
+
+Pure-SDK deterministic paired identical-seed A/B calibration runner comparing `arm_a` (memory/compaction enabled) against `arm_b` (memory disabled) under identical `base_seed` values to separate compaction-attributable confidence inflation/hedge loss from baseline generator miscalibration and random seed noise:
+
+```python
+from cml.eval import (
+    CalibrationEpisodeSpec,
+    PairedControlCalibrationHarness,
+    compute_ece,
+    compute_mean_brier,
+)
+
+episodes = [
+    CalibrationEpisodeSpec(episode_id="ep1", prompt="Recall vault constraint", ground_truth="no_s3", base_seed=7),
+    CalibrationEpisodeSpec(episode_id="ep2", prompt="Recall port setting", ground_truth="8443", base_seed=11),
+]
+
+def runner_fn(spec: CalibrationEpisodeSpec, seed: int, memory_enabled: bool) -> tuple[float, float]:
+    # Return (confidence_at_emit, downstream_accuracy) in [0.0, 1.0]
+    return (0.85, 0.80) if memory_enabled else (0.75, 0.75)
+
+harness = PairedControlCalibrationHarness(num_bins=10, min_noise_floor=0.005)
+report = harness.run_paired(episodes, runner_fn, replicate_seeds=(101, 202, 303))
+print(report.marginal_ece_delta, report.seed_noise_band, report.compaction_attributable_drift)
+
+# Gate candidate mitigations: rejects absolute-only shifts that do not shrink |A - B|
+verdict = harness.gate_mitigation(unmitigated_report=report, mitigated_report=mitigated_report)
+print(verdict.accepted, verdict.marginal_delta_reduction, verdict.reason)
+```
+
 ## Standalone pip install notes
 
 When installed via `pip install "cognitive-memory-layer[eval]"` outside the repository:
@@ -223,7 +253,7 @@ Real-model paired A/B evaluation of Continuous Subconscious Associative Recall (
 
 Alongside full LoCoMo-Plus server benchmarks, the repository includes [`scripts/eval_v33_suggestions_ab.py`](../../../scripts/eval_v33_suggestions_ab.py) for offline, deterministic quality and latency A/B verification over the embedded SQLite engine (`EMBEDDING_INTERNAL__PROVIDER=mock`, `FEATURES__USE_LLM_ENABLED=false`).
 
-In Round-3 through `v3.4+` Frontiers Waves 1–6 paired evaluations ([`evaluation/results/v33_round3_2026-12-10_ab_summary.json`](../../../evaluation/results/v33_round3_2026-12-10_ab_summary.json), [`evaluation/results/v33_round4_2026-12-11_ab_summary.json`](../../../evaluation/results/v33_round4_2026-12-11_ab_summary.json), [`evaluation/results/v33_round5_2026-12-12_ab_summary.json`](../../../evaluation/results/v33_round5_2026-12-12_ab_summary.json), [`evaluation/results/v33_round6_2026-12-13_ab_summary.json`](../../../evaluation/results/v33_round6_2026-12-13_ab_summary.json), [`evaluation/results/v33_round7_2026-12-13_ab_summary.json`](../../../evaluation/results/v33_round7_2026-12-13_ab_summary.json), and [`evaluation/results/v34_frontiers_2026-12-14_ab_summary.json`](../../../evaluation/results/v34_frontiers_2026-12-14_ab_summary.json)), `v3.4+` achieved **`52 / 52` (`1.0000`)** across all 11 quality tracks (**`131`** total graduated OpenClaw proposals: `65` across Rounds 1–7 + `66` across `v3.4+` Frontier Waves 1–6, with `0` remaining deferred backlog items):
+In Round-3 through `v3.4+` Frontiers Waves 1–6 and `v3.4` Round-8 paired evaluations ([`evaluation/results/v33_round3_2026-12-10_ab_summary.json`](../../../evaluation/results/v33_round3_2026-12-10_ab_summary.json), [`evaluation/results/v33_round4_2026-12-11_ab_summary.json`](../../../evaluation/results/v33_round4_2026-12-11_ab_summary.json), [`evaluation/results/v33_round5_2026-12-12_ab_summary.json`](../../../evaluation/results/v33_round5_2026-12-12_ab_summary.json), [`evaluation/results/v33_round6_2026-12-13_ab_summary.json`](../../../evaluation/results/v33_round6_2026-12-13_ab_summary.json), [`evaluation/results/v33_round7_2026-12-13_ab_summary.json`](../../../evaluation/results/v33_round7_2026-12-13_ab_summary.json), [`evaluation/results/v34_frontiers_2026-12-14_ab_summary.json`](../../../evaluation/results/v34_frontiers_2026-12-14_ab_summary.json), and [`evaluation/results/v34_round8_2026-12-15_ab_summary.json`](../../../evaluation/results/v34_round8_2026-12-15_ab_summary.json)), `v3.4` achieved **`58 / 58` (`1.0000`)** across all 12 quality tracks (**`137`** total graduated OpenClaw proposals: `65` across Rounds 1–7 + `66` across `v3.4+` Frontier Waves 1–6 + `6` across `v3.4` Round 8, with `0` remaining deferred backlog items):
 
 - **Tracks 1–5 (`12 / 12` at `1.0000`)**: epistemic fidelity, scoped constraints, tombstone propagation, `write_intent` dedup, RPE `anomaly_lane`, eviction receipts, and `include_pending` quarantine.
 - **Track 6 Round-3 (`10 / 10` at `1.0000`)**: `audit_window_attestation_rate`, `revert_vs_resurrection_discrimination_rate`, `verification_pin_expiry_rate`, `path_enforced_constraint_gate_rate`, `silence_inference_decay_rate`, `deontic_inversion_and_hint_detection_rate`, `attempt_collision_detection_rate`, `witness_lineage_echo_discrimination_rate`, `coverage_gated_destruction_safety_rate`, and `claim_addressability_and_reconstructed_gate_rate`.
@@ -232,7 +262,8 @@ In Round-3 through `v3.4+` Frontiers Waves 1–6 paired evaluations ([`evaluatio
 - **Track 9 Round-6 (`6 / 6` at `1.0000`)**: write-time typed-triple retirement (`scope:*`, `axis:*`, `retirement:time_*`/`contradiction`), scope-bound override retention + parenthesized enumerations (`promoted_scoped_overrides`, `resolve_scoped_binding`, `choice_sets_preserved`), slot-provenance authorization (`enforce_slot_provenance`, `diff_slot_permissions`), side-by-side `:contra:` contradiction-pair filing, `compute_structural_precedence` + `precedence_drift`, and `correction_provenance` + `unaudited_stale` audit-age surfacing.
 - **Track 10 Round-7 (`2 / 2` at `1.0000`)**: origin-linked procedural tombstone demotion (`ProceduralSkill.origin_episode_ids`/`origin_unverified`, `ProceduralMemoryEngine.propagate_tombstones` `0.5x` weight discount, `deletion_ack["propagation_counts"]["procedural_rules"]`) and per-source observation retention / anti-synthesized measurement collapse (`synthesized_collapsed_numbers`, `"COLLAPSED_MEASUREMENT"`, `modality="per_source_measurement"`).
 - **Track 11 `v3.4+` Frontiers Waves 1–6 (`6 / 6` at `1.0000`, `66` new mechanisms)**: retrieval observability & topology serialization, consolidation generation fences/leases/omission/strike-test/seek-table/liveness integrity, active-forgetting `InvalidationFence`/`DeleteGenerationBarrier`/regrowth/falsifiers, hippocampal `PreAppendPrivacyGate`/`DualDecoderIntegrityChecker`/witness/revision/appraisal, ActiveCML `ExecutionManifest`/`PremiseLedger`/`FormatVersionFence`, and `py-cml` `OpFailureCode` + `ModelSwapContinuityBenchmark` + `SQLiteFactStore` invalidation-fence parity.
-- **Round-5 / Round-6 / Round-7 / `v3.4+` Paired Latency**: zero latency regression across all 5 hot-path tracks (`reranker_50_candidates_ms`, `packet_builder_30_items_ms`, `constraint_extract_and_supersede_ms`, `e2e_embedded_write_ms`, `e2e_embedded_read_ms`).
+- **Track 12 `v3.4` Round-8 Safeguards (`6 / 6` at `1.0000`, `6` new mechanisms)**: linear `O(N)` `IntentFidelityAuditor` (`intent_fidelity_anchor_drift_detection_rate`), immutable `AsymmetricAuditBaseline` (`asymmetric_baseline_rewrite_rejection_rate`), HMAC-SHA256 `CompactionProvenanceLedger` + `DropTombstone` + `filter_eligible_sources` (`compaction_provenance_signed_exemption_rate`), `ExternalTombstoneJournal` + fail-closed `DataLifecycleRollbackCoordinator` (`rollback_boundary_tombstone_replay_rate`), `PositiveAttributionLedger` positive statuses & `StampWindowDisagreement` (`positive_attribution_lineage_integrity_rate`), and pure-SDK `PairedControlCalibrationHarness` (`paired_control_calibration_marginal_gate_rate`).
+- **Round-5 / Round-6 / Round-7 / `v3.4+` / Round-8 Paired Latency**: zero latency regression across all 5 hot-path tracks (`reranker_50_candidates_ms`, `packet_builder_30_items_ms`, `constraint_extract_and_supersede_ms`, `e2e_embedded_write_ms`, `e2e_embedded_read_ms`).
 
 ```bash
 # Record metrics from the current worktree
