@@ -3,21 +3,26 @@
 This directory organizes multi-benchmark evaluations for **Cognitive Memory Layer (CML)** across two complementary long-horizon agent memory benchmarks:
 
 1. **[LoCoMo-Plus](https://github.com/xjtuleeyf/Locomo-Plus) (`2,387` samples — Conversational Factual & Implicit Cognitive Memory):**
+   - **Latest `CML v3.4` ActiveCML (`--intrinsic-mode full`, `qwen4-35b-a3b` + OpenRouter `deepseek/deepseek-v4-pro-0813` Judge, `0` errors):** **66.15%** Overall (**69.28%** Factual / **50.62%** Cognitive across `401` items, **98.75%** constraint surface rate, `66.34%` `causal`, **89.01%** Adversarial, `18.66pp` Gap; `0` gold WriteGate skips).
+   - **Historical `CML v3.1` / `v3.2` highlights:** `v3.2` Whole-Brain (`qwen4-35b-a3b`, `\$0.00`) reached **72.16%** Overall (**75.60%** Factual / **55.11%** Cognitive); `v3.1` Table 1 (`gpt-4o` + `gemini-2.5-flash`) reached **66.65%** Overall (**69.99%** Factual / **50.12%** Cognitive); `v3.1` Local (`qwen3.8-27b`) reached **71.01%** Overall (**91.93%** Adversarial / **59.10%** Cognitive).
    - Unifies the five LoCoMo factual categories (`single-hop`, `multi-hop`, `temporal`, `common-sense`, `adversarial`) with a sixth **Cognitive** cue–trigger category:
-     - **`single-hop` (841):** Direct recall of a single fact, event, or `[Shared photo: ...]` detail (**71.70%** `gpt-4o` / **70.21%** local).
-     - **`multi-hop` (282):** Synthesizing scattered clues or multi-session lists/counts (**47.87%** `gpt-4o` / **47.52%** local).
-     - **`temporal` (321):** Resolving relative dates (`"yesterday"`, `"last week"`), ordering, and durations (**60.59%** `gpt-4o` / **70.25%** local).
-     - **`common-sense` (96):** Combining stored persona values, goals, and habits with world knowledge (**50.52%** / **58.85%** open).
-     - **`adversarial` (446):** Rejecting false presuppositions and speaker-swap traps (**91.70%**, **#1 overall**).
-     - **`Cognitive` / LoCoMo-Plus (401):** Implicit cue–trigger memory awareness across zero lexical overlap (**50.12%**, **#1 Table 1**).
-     - **`Gap` (`LoCoMo Avg − Cognitive`):** Drop-off from factual (`69.99%`) to cognitive (`50.12%`) recall (**19.87** weighted / **14.35** macro; lower is better).
+     - **`single-hop` (841):** Direct recall of a single fact, event, or `[Shared photo: ...]` detail (**72.06%** `v3.4` ActiveCML / **79.43%** `v3.2` / **71.70%** `gpt-4o`).
+     - **`multi-hop` (282):** Synthesizing scattered clues or multi-session lists/counts (**44.86%** `v3.4` ActiveCML / **55.32%** `v3.2` / **47.87%** `gpt-4o`).
+     - **`temporal` (321):** Resolving relative dates (`"yesterday"`, `"last week"`), ordering, and durations (**63.55%** `v3.4` ActiveCML / **68.54%** `v3.2` / **60.59%** `gpt-4o`).
+     - **`common-sense` (96):** Combining stored persona values, goals, and habits with world knowledge (**44.27%** `v3.4` ActiveCML / **52.60%** `v3.2` / **50.52%** `gpt-4o`).
+     - **`adversarial` (446):** Rejecting false presuppositions and speaker-swap traps (**89.01%** `v3.4` ActiveCML / **91.93%** `v3.1` / **91.70%** `gpt-4o`).
+     - **`Cognitive` / LoCoMo-Plus (401):** Implicit cue–trigger memory awareness across zero lexical overlap (**50.62%** `v3.4` ActiveCML under `deepseek-v4-pro-0813` / **59.10%** `v3.1` local / **50.12%** `gpt-4o`).
+     - **`Gap` (`LoCoMo Avg − Cognitive`):** Drop-off from factual to cognitive recall (**18.66** `v3.4` ActiveCML weighted / **12.13** macro; **19.87** `v3.1` `gpt-4o`; lower is better).
 2. **[LongMemEval-V2](https://github.com/xiaowu0162/LongMemEval-V2) (`451` questions — Multimodal Web & Enterprise Agent Experience Memory):**
+   - **Latest `CML v3.4` ActiveCML (`--intrinsic-mode full`, `qwen4-35b-a3b`, `0` errors):**
+     - **Cloud-judged (`deepseek/deepseek-v4-pro-0813` via OpenRouter):** **62.53%** full-set (`282.0/451`, **62.54%** non-abstention, **62.50%** abstention [`70.73%` `dynamic-abs`], **56.60** LAFS [`+0.84` gain]): **59.79%** Static, **62.99%** Dynamic, **66.04%** Workflow (**70.27%** `procedure`, `85.71%` Web), **65.52%** Gotchas (**80.00%** Web); **67.08%** Web / **57.35%** Enterprise (`12.55s` mean / `12.21s` p50 Enterprise latency).
+     - **100%-Local (`qwen4-35b-a3b` Reader + Judge, `\$0.00` API cost):** **62.75%** full-set (`283.0/451`, **62.85%** non-abstention, **62.50%** abstention, **56.65** LAFS [`+0.88` gain]): **60.32%** Static, **62.20%** Dynamic, **66.04%** Workflow, **68.97%** Gotchas (**86.67%** Web); **67.92%** Web / **56.87%** Enterprise.
    - Evaluates whether a memory system turns long histories of multimodal GUI/web-agent trajectories (`100`–`500` trajectories per haystack across `web` and `enterprise` ServiceNow/WorkArena domains) into actionable colleague-level experience across **5 abilities**:
-     - **`procedure` (`74`):** Recurring UI workflows and multi-step execution sequences (**77.03%** overall; **90.48%** on `web`, 100% local `qwen3.8-27b`).
-     - **`static` (`134`):** Persistent UI landmarks, layouts, module affordances, and configuration facts (**52.99%** overall; **56.76%** on `enterprise`).
-     - **`gotchas` (`29`):** Environment-specific pitfalls, broken affordances, and recurring failure modes (**51.72%** overall; **66.67%** on `web`).
-     - **`dynamic` (`86`):** Tracking how state and agent actions mutate records over time (**47.67%** overall; **51.43%** on `enterprise`).
-     - **`*-abs` Premise Awareness (`128`):** Detecting false premises (`static-abs`, `dynamic-abs`, `procedure-abs`) in customized deployments (**24.22%** abstention; **56.97%** non-abstention avg, **47.67%** full-set across all `451` questions at **\$0.00** API cost).
+     - **`procedure` (`74`):** Recurring UI workflows and multi-step execution sequences (**70.27%** `v3.4` ActiveCML [`85.71%` Web] / **78.38%** `v3.2` / **77.03%** `qwen3.8-27b`).
+     - **`static` (`134`):** Persistent UI landmarks, layouts, module affordances, and configuration facts (**59.70%** non-abs / **60.32%** pillar `v3.4` ActiveCML; **52.99%** `v3.0`).
+     - **`gotchas` (`29`):** Environment-specific pitfalls, broken affordances, and recurring failure modes (**68.97%** local / **65.52%** `deepseek-v4-pro` `v3.4` ActiveCML; **86.67%** Web).
+     - **`dynamic` (`86`):** Tracking how state and agent actions mutate records over time (**62.99%** pillar / **59.30%** non-abs `v3.4` ActiveCML; **65.71%** Enterprise non-abs).
+     - **`*-abs` Premise Awareness (`128`):** Detecting false premises (`static-abs`, `dynamic-abs`, `procedure-abs`) in customized deployments (**62.50%** `v3.4` ActiveCML [`70.73%` `dynamic-abs`] / **64.84%** `v3.2`).
    - **Official paper models** (`Qwen/Qwen3.5-9B` reader/controller + `openai/gpt-5.2` `medium` judge + CML `LLM_INTERNAL`): **44.57%** full-set, **54.80%** non-abstention, **50.00%** Web full-set, **57.46%** static non-abs (`60.00%` Web), **51.89%** workflow pillar, **34.48%** gotchas (\$6.91 total cost).
    - **Local `qwen3.8-27b` reader + official `openai/gpt-5.2` judge:** **46.56%** full-set, **55.73%** non-abstention, **61.32%** workflow pillar (`90.48%` Web non-abs), **37.93%** gotchas (\$0.43 judge cost).
 
@@ -124,7 +129,31 @@ bash evaluation/scripts/run_cml.sh --resume
 
 - **`cml` (`evaluation/memory_configs/cml.json`):** Full hybrid retrieval (`pgvector` + `tsvector` BM25 + Hypergraph PPR) with multimodal `question_image` landmark extraction, `qwen3.8-27b` UI-surface/workflow query decomposition, lossless `StaticText`-echo AXTree deduplication, and explicit `FAILURE`-outcome gotcha callouts.
 - **`cml_fast` (`evaluation/memory_configs/cml_fast.json`):** Low-latency operating point (`enable_query_expansion=false`, `<3s` query latency) for multi-point Pareto LAFS curves (`--methods cml cml_fast`).
-- **Query Privacy:** Verified by `python -m unittest discover -s evaluation/longmemeval_v2/tests -v` (`7/7` query-privacy isolation tests passing).
+- **Query Privacy:** Verified by `python -m unittest discover -s evaluation/longmemeval_v2/tests -v` (`16/16` unit tests passing, including query-privacy isolation and ActiveCML `logit_bias` forwarding).
+
+### 4. ActiveCML (`v3.4` `--intrinsic-mode full`) with Local `qwen4-35b-a3b` + OpenRouter `deepseek/deepseek-v4-pro-0813` Judge
+
+Pass `--intrinsic-mode full` to forward both `<synaptic_memory_kv_prefix>` (`activation` / `synaptic_kv`) and model-aligned `logit_bias` into the LongMemEval-V2 reader (`run_longmemeval_v2_local.py` automatically sets `CML_INTRINSIC_MODE=full` and `CML_INTRINSIC_TARGET_MODEL=<local-model>`):
+
+```bash
+export EVALUATOR_API_KEY=...  # OpenRouter key for deepseek/deepseek-v4-pro-0813
+python evaluation/scripts/run_longmemeval_v2_local.py \
+  --tier small \
+  --methods cml \
+  --local-base-url http://127.0.0.1:8023/v1 \
+  --local-model qwen4-35b-a3b \
+  --intrinsic-mode full \
+  --evaluator-model deepseek/deepseek-v4-pro-0813 \
+  --evaluator-base-url https://openrouter.ai/api/v1 \
+  --evaluator-api-key-env EVALUATOR_API_KEY \
+  --cml-url http://127.0.0.1:8000 \
+  --memory-context-max-tokens 24576 \
+  --reader-max-concurrent-requests 2 \
+  --skip-existing \
+  --resume
+```
+
+*(Omit `--evaluator-base-url` / `--evaluator-model` or point them to `http://127.0.0.1:8023/v1` + `qwen4-35b-a3b` for the 100%-local `\$0.00` run.)*
 
 </details>
 
@@ -179,6 +208,35 @@ cml-eval report --summary evaluation/results/locomo_plus/locomo_plus_2026-11-27_
 cml-eval compare --summary evaluation/results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json --method "CML v3.1 (GPT-4o)"
 ```
 
+### Run ActiveCML (`v3.4` `--intrinsic-mode full`) with Local `qwen4-35b-a3b` + OpenRouter `deepseek/deepseek-v4-pro-0813` Judge
+
+Run Phase B QA locally with `--intrinsic-mode full` (`target_model=qwen4-35b-a3b`) and then judge the saved predictions via OpenRouter `deepseek/deepseek-v4-pro-0813`:
+
+```bash
+# Phase B: Local ActiveCML QA (writes evaluation/outputs/locomo_plus/.../predictions.json)
+python evaluation/scripts/run_locomo_openrouter_batch.py \
+  --unified-file evaluation/locomo_plus/data/unified_input_samples_v2.json \
+  --out-dir evaluation/outputs/locomo_plus/cml_v3_4_active_qwen4_35b_a3b_full_2387 \
+  --cml-url http://127.0.0.1:8000 \
+  --base-url http://127.0.0.1:8023/v1 \
+  --model qwen4-35b-a3b \
+  --intrinsic-mode full \
+  --sync-workers 4
+
+# Phase C: Cloud Judge on saved predictions (resumes from predictions.json)
+export OPENROUTER_API_KEY=...
+python evaluation/scripts/run_locomo_openrouter_batch.py \
+  --unified-file evaluation/locomo_plus/data/unified_input_samples_v2.json \
+  --out-dir evaluation/outputs/locomo_plus/cml_v3_4_active_qwen4_35b_a3b_full_2387 \
+  --cml-url http://127.0.0.1:8000 \
+  --skip-ingestion \
+  --base-url https://openrouter.ai/api/v1 \
+  --model qwen4-35b-a3b \
+  --judge-model deepseek/deepseek-v4-pro-0813 \
+  --sync-workers 10 \
+  --judge-max-tokens 384
+```
+
 ### Run Official Table 1 Cloud Benchmark via OpenRouter (`gpt-4o` + `gemini-2.5-flash`)
 
 ```bash
@@ -218,10 +276,15 @@ Outputs are written to `evaluation/outputs/locomo_plus/locomo_plus_predictions.j
 ## Committed Summary Artifacts
 
 - **LongMemEval-V2 (`451` questions, `small` tier):**
+  - `CML v3.4` ActiveCML (`--intrinsic-mode full`, `qwen4-35b-a3b` + `deepseek/deepseek-v4-pro-0813` OpenRouter judge, `62.53%` full / `56.60` LAFS): [`results/longmemeval_v2/longmemeval_v2_2026-12-15_cml_qwen435ba3b_small_full_451_v34_active_dsv4pro_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-12-15_cml_qwen435ba3b_small_full_451_v34_active_dsv4pro_summary.json)
+  - `CML v3.4` ActiveCML 100%-local (`--intrinsic-mode full`, `qwen4-35b-a3b` reader + judge, `62.75%` full / `56.65` LAFS, `\$0.00`): [`results/longmemeval_v2/longmemeval_v2_2026-12-15_cml_qwen435ba3b_small_full_451_v34_active_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-12-15_cml_qwen435ba3b_small_full_451_v34_active_summary.json)
+  - `CML v3.2` Neuro-Faithful 100%-local (`qwen4-35b-a3b`, `61.86%` full / `58.26` LAFS @ `12.10s`, `\$0.00`): [`results/longmemeval_v2/longmemeval_v2_2026-12-05_cml_qwen435ba3b_small_full_451_v32_neuro_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-12-05_cml_qwen435ba3b_small_full_451_v32_neuro_summary.json)
   - Official paper models (`Qwen/Qwen3.5-9B` + `openai/gpt-5.2` judge + CML `LLM_INTERNAL`, \$6.91): [`results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen_qwen359b_small_full_451_official_qwen35_9b_gpt52_summary.json)
   - Local `qwen3.8-27b` reader + official `openai/gpt-5.2` judge (\$0.43): [`results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json)
   - 100% local `qwen3.8-27b` reader + judge (\$0.00): [`results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json`](results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json)
 - **LoCoMo-Plus (`2,387` samples):**
+  - `CML v3.4` ActiveCML (`--intrinsic-mode full`, `qwen4-35b-a3b` + `deepseek/deepseek-v4-pro-0813` OpenRouter judge, `66.15%` overall / `50.62%` Cognitive): [`results/locomo_plus/locomo_plus_2026-12-15_cml_v3_4_active_qwen4_35b_a3b_dsv4pro_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-12-15_cml_v3_4_active_qwen4_35b_a3b_dsv4pro_full_2387_summary.json)
+  - `CML v3.2` Whole-Brain 100%-local (`qwen4-35b-a3b`, `72.16%` overall / `55.11%` Cognitive, `\$0.00`): [`results/locomo_plus/locomo_plus_2026-12-05_cml_v3_2_qwen4_35b_a3b_wholebrain_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-12-05_cml_v3_2_qwen4_35b_a3b_wholebrain_full_2387_summary.json)
   - Official Table 1 protocol (`openai/gpt-4o` QA + `google/gemini-2.5-flash` Judge): [`results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json)
   - 100%-local zero-API-cost run (`qwen3.8-27b` QA + Judge): [`results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-25_cml_v3_qwen38_full_2387_summary.json)
   - Prior \$0-local-store baseline (`FEATURES__USE_LLM_ENABLED=false` at read time + `gpt-4o` QA): [`results/locomo_plus/locomo_plus_2026-11-26_cml_v3_gpt4o_gemini25flash_full_2387_summary.json`](results/locomo_plus/locomo_plus_2026-11-26_cml_v3_gpt4o_gemini25flash_full_2387_summary.json)

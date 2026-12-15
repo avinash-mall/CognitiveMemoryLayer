@@ -446,32 +446,59 @@ class WritePipelineMixin:
             "message": f"Stored {n_stored} memory chunks",
         }
 
+    def _get_graph_tenant_lock(self, tenant_id: str) -> asyncio.Lock:
+        locks: dict[str, asyncio.Lock] | None = getattr(self, "_graph_tenant_locks", None)
+        if locks is None:
+            locks = {}
+            self._graph_tenant_locks = locks
+        lock = locks.get(tenant_id)
+        if lock is None:
+            if len(locks) >= 1024:
+                for k in list(locks.keys()):
+                    if not locks[k].locked():
+                        locks.pop(k, None)
+                    if len(locks) < 512:
+                        break
+            lock = asyncio.Lock()
+            locks[tenant_id] = lock
+        return lock
+
     async def _sync_to_graph(self, tenant_id: str, records: list) -> None:
         """Sync extracted entities and relations from stored records to Neo4j."""
-        all_entities: list[dict[str, Any]] = []
-        relation_tasks: list[Any] = []
+        seen_entities: dict[str, dict[str, Any]] = {}
+        record_relations: list[tuple[Any, list]] = []
 
         for record in records:
             for entity in getattr(record, "entities", None) or []:
-                all_entities.append(
-                    {
-                        "entity": entity.normalized,
+                norm = entity.normalized
+                if norm not in seen_entities:
+                    seen_entities[norm] = {
+                        "entity": norm,
                         "entity_type": entity.entity_type,
                     }
-                )
             relations = getattr(record, "relations", None) or []
             if relations:
-                relation_tasks.append(self._sync_relations_to_graph(tenant_id, record, relations))
+                record_relations.append((record, relations))
 
-        tasks: list[Any] = []
-        if all_entities:
-            tasks.append(self._sync_entities_batch_to_graph(tenant_id, all_entities))
-        tasks.extend(relation_tasks)
+        if not seen_entities and not record_relations:
+            return
 
-        if tasks:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for r in results:
-                if isinstance(r, Exception):
+        async with self._get_graph_tenant_lock(tenant_id):
+            all_entities = [seen_entities[k] for k in sorted(seen_entities)]
+            if all_entities:
+                try:
+                    await self._sync_entities_batch_to_graph(tenant_id, all_entities)
+                except Exception as r:
+                    logger.warning(
+                        "neo4j_sync_task_failed",
+                        extra={"error": str(r)},
+                        exc_info=(type(r), r, r.__traceback__),
+                    )
+
+            for record, relations in record_relations:
+                try:
+                    await self._sync_relations_to_graph(tenant_id, record, relations)
+                except Exception as r:
                     logger.warning(
                         "neo4j_sync_task_failed",
                         extra={"error": str(r)},

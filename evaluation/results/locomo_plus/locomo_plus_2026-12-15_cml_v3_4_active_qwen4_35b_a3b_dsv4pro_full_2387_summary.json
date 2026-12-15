@@ -1,0 +1,121 @@
+{
+  "judged": true,
+  "total_score": 1579.0,
+  "total_samples": 2387,
+  "max_possible": 2387,
+  "overall_avg": 0.6615,
+  "by_category": {
+    "Cognitive": {
+      "score": 203.0,
+      "count": 401,
+      "valid": 401,
+      "errors": 0,
+      "avg": 0.5062,
+      "evidence_recall": 0.399,
+      "constraint_surface_rate": 0.9875
+    },
+    "adversarial": {
+      "score": 397.0,
+      "count": 446,
+      "valid": 446,
+      "errors": 0,
+      "avg": 0.8901,
+      "evidence_recall": 0.5303,
+      "constraint_surface_rate": 0.8901
+    },
+    "common-sense": {
+      "score": 42.5,
+      "count": 96,
+      "valid": 96,
+      "errors": 0,
+      "avg": 0.4427,
+      "evidence_recall": 0.3035,
+      "constraint_surface_rate": 0.9062
+    },
+    "multi-hop": {
+      "score": 126.5,
+      "count": 282,
+      "valid": 282,
+      "errors": 0,
+      "avg": 0.4486,
+      "evidence_recall": 0.3657,
+      "constraint_surface_rate": 0.9078
+    },
+    "single-hop": {
+      "score": 606.0,
+      "count": 841,
+      "valid": 841,
+      "errors": 0,
+      "avg": 0.7206,
+      "evidence_recall": 0.7117,
+      "constraint_surface_rate": 0.8847
+    },
+    "temporal": {
+      "score": 204.0,
+      "count": 321,
+      "valid": 321,
+      "errors": 0,
+      "avg": 0.6355,
+      "evidence_recall": 0.6986,
+      "constraint_surface_rate": 0.8723
+    }
+  },
+  "retrieval_recall": {
+    "overall": 0.5662,
+    "overall_evidence_recall": 0.5662,
+    "by_category": {
+      "Cognitive": 0.399,
+      "adversarial": 0.5303,
+      "common-sense": 0.3035,
+      "multi-hop": 0.3657,
+      "single-hop": 0.7117,
+      "temporal": 0.6986
+    },
+    "constraint_surface_rate": 0.9875,
+    "overall_constraint_surface_rate": 0.9049
+  },
+  "cognitive_axes": {
+    "causal": {
+      "count": 101,
+      "score": 67.0,
+      "avg": 0.6634,
+      "accuracy": 0.6634,
+      "evidence_recall": 0.5347,
+      "constraint_surface_rate": 0.9901
+    },
+    "state": {
+      "count": 100,
+      "score": 45.0,
+      "avg": 0.45,
+      "accuracy": 0.45,
+      "evidence_recall": 0.29,
+      "constraint_surface_rate": 0.99
+    },
+    "goal": {
+      "count": 100,
+      "score": 39.0,
+      "avg": 0.39,
+      "accuracy": 0.39,
+      "evidence_recall": 0.34,
+      "constraint_surface_rate": 0.97
+    },
+    "value": {
+      "count": 100,
+      "score": 52.0,
+      "avg": 0.52,
+      "accuracy": 0.52,
+      "evidence_recall": 0.43,
+      "constraint_surface_rate": 1.0
+    }
+  },
+  "write_gate_audit": {
+    "total_turns": 156865,
+    "stored": 156782,
+    "skipped": 83,
+    "skip_rate": 0.0005,
+    "gold_turns_total": 508,
+    "gold_evidence_skipped": 0,
+    "cognitive_cue_skipped": 0,
+    "factual_evidence_skipped": 0
+  }
+}

@@ -1,6 +1,10 @@
+import contextlib
+import ctypes
+import gc
 import json
 import os
 import re
+import time
 from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple
 
 
@@ -585,7 +589,19 @@ def _call_chat_completion(
     if top_p is not None:
         request["top_p"] = top_p
 
-    response = client.chat.completions.create(**request)
+    response: Any = None
+    for attempt in range(4):
+        try:
+            response = client.chat.completions.create(**request)
+            break
+        except Exception as exc:
+            if getattr(exc, "status_code", None) in (500, 502, 503, 504) and attempt < 3:
+                gc.collect()
+                with contextlib.suppress(Exception):
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise
     msg = response.choices[0].message
     message_content = msg.content
     if isinstance(message_content, str) and message_content.strip():

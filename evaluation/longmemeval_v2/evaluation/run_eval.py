@@ -213,18 +213,25 @@ def build_memory_config(args: argparse.Namespace, data_root: Path) -> dict[str, 
             max_imgs = 2 if args.method == "cml" else 0
             center_chars = 11000 if args.method == "cml" else 10500
             neighbor_chars = 900
+        cml_params: dict[str, object] = {
+            "base_url": args.cml_base_url,
+            "api_key": None,
+            "api_key_env": args.cml_api_key_env,
+            "tenant_prefix": args.cml_tenant_prefix,
+            "batch_size": 64,
+            "timeout_seconds": 180.0,
+        }
+        intrinsic_mode = os.getenv("CML_INTRINSIC_MODE", "").strip()
+        if intrinsic_mode:
+            cml_params["intrinsic_mode"] = intrinsic_mode.lower()
+        intrinsic_target_model = os.getenv("CML_INTRINSIC_TARGET_MODEL", "").strip()
+        if intrinsic_target_model:
+            cml_params["target_model"] = intrinsic_target_model
         return {
             "memory_type": "cml",
             "memory_params": {
                 "trajectory_pool_root": args.trajectory_pool_root,
-                "cml_params": {
-                    "base_url": args.cml_base_url,
-                    "api_key": None,
-                    "api_key_env": args.cml_api_key_env,
-                    "tenant_prefix": args.cml_tenant_prefix,
-                    "batch_size": 64,
-                    "timeout_seconds": 180.0,
-                },
+                "cml_params": cml_params,
                 "controller_params": {
                     "model": args.controller_model,
                     "base_url": args.controller_base_url,

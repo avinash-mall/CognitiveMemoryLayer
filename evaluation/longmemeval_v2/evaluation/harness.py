@@ -4,6 +4,8 @@ import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
+import ctypes
+import gc
 import json
 import mimetypes
 import os
@@ -94,6 +96,13 @@ DOMAIN_SYSTEM_PROMPTS = {
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
+
+
+def _release_host_memory() -> None:
+    """Force Python GC and trim glibc heap pages back to OS MemAvailable."""
+    gc.collect()
+    with contextlib.suppress(Exception):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
 @contextlib.contextmanager
@@ -215,19 +224,21 @@ def save_json(path: Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
 
 
-def load_json_list(path_str: str) -> list[dict[str, Any]]:
-    path = Path(path_str)
+def _iter_json_list_records(path: Path) -> Any:
     require(path.exists(), f"Missing JSON file: {path}")
     if path.suffix == ".jsonl":
-        data = [
-            json.loads(line)
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-    else:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("r", encoding="utf-8") as fp:
+            for line in fp:
+                if line.strip():
+                    yield json.loads(line)
+        return
+    data = json.loads(path.read_text(encoding="utf-8"))
     require(isinstance(data, list), f"Expected list in {path}")
-    return data
+    yield from data
+
+
+def load_json_list(path_str: str) -> list[dict[str, Any]]:
+    return list(_iter_json_list_records(Path(path_str)))
 
 
 def load_questions(path_str: str) -> list[dict[str, Any]]:
@@ -239,13 +250,20 @@ def get_system_prompt(domain: str) -> str:
     return DOMAIN_SYSTEM_PROMPTS[domain]
 
 
-def load_trajectories(path_str: str) -> dict[str, dict[str, Any]]:
-    trajectories = load_json_list(path_str)
+def load_trajectories(
+    path_str: str,
+    *,
+    only_ids: set[str] | None = None,
+) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
-    for idx, traj in enumerate(trajectories):
+    seen_ids: set[str] = set()
+    for idx, traj in enumerate(_iter_json_list_records(Path(path_str))):
         traj_id = traj.get("id")
         require(isinstance(traj_id, str) and traj_id, f"Invalid trajectory id at index {idx}")
-        require(traj_id not in out, f"Duplicate trajectory id: {traj_id}")
+        require(traj_id not in seen_ids, f"Duplicate trajectory id: {traj_id}")
+        seen_ids.add(traj_id)
+        if only_ids is not None and traj_id not in only_ids:
+            continue
         out[traj_id] = traj
     return out
 
@@ -421,43 +439,49 @@ def truncate_memory_context(
 ) -> tuple[list[MemoryContextItem], int, int]:
     require(max_tokens > 0, "memory_context_max_tokens must be positive")
     loaded_images = load_memory_context_images(memory_context)
-    prefix_token_counts: dict[int, int] = {0: 0}
+    try:
+        prefix_token_counts: dict[int, int] = {0: 0}
 
-    def prefix_token_count(prefix_length: int) -> int:
-        require(
-            0 <= prefix_length <= len(memory_context),
-            f"Invalid memory context prefix length {prefix_length} for {question_id}",
-        )
-        if prefix_length not in prefix_token_counts:
-            prefix_token_counts[prefix_length] = count_memory_context_tokens(
-                memory_context[:prefix_length],
-                loaded_images[:prefix_length],
+        def prefix_token_count(prefix_length: int) -> int:
+            require(
+                0 <= prefix_length <= len(memory_context),
+                f"Invalid memory context prefix length {prefix_length} for {question_id}",
             )
-        return prefix_token_counts[prefix_length]
+            if prefix_length not in prefix_token_counts:
+                prefix_token_counts[prefix_length] = count_memory_context_tokens(
+                    memory_context[:prefix_length],
+                    loaded_images[:prefix_length],
+                )
+            return prefix_token_counts[prefix_length]
 
-    original_token_count = prefix_token_count(len(memory_context))
-    if original_token_count <= max_tokens:
-        return memory_context, original_token_count, original_token_count
+        original_token_count = prefix_token_count(len(memory_context))
+        if original_token_count <= max_tokens:
+            return memory_context, original_token_count, original_token_count
 
-    lo = 0
-    hi = len(memory_context)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if prefix_token_count(mid) <= max_tokens:
-            lo = mid
-        else:
-            hi = mid - 1
+        lo = 0
+        hi = len(memory_context)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if prefix_token_count(mid) <= max_tokens:
+                lo = mid
+            else:
+                hi = mid - 1
 
-    truncated_items = memory_context[:lo]
-    truncated_token_count = prefix_token_count(lo)
-    print(
-        f"Truncated memory context for {question_id}: "
-        f"original_tokens={original_token_count} "
-        f"truncated_tokens={truncated_token_count} "
-        f"original_items={len(memory_context)} "
-        f"truncated_items={len(truncated_items)}"
-    )
-    return truncated_items, original_token_count, truncated_token_count
+        truncated_items = memory_context[:lo]
+        truncated_token_count = prefix_token_count(lo)
+        print(
+            f"Truncated memory context for {question_id}: "
+            f"original_tokens={original_token_count} "
+            f"truncated_tokens={truncated_token_count} "
+            f"original_items={len(memory_context)} "
+            f"truncated_items={len(truncated_items)}"
+        )
+        return truncated_items, original_token_count, truncated_token_count
+    finally:
+        for img in loaded_images:
+            if img is not None:
+                with contextlib.suppress(Exception):
+                    img.close()
 
 
 def all_haystacks_shared(question_ids: list[str], haystack_mapping: dict[str, list[str]]) -> bool:
@@ -527,29 +551,45 @@ def build_messages(
     question_text: str,
     image_path: str | None,
     memory_context: list[MemoryContextItem],
+    *,
+    include_api_messages: bool = True,
 ) -> Tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     intro_text = "### Memory context:\n"
     if not memory_context:
         intro_text += "(empty)"
-    content_parts: list[dict[str, Any]] = [{"type": "text", "text": intro_text}]
+    content_parts: list[dict[str, Any]] = (
+        [{"type": "text", "text": intro_text}] if include_api_messages else []
+    )
     log_parts: list[dict[str, Any]] = [{"type": "text", "text": intro_text}]
     for item in memory_context:
         if item["type"] == "text":
-            content_parts.append({"type": "text", "text": item["value"]})
+            if include_api_messages:
+                content_parts.append({"type": "text", "text": item["value"]})
             log_parts.append({"type": "text", "text": item["value"]})
         else:
-            content_parts.append({"type": "image_url", "image_url": {"url": to_data_url(item["value"])}})
+            if include_api_messages:
+                content_parts.append(
+                    {"type": "image_url", "image_url": {"url": to_data_url(item["value"])}}
+                )
             log_parts.append({"type": "image_path", "image_path": item["value"]})
     question_block = f"\n\n### Question to answer:\n{question_text}"
-    content_parts.append({"type": "text", "text": question_block})
+    if include_api_messages:
+        content_parts.append({"type": "text", "text": question_block})
     log_parts.append({"type": "text", "text": question_block})
     if image_path is not None:
-        content_parts.append({"type": "image_url", "image_url": {"url": to_data_url(image_path)}})
+        if include_api_messages:
+            content_parts.append(
+                {"type": "image_url", "image_url": {"url": to_data_url(image_path)}}
+            )
         log_parts.append({"type": "image_path", "image_path": image_path})
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": content_parts},
-    ]
+    messages = (
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": content_parts},
+        ]
+        if include_api_messages
+        else []
+    )
     messages_for_log = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": log_parts},
@@ -564,6 +604,7 @@ def build_prompt_row(
     memory: Memory,
     system_prompt: str,
     memory_context_max_tokens: int,
+    include_api_messages: bool = True,
 ) -> dict[str, Any]:
     qid = item["question_id"]
     memory.set_query_context(
@@ -598,8 +639,9 @@ def build_prompt_row(
         question_text=item["question_text"],
         image_path=item["question_image"],
         memory_context=memory_context,
+        include_api_messages=include_api_messages,
     )
-    return {
+    row: dict[str, Any] = {
         **item,
         "haystack_ids": haystack_ids,
         "memory_context": memory_context,
@@ -609,10 +651,12 @@ def build_prompt_row(
         "memory_context_original_token_count": original_memory_token_count,
         "memory_context_token_count": truncated_memory_token_count,
         "memory_context_was_truncated": original_memory_token_count > truncated_memory_token_count,
-        "messages": messages,
         "prompt_messages": messages_for_log,
         "is_abstention_problem": item["eval_name"] == "llm_abstention_checker",
     }
+    if include_api_messages:
+        row["messages"] = messages
+    return row
 
 
 def _latest_query_attempt_summary_path(
@@ -768,6 +812,7 @@ def build_prompt_row_with_per_question_memory(
     reader_temperature: float | None,
     reader_top_p: float | None,
     cancel_event: threading.Event | None,
+    include_api_messages: bool = True,
 ) -> dict[str, Any]:
     question_id = item["question_id"]
     total_trajectories = len(haystack_ids)
@@ -816,6 +861,7 @@ def build_prompt_row_with_per_question_memory(
         memory=memory,
         system_prompt=system_prompt,
         memory_context_max_tokens=memory_context_max_tokens,
+        include_api_messages=include_api_messages,
     )
     if supports_nonshared_parallel_prompt_build(memory_config["memory_type"]):
         compact_nonshared_memory_workspace(
@@ -867,9 +913,25 @@ def build_extra_body(args: argparse.Namespace) -> dict[str, Any] | None:
     return extra_body or None
 
 
+def extract_row_logit_bias(row: dict[str, Any]) -> dict[str, float] | None:
+    """Return ActiveCML logit_bias from a prompt row when intrinsic mode supports it."""
+    meta = row.get("memory_post_query_metadata")
+    if (
+        not isinstance(meta, dict)
+        or str(meta.get("intrinsic_mode") or "").strip().lower() not in {"logit", "full"}
+    ):
+        return None
+    inj = meta.get("intrinsic_injection")
+    if isinstance(inj, dict) and isinstance(inj.get("logit_bias"), dict) and inj["logit_bias"]:
+        return {str(k): float(v) for k, v in inj["logit_bias"].items()}
+    return None
+
+
 def build_reader_request(
     args: argparse.Namespace,
     messages: list[dict[str, Any]],
+    *,
+    logit_bias: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     req: dict[str, Any] = {
         "model": args.model,
@@ -888,6 +950,8 @@ def build_reader_request(
         req["top_p"] = args.top_p
     if args.presence_penalty is not None:
         req["presence_penalty"] = args.presence_penalty
+    if logit_bias:
+        req["logit_bias"] = dict(logit_bias)
     extra_body = build_extra_body(args)
     if extra_body is not None:
         req["extra_body"] = extra_body
@@ -903,21 +967,76 @@ def extract_usage_dict(response: Any) -> dict[str, int]:
     }
 
 
+def _is_logit_bias_rejection(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    return status in (400, 422) or "logit_bias" in str(exc).lower()
+
+
+def _is_transient_5xx(exc: Exception) -> bool:
+    return getattr(exc, "status_code", None) in (500, 502, 503, 504)
+
+
+async def _create_chat_completion_with_5xx_retry(
+    client: AsyncOpenAI,
+    req_kwargs: dict[str, Any],
+) -> Any:
+    for attempt in range(4):
+        try:
+            return await client.chat.completions.create(**req_kwargs)
+        except Exception as exc:
+            if (
+                not (req_kwargs.get("logit_bias") and _is_logit_bias_rejection(exc))
+                and _is_transient_5xx(exc)
+                and attempt < 3
+            ):
+                _release_host_memory()
+                await asyncio.sleep(2.0 * (attempt + 1))
+                continue
+            raise
+    raise AssertionError("unreachable")
+
+
 async def call_reader_model_async(
     client: AsyncOpenAI,
     args: argparse.Namespace,
     messages: list[dict[str, Any]],
+    *,
+    logit_bias: dict[str, float] | None = None,
 ) -> tuple[str, dict[str, int]]:
-    response = await client.chat.completions.create(**build_reader_request(args, messages))
+    req_kwargs = build_reader_request(args, messages, logit_bias=logit_bias)
+    try:
+        response = await _create_chat_completion_with_5xx_retry(client, req_kwargs)
+    except Exception as exc:
+        if logit_bias and _is_logit_bias_rejection(exc):
+            req_kwargs.pop("logit_bias", None)
+            response = await _create_chat_completion_with_5xx_retry(client, req_kwargs)
+        else:
+            raise
     text = extract_text_from_response_message(response.choices[0].message)
     require(text != "", "Model returned empty text")
     return text, extract_usage_dict(response)
+
+
+def _rewrite_reader_checkpoint(
+    checkpoint_path: Path,
+    outputs: dict[str, dict[str, Any]],
+) -> None:
+    tmp_path = checkpoint_path.with_suffix(checkpoint_path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as fp:
+        for qid, out in outputs.items():
+            if isinstance(out, dict) and out.get("response_raw"):
+                fp.write(
+                    json.dumps({"question_id": qid, "output": out}, ensure_ascii=True)
+                    + "\n"
+                )
+    tmp_path.replace(checkpoint_path)
 
 
 async def generate_all_reader_outputs(
     args: argparse.Namespace,
     prompt_rows: list[dict[str, Any]],
     *,
+    system_prompt: str | None = None,
     checkpoint_path: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     require(
@@ -940,6 +1059,8 @@ async def generate_all_reader_outputs(
 
     pending_rows = [row for row in prompt_rows if row["question_id"] not in outputs]
     if not pending_rows:
+        if checkpoint_path is not None and checkpoint_path.exists():
+            _rewrite_reader_checkpoint(checkpoint_path, outputs)
         return outputs
 
     client = create_async_client(args.base_url, args.api_key_env, args.api_key_file)
@@ -947,8 +1068,28 @@ async def generate_all_reader_outputs(
 
     async def run_one(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         async with semaphore:
+            if row.get("messages"):
+                msgs = row["messages"]
+            else:
+                resolved_system_prompt = (
+                    system_prompt
+                    if system_prompt is not None
+                    else get_system_prompt(args.domain)
+                )
+                msgs, _ = build_messages(
+                    system_prompt=resolved_system_prompt,
+                    question_text=row["question_text"],
+                    image_path=row.get("question_image"),
+                    memory_context=row["memory_context"],
+                    include_api_messages=True,
+                )
             try:
-                response_raw, usage = await call_reader_model_async(client, args, row["messages"])
+                response_raw, usage = await call_reader_model_async(
+                    client,
+                    args,
+                    msgs,
+                    logit_bias=extract_row_logit_bias(row),
+                )
             except Exception as exc:  # noqa: BLE001
                 print(
                     f"Reader request failed for question_id={row['question_id']}: {exc}. "
@@ -958,6 +1099,8 @@ async def generate_all_reader_outputs(
                 )
                 response_raw = ""
                 usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+            finally:
+                del msgs
         parsed_answer = extract_boxed_answer(response_raw)
         return row["question_id"], {
             "response_raw": response_raw,
@@ -988,6 +1131,8 @@ async def generate_all_reader_outputs(
             ckpt_fp.close()
 
     await client.close()
+    if checkpoint_path is not None:
+        _rewrite_reader_checkpoint(checkpoint_path, outputs)
     return outputs
 
 
@@ -1214,7 +1359,9 @@ def main() -> None:
     # If all questions share the same haystack, build memory once and reuse it for all questions.
     shared_haystack = all_haystacks_shared(question_ids, haystack_mapping)
     shared_memory = None
-    shared_haystack_ids: list[str] | None = None
+    shared_haystack_ids: list[str] | None = (
+        haystack_mapping[question_ids[0]] if shared_haystack else None
+    )
     trajectories: dict[str, dict[str, Any]] | None = None
     memory_config: dict[str, Any] | None = memory_config_template
     prompt_build_cancel_event = threading.Event()
@@ -1222,160 +1369,249 @@ def main() -> None:
         memory_config is not None
         and supports_nonshared_parallel_prompt_build(memory_config["memory_type"])
     )
-    if shared_haystack:
-        shared_haystack_ids = haystack_mapping[question_ids[0]]
-        if args.load_memory_dir is not None:
-            print("All questions share the same haystack, loading shared memory once for all questions.")
-            shared_memory = load_memory(args.load_memory_dir, requested_config=memory_config_template)
-            shared_memory.configure_runtime(
-                query_trace_dir=output_dir / "query_traces",
-                generation_temperature=args.temperature,
-                generation_top_p=args.top_p,
-                cancel_event=prompt_build_cancel_event,
-            )
-        else:
-            print("All questions share the same haystack, building shared memory once for all questions.")
-            require(memory_config is not None, "Missing memory config for shared memory construction")
-            trajectories = load_trajectories(args.trajectories_path)
-            shared_memory = build_memory(
-                inject_runtime_memory_params(
-                    memory_config,
-                    workspace_dir=memory_workspace_root / "shared",
-                    trajectories_path=args.trajectories_path,
-                    reader_temperature=args.temperature,
-                    reader_top_p=args.top_p,
-                    query_trace_dir=output_dir / "query_traces",
-                )
-            )
-            shared_memory.configure_runtime(
-                query_trace_dir=output_dir / "query_traces",
-                generation_temperature=args.temperature,
-                generation_top_p=args.top_p,
-                cancel_event=prompt_build_cancel_event,
-            )
-            for traj_id in tqdm(shared_haystack_ids, desc="Building memory", unit="traj"):
-                require(traj_id in trajectories, f"Missing trajectory id in trajectories data: {traj_id}")
-                shared_memory.insert(trajectories[traj_id])
-            if args.save_memory:
-                save_memory(shared_memory, memory_state_dir)
-        if args.skip_evaluation:
-            print(f"Saved shared memory to {memory_state_dir} and skipping evaluation.")
-            return
-    else:
-        if args.prompt_build_max_workers > 1:
-            require(
-                supports_nonshared_parallel,
-                (
-                    "--prompt-build-max-workers > 1 with non-shared haystacks is only "
-                    "supported for rag, agentrunbook_r, codex, agentrunbook_c, and agentrunbook_c_v2"
-                ),
-            )
-        require(not args.save_memory, "--save-memory is only supported when all questions share the same ordered haystack")
-        require(not args.skip_evaluation, "--skip-evaluation is only supported when all questions share the same ordered haystack")
-        require(args.load_memory_dir is None, "--load-memory-dir is only supported when all questions share the same ordered haystack")
-        print("Questions have different haystacks, building memory separately for each question.")
-        trajectories = load_trajectories(args.trajectories_path)
-        require(memory_config is not None, "Missing memory config for per-question memory construction")
 
+    prompt_rows_path = output_dir / "prompt_rows.jsonl"
+    prompt_summary_path = output_dir / "prompt_build_summary.json"
     prompt_rows: list[dict[str, Any]] = []
     system_prompt = get_system_prompt(args.domain)
+    resumed_prompt_rows = False
+    if (
+        args.resume
+        and not args.skip_evaluation
+        and prompt_rows_path.exists()
+        and prompt_summary_path.exists()
+    ):
+        try:
+            summary = json.loads(prompt_summary_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            summary = None
+        if isinstance(summary, dict) and summary.get("question_ids") == question_ids:
+            loaded_rows: list[dict[str, Any]] = []
+            try:
+                with prompt_rows_path.open("r", encoding="utf-8") as fp:
+                    for line in fp:
+                        if not line.strip():
+                            continue
+                        row = json.loads(line)
+                        row.pop("messages", None)
+                        loaded_rows.append(row)
+            except json.JSONDecodeError:
+                loaded_rows = []
+            if (
+                len(loaded_rows) == len(question_ids)
+                and [r.get("question_id") for r in loaded_rows] == question_ids
+            ):
+                prompt_rows = loaded_rows
+                resumed_prompt_rows = True
+                print(
+                    f"Resuming {len(prompt_rows)} pre-built prompt rows from {prompt_rows_path}",
+                    flush=True,
+                )
 
-    # pass 1: build prompts for all questions
-    with prompt_build_interrupt_context(prompt_build_cancel_event):
-        if shared_memory is not None and args.prompt_build_max_workers > 1:
-            print(
-                "Building prompts in parallel across shared memory with "
-                f"{args.prompt_build_max_workers} workers."
-            )
-            with ThreadPoolExecutor(max_workers=args.prompt_build_max_workers) as executor:
-                try:
-                    future_to_item = {
-                        executor.submit(
-                            build_prompt_row,
-                            item,
-                            haystack_ids=haystack_mapping[item["question_id"]],
-                            memory=shared_memory,
-                            system_prompt=system_prompt,
-                            memory_context_max_tokens=args.memory_context_max_tokens,
-                        ): item
-                        for item in prepared_questions
-                    }
-                    for future in tqdm(as_completed(future_to_item), total=len(future_to_item), desc="Building prompts", unit="q"):
-                        item = future_to_item[future]
-                        try:
-                            prompt_rows.append(future.result())
-                        except KeyboardInterrupt:
-                            prompt_build_cancel_event.set()
-                            raise
-                        except Exception as exc:
-                            raise RuntimeError(
-                                f"Prompt building failed for question {item['question_id']}"
-                            ) from exc
-                except KeyboardInterrupt:
-                    prompt_build_cancel_event.set()
-                    raise
-            prompt_rows.sort(key=lambda row: row["stream_index"])
-        elif (
-            shared_memory is None
-            and args.prompt_build_max_workers > 1
-            and supports_nonshared_parallel
-        ):
-            require(memory_config is not None, "Missing memory config for per-question memory construction")
-            require(trajectories is not None, "Missing trajectories for per-question memory construction")
-            print(
-                "Building prompts in parallel across non-shared per-question memory with "
-                f"{args.prompt_build_max_workers} workers."
-            )
-            query_trace_dir = output_dir / "query_traces"
-            with ThreadPoolExecutor(max_workers=args.prompt_build_max_workers) as executor:
-                try:
-                    future_to_item = {
-                        executor.submit(
-                            build_prompt_row_with_per_question_memory,
-                            item,
-                            haystack_ids=haystack_mapping[item["question_id"]],
-                            memory_config=memory_config,
-                            trajectories=trajectories,
-                            trajectories_path=args.trajectories_path,
-                            workspace_dir=memory_workspace_root / item["query_invocation_id"],
-                            query_trace_dir=query_trace_dir,
-                            system_prompt=system_prompt,
-                            memory_context_max_tokens=args.memory_context_max_tokens,
-                            reader_temperature=args.temperature,
-                            reader_top_p=args.top_p,
-                            cancel_event=prompt_build_cancel_event,
-                        ): item
-                        for item in prepared_questions
-                    }
-                    for future in tqdm(
-                        as_completed(future_to_item),
-                        total=len(future_to_item),
-                        desc="Building prompts",
-                        unit="q",
-                    ):
-                        item = future_to_item[future]
-                        try:
-                            prompt_rows.append(future.result())
-                        except KeyboardInterrupt:
-                            prompt_build_cancel_event.set()
-                            raise
-                        except Exception as exc:
-                            raise RuntimeError(
-                                f"Prompt building failed for question {item['question_id']}"
-                            ) from exc
-                except KeyboardInterrupt:
-                    prompt_build_cancel_event.set()
-                    raise
-            prompt_rows.sort(key=lambda row: row["stream_index"])
+    if not resumed_prompt_rows:
+        if shared_haystack:
+            if args.load_memory_dir is not None:
+                print("All questions share the same haystack, loading shared memory once for all questions.")
+                shared_memory = load_memory(args.load_memory_dir, requested_config=memory_config_template)
+                shared_memory.configure_runtime(
+                    query_trace_dir=output_dir / "query_traces",
+                    generation_temperature=args.temperature,
+                    generation_top_p=args.top_p,
+                    cancel_event=prompt_build_cancel_event,
+                )
+            else:
+                print("All questions share the same haystack, building shared memory once for all questions.")
+                require(memory_config is not None, "Missing memory config for shared memory construction")
+                trajectories = load_trajectories(
+                    args.trajectories_path,
+                    only_ids=set(shared_haystack_ids) if shared_haystack_ids is not None else None,
+                )
+                shared_memory = build_memory(
+                    inject_runtime_memory_params(
+                        memory_config,
+                        workspace_dir=memory_workspace_root / "shared",
+                        trajectories_path=args.trajectories_path,
+                        reader_temperature=args.temperature,
+                        reader_top_p=args.top_p,
+                        query_trace_dir=output_dir / "query_traces",
+                    )
+                )
+                shared_memory.configure_runtime(
+                    query_trace_dir=output_dir / "query_traces",
+                    generation_temperature=args.temperature,
+                    generation_top_p=args.top_p,
+                    cancel_event=prompt_build_cancel_event,
+                )
+                for traj_id in tqdm(shared_haystack_ids, desc="Building memory", unit="traj"):
+                    require(traj_id in trajectories, f"Missing trajectory id in trajectories data: {traj_id}")
+                    shared_memory.insert(trajectories[traj_id])
+                trajectories = None
+                _release_host_memory()
+                if args.save_memory:
+                    save_memory(shared_memory, memory_state_dir)
+            if args.skip_evaluation:
+                print(f"Saved shared memory to {memory_state_dir} and skipping evaluation.")
+                return
         else:
-            for item in tqdm(prepared_questions, desc="Building prompts", unit="q"):
-                qid = item["question_id"]
-                haystack_ids = haystack_mapping[qid]
-                if shared_memory is None:
-                    require(memory_config is not None, "Missing memory config for per-question memory construction")
-                    require(trajectories is not None, "Missing trajectories for per-question memory construction")
-                    prompt_rows.append(
-                        build_prompt_row_with_per_question_memory(
+            if args.prompt_build_max_workers > 1:
+                require(
+                    supports_nonshared_parallel,
+                    (
+                        "--prompt-build-max-workers > 1 with non-shared haystacks is only "
+                        "supported for rag, agentrunbook_r, codex, agentrunbook_c, and agentrunbook_c_v2"
+                    ),
+                )
+            require(not args.save_memory, "--save-memory is only supported when all questions share the same ordered haystack")
+            require(not args.skip_evaluation, "--skip-evaluation is only supported when all questions share the same ordered haystack")
+            require(args.load_memory_dir is None, "--load-memory-dir is only supported when all questions share the same ordered haystack")
+            print("Questions have different haystacks, building memory separately for each question.")
+            trajectories = load_trajectories(
+                args.trajectories_path,
+                only_ids={tid for qid in question_ids for tid in haystack_mapping[qid]},
+            )
+            require(memory_config is not None, "Missing memory config for per-question memory construction")
+
+        prompt_ckpt_path = output_dir / "prompt_rows.checkpoint.jsonl"
+        resumed_by_qid: dict[str, dict[str, Any]] = {}
+        question_id_set = set(question_ids)
+        if args.resume and prompt_ckpt_path.exists():
+            with prompt_ckpt_path.open("r", encoding="utf-8") as fp:
+                for line in fp:
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    qid = row.get("question_id")
+                    if isinstance(qid, str) and qid in question_id_set:
+                        row.pop("messages", None)
+                        resumed_by_qid[qid] = row
+        pending_questions = [
+            item for item in prepared_questions if item["question_id"] not in resumed_by_qid
+        ]
+        if resumed_by_qid:
+            print(
+                f"Resuming {len(resumed_by_qid)}/{len(prepared_questions)} prompt rows from {prompt_ckpt_path}",
+                flush=True,
+            )
+
+        rows_by_qid: dict[str, dict[str, Any]] = dict(resumed_by_qid)
+        built_count = 0
+        ckpt_mode = "a" if args.resume else "w"
+
+        # pass 1: build prompts for all questions
+        with (
+            prompt_build_interrupt_context(prompt_build_cancel_event),
+            prompt_ckpt_path.open(ckpt_mode, encoding="utf-8") as prompt_ckpt_fp,
+        ):
+            def record_built_row(built_row: dict[str, Any]) -> None:
+                nonlocal built_count
+                built_row.pop("messages", None)
+                rows_by_qid[built_row["question_id"]] = built_row
+                prompt_ckpt_fp.write(json.dumps(built_row, ensure_ascii=True) + "\n")
+                prompt_ckpt_fp.flush()
+                built_count += 1
+                if built_count % 15 == 0:
+                    _release_host_memory()
+
+            if not pending_questions:
+                pass
+            elif shared_memory is not None and args.prompt_build_max_workers > 1:
+                print(
+                    "Building prompts in parallel across shared memory with "
+                    f"{args.prompt_build_max_workers} workers."
+                )
+                with ThreadPoolExecutor(max_workers=args.prompt_build_max_workers) as executor:
+                    try:
+                        future_to_item = {
+                            executor.submit(
+                                build_prompt_row,
+                                item,
+                                haystack_ids=haystack_mapping[item["question_id"]],
+                                memory=shared_memory,
+                                system_prompt=system_prompt,
+                                memory_context_max_tokens=args.memory_context_max_tokens,
+                                include_api_messages=False,
+                            ): item
+                            for item in pending_questions
+                        }
+                        for future in tqdm(as_completed(future_to_item), total=len(future_to_item), desc="Building prompts", unit="q"):
+                            item = future_to_item[future]
+                            try:
+                                record_built_row(future.result())
+                            except KeyboardInterrupt:
+                                prompt_build_cancel_event.set()
+                                raise
+                            except Exception as exc:
+                                raise RuntimeError(
+                                    f"Prompt building failed for question {item['question_id']}"
+                                ) from exc
+                    except KeyboardInterrupt:
+                        prompt_build_cancel_event.set()
+                        raise
+            elif (
+                shared_memory is None
+                and args.prompt_build_max_workers > 1
+                and supports_nonshared_parallel
+            ):
+                require(memory_config is not None, "Missing memory config for per-question memory construction")
+                require(trajectories is not None, "Missing trajectories for per-question memory construction")
+                print(
+                    "Building prompts in parallel across non-shared per-question memory with "
+                    f"{args.prompt_build_max_workers} workers."
+                )
+                query_trace_dir = output_dir / "query_traces"
+                with ThreadPoolExecutor(max_workers=args.prompt_build_max_workers) as executor:
+                    try:
+                        future_to_item = {
+                            executor.submit(
+                                build_prompt_row_with_per_question_memory,
+                                item,
+                                haystack_ids=haystack_mapping[item["question_id"]],
+                                memory_config=memory_config,
+                                trajectories=trajectories,
+                                trajectories_path=args.trajectories_path,
+                                workspace_dir=memory_workspace_root / item["query_invocation_id"],
+                                query_trace_dir=query_trace_dir,
+                                system_prompt=system_prompt,
+                                memory_context_max_tokens=args.memory_context_max_tokens,
+                                reader_temperature=args.temperature,
+                                reader_top_p=args.top_p,
+                                cancel_event=prompt_build_cancel_event,
+                                include_api_messages=False,
+                            ): item
+                            for item in pending_questions
+                        }
+                        for future in tqdm(
+                            as_completed(future_to_item),
+                            total=len(future_to_item),
+                            desc="Building prompts",
+                            unit="q",
+                        ):
+                            item = future_to_item[future]
+                            try:
+                                record_built_row(future.result())
+                            except KeyboardInterrupt:
+                                prompt_build_cancel_event.set()
+                                raise
+                            except Exception as exc:
+                                raise RuntimeError(
+                                    f"Prompt building failed for question {item['question_id']}"
+                                ) from exc
+                    except KeyboardInterrupt:
+                        prompt_build_cancel_event.set()
+                        raise
+            else:
+                for item in tqdm(pending_questions, desc="Building prompts", unit="q"):
+                    qid = item["question_id"]
+                    haystack_ids = haystack_mapping[qid]
+                    if shared_memory is None:
+                        require(memory_config is not None, "Missing memory config for per-question memory construction")
+                        require(trajectories is not None, "Missing trajectories for per-question memory construction")
+                        built_row = build_prompt_row_with_per_question_memory(
                             item,
                             haystack_ids=haystack_ids,
                             memory_config=memory_config,
@@ -1388,46 +1624,79 @@ def main() -> None:
                             reader_temperature=args.temperature,
                             reader_top_p=args.top_p,
                             cancel_event=prompt_build_cancel_event,
+                            include_api_messages=False,
                         )
-                    )
-                else:
-                    memory = shared_memory
-
-                if shared_memory is not None:
-                    prompt_rows.append(
-                        build_prompt_row(
+                    else:
+                        built_row = build_prompt_row(
                             item,
                             haystack_ids=haystack_ids,
-                            memory=memory,
+                            memory=shared_memory,
                             system_prompt=system_prompt,
                             memory_context_max_tokens=args.memory_context_max_tokens,
+                            include_api_messages=False,
                         )
-                    )
+                    record_built_row(built_row)
+
+        prompt_rows = [rows_by_qid[item["question_id"]] for item in prepared_questions]
+        prompt_rows.sort(key=lambda row: row["stream_index"])
+
+        with prompt_rows_path.open("w", encoding="utf-8") as fp:
+            for row in prompt_rows:
+                fp.write(json.dumps(row, ensure_ascii=True) + "\n")
+        save_json(
+            prompt_summary_path,
+            {
+                "completed_at_utc": utc_now_iso(),
+                "prompt_row_count": len(prompt_rows),
+                "question_ids": [row["question_id"] for row in prompt_rows],
+                "original_question_ids": original_question_ids,
+                "shuffle_questions_seed": args.shuffle_questions_seed,
+            },
+        )
+        if prompt_ckpt_path.exists():
+            prompt_ckpt_path.unlink()
+        for row in prompt_rows:
+            row.pop("messages", None)
+        shared_memory = None
+        trajectories = None
+        MEMORY_CONTEXT_PROCESSOR_LOCAL.__dict__.clear()
+    _release_host_memory()
 
     # pass 2: get outputs for all prompts
-    with (output_dir / "prompt_rows.jsonl").open("w", encoding="utf-8") as fp:
-        for row in prompt_rows:
-            fp.write(json.dumps(row, ensure_ascii=True) + "\n")
-    save_json(
-        output_dir / "prompt_build_summary.json",
-        {
-            "completed_at_utc": utc_now_iso(),
-            "prompt_row_count": len(prompt_rows),
-            "question_ids": [row["question_id"] for row in prompt_rows],
-            "original_question_ids": original_question_ids,
-            "shuffle_questions_seed": args.shuffle_questions_seed,
-        },
-    )
-
     outputs_by_question_id = asyncio.run(
         generate_all_reader_outputs(
             args,
             prompt_rows,
+            system_prompt=system_prompt,
             checkpoint_path=output_dir / "reader_outputs.checkpoint.jsonl",
         )
     )
+    _release_host_memory()
 
     per_question_path = output_dir / "per_question.jsonl"
+    existing_scored: dict[str, dict[str, Any]] = {}
+    if args.resume and per_question_path.exists():
+        for line in per_question_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                existing_rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(existing_rec, dict):
+                continue
+            qid = existing_rec.get("question_id")
+            if not isinstance(qid, str):
+                continue
+            existing_resp = existing_rec.get("response_raw")
+            current_resp = outputs_by_question_id.get(qid, {}).get("response_raw")
+            if (
+                existing_resp
+                and existing_resp == current_resp
+                and "score_bool" in existing_rec
+            ):
+                existing_scored[qid] = existing_rec
+
     records: list[dict[str, Any]] = []
     total_prompt_tokens = 0
     total_completion_tokens = 0
@@ -1441,7 +1710,8 @@ def main() -> None:
     memory_post_query_durations: list[float] = []
 
     # pass 3: score outputs sequentially
-    with per_question_path.open("w", encoding="utf-8") as fp:
+    tmp_per_question_path = per_question_path.with_suffix(".jsonl.tmp")
+    with tmp_per_question_path.open("w", encoding="utf-8") as fp:
         for row in tqdm(prompt_rows, desc="Scoring", unit="q"):
             qid = row["question_id"]
             output = outputs_by_question_id[qid]
@@ -1452,7 +1722,10 @@ def main() -> None:
                 "is_unknown": output["is_unknown"],
                 "usage": output["usage"],
             }
-            score_bool, _, _ = score_prediction(row, eval_config)
+            if qid in existing_scored:
+                score_bool = bool(existing_scored[qid]["score_bool"])
+            else:
+                score_bool, _, _ = score_prediction(row, eval_config)
 
             record = {
                 "index": row["index"],
@@ -1494,6 +1767,7 @@ def main() -> None:
             memory_query_durations.append(float(row["memory_query_duration_seconds"]))
             memory_post_query_durations.append(float(row["memory_post_query_duration_seconds"]))
             truncated_sequence_count += int(row["memory_context_was_truncated"])
+    tmp_per_question_path.replace(per_question_path)
 
     aggregated = aggregate_metrics(records)
     aggregated["tokens"] = {

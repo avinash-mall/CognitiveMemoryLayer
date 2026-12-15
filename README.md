@@ -256,22 +256,25 @@ See [docs/usage.md](./docs/usage.md) for the complete REST endpoint reference, `
 ## Evaluation
 
 > [!TIP]
-> Latest **`CML v3.2`** (`qwen4-35b-a3b`, `$0.00` local API cost, `0` errors) achieves **`72.16%` Overall** (`75.60%` Factual / `55.00%` Cognitive `goal`) on **LoCoMo-Plus (`2,387` samples)** and **`61.86%` Full-Set** (**`58.26` LAFS [`+2.50` Pareto Gain]** @ `12.10s`) on **LongMemEval-V2 (`451` Qs)**.
+> Latest **`CML v3.4` ActiveCML** (`--intrinsic-mode full`, `qwen4-35b-a3b` + `deepseek/deepseek-v4-pro-0813` cloud judge, `0` errors) achieves **`62.53%` Full-Set** (`62.75%` 100%-local `` `$0.00` ``; **`56.60`–`56.65` LAFS**) on **LongMemEval-V2 (`451` Qs)** and **`66.15%` Overall** (`69.28%` Factual / **`50.62%` Cognitive**, **`98.75%` constraint surface rate**) on **LoCoMo-Plus (`2,387` samples)** — complementing **`CML v3.2`** (`72.16%` local LoCoMo-Plus / `61.86%` `58.26` LAFS @ `12.10s` LongMemEval-V2).
 
-### Flagship Scorecard (`v3.2`)
+### Flagship Scorecard (`v3.2`–`v3.4`)
 
 | Benchmark | Configuration | Headline Score | Standout Highlights | Artifact |
 | :--- | :--- | :---: | :--- | :--- |
-| **LoCoMo-Plus** (`2,387` samples) | **CML v3.2 Whole-Brain** (`qwen4-35b-a3b`, `$0.00`) | **`72.16%`** Overall (**`75.60%` Factual**) | **`79.43%` Single-hop**, **`55.32%` Multi-hop**, **`91.26%` Adversarial**, **`55.00%` Cognitive `goal`** | [Summary JSON](evaluation/results/locomo_plus/locomo_plus_2026-12-05_cml_v3_2_qwen4_35b_a3b_wholebrain_full_2387_summary.json) |
-| **LongMemEval-V2** (`451` Qs) | **CML v3.2 Neuro-Faithful** (`qwen4-35b-a3b`, `$0.00`) | **`61.86%`** Full (`60.68%` Non-Abst, **`64.84%` Abst**) | **`58.26` LAFS [`+2.50` Pareto Gain]**, **`76.42%` Workflow**, **`65.52%` Gotchas** @ `12.10s` | [Summary JSON](evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-05_cml_qwen435ba3b_small_full_451_v32_neuro_summary.json) |
+| **LongMemEval-V2** (`451` Qs) | **CML v3.4 ActiveCML (`full`)** (`qwen4-35b-a3b` + `deepseek/deepseek-v4-pro-0813`) | **`62.53%`** Full (**`62.75%`** 100%-Local `` `$0.00` ``) | **`56.60`–`56.65` LAFS**, **`62.99%` Dynamic**, **`67.08%`–`67.92%` Web**, **`68.97%` Gotchas**, **`12.55s` Ent. avg** | [Cloud Judge](evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-15_cml_qwen435ba3b_small_full_451_v34_active_dsv4pro_summary.json) · [Local `` `$0.00` ``](evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-15_cml_qwen435ba3b_small_full_451_v34_active_summary.json) |
+| **LoCoMo-Plus** (`2,387` samples) | **CML v3.4 ActiveCML (`full`)** (`qwen4-35b-a3b` + `deepseek/deepseek-v4-pro-0813`) | **`66.15%`** Overall (`69.28%` Factual) | **`50.62%` Cognitive** (`66.34%` causal, **`98.75%` surfaced**), **`89.01%` Adversarial**, **`18.66pp` Gap** | [Summary JSON](evaluation/results/locomo_plus/locomo_plus_2026-12-15_cml_v3_4_active_qwen4_35b_a3b_dsv4pro_full_2387_summary.json) |
+| **LoCoMo-Plus** (`2,387` samples) | **CML v3.2 Whole-Brain** (`qwen4-35b-a3b`, `` `$0.00` ``) | **`72.16%`** Overall (**`75.60%` Factual**) | **`79.43%` Single-hop**, **`55.32%` Multi-hop**, **`91.26%` Adversarial**, **`55.00%` Cognitive `goal`** | [Summary JSON](evaluation/results/locomo_plus/locomo_plus_2026-12-05_cml_v3_2_qwen4_35b_a3b_wholebrain_full_2387_summary.json) |
+| **LongMemEval-V2** (`451` Qs) | **CML v3.2 Neuro-Faithful** (`qwen4-35b-a3b`, `` `$0.00` ``) | **`61.86%`** Full (`60.68%` Non-Abst, **`64.84%` Abst**) | **`58.26` LAFS [`+2.50` Pareto Gain]**, **`76.42%` Workflow**, **`65.52%` Gotchas** @ `12.10s` | [Summary JSON](evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-05_cml_qwen435ba3b_small_full_451_v32_neuro_summary.json) |
 | **Retrieval Speed** (`v3.2`) | Server / Embedded (`50,896`-row corpus) | **`211ms` median `fast_mode=True`** | `0.025ms` L1 LRU, **`27.4ms`** 50k-row `pgvector` HNSW `iterative_scan`, `>300 turns/s` `write_batch` | [Benchmarks](docs/evaluations.md#retrieval-latency--throughput-benchmarks-v32) |
 | **ActiveCML A/B/C** (`v3.2`) | Multi-Model 4-Depth + `qwen4-35b-a3b` APC | **`+25.0pp` LoCoMo-Plus (`2.0x`)** | **`6.0x` Cognitive** (`8.3% -> 50.0%`), **`33.7–39.4%` GPU KV hit**, **`22.6x` TTFT**, **`-82.1%` prompt toks** | [Summary JSON](evaluation/results/active_cml/active_cml_2026-12-06_multimodel_ab_summary.json) |
 | **Subconscious `<think>` Steering** (`v3.4`) | `qwen4-35b-a3b` + White-Box `Qwen2.5-0.5B` | **`5 / 5` (`100%`)** vs `40%` static | **`3.4–3.6x` faster** 2-hop `<think>`, `0.33–1.16ms` probe, `100%` sham rejection, `Recall@5=1.00`, `KL=1.46` | [Full Report](evaluation/EVALUATION_REPORT.md#part-iv-continuous-subconscious-associative-recall-ab-benchmark-v340-2026-12-12) · [JSON](evaluation/results/active_cml/v34_subconscious_qwen4_steering_2026-12-12_ab.json) |
 
-### Table 1 — LoCoMo-Plus (`2,387` Samples): `CML v3.2` vs. External Systems
+### Table 1 — LoCoMo-Plus (`2,387` Samples): `CML v3.4` / `v3.2` vs. External Systems
 
 | System / Method | Backbone / Mode | Single-hop (`841`) | Multi-hop (`282`) | Temporal (`321`) | Common-sense (`96`) | Adversarial (`446`) | **Factual Avg (`1,986`)** | **Cognitive (`401`)** | **Overall (`2,387`)** | **Gap** ↓ |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **CML v3.4 ActiveCML (`full`)** | `qwen4-35b-a3b` + `deepseek-v4-pro-0813` | `72.06%` | `44.86%` | `63.55%` | `44.27%` | `89.01%` | `69.28%` | `50.62%` | `66.15%` | `18.66` |
 | **CML v3.2 Whole-Brain (`$0.00`)** | `qwen4-35b-a3b` (`NVFP4`) | `79.43%` | **`55.32%`** | `68.54%` | `52.60%` | **`91.26%`** | **`75.60%`** | **`55.11%`** | **`72.16%`** | `20.49` |
 | **A-Mem** | `gpt-4o` | `76.90%` | **`55.60%`** | `49.30%` | `68.10%` | `35.20%` | `59.64%` | `42.44%` | — | `17.20` |
 | **SeCom** | `gpt-4o` | `77.60%` | `50.90%` | `42.30%` | `71.40%` | `31.80%` | `57.53%` | `42.63%` | — | **`14.90`** |
@@ -282,11 +285,13 @@ See [docs/usage.md](./docs/usage.md) for the complete REST endpoint reference, `
 | **GPT-4o** | Full Context | `78.13%` | `52.30%` | `45.79%` | `69.79%` | `48.99%` | `62.99%` | `41.94%` | — | `21.05` |
 | **GPT-4.1** | Full Context | **`80.30%`** | `53.90%` | `58.88%` | **`72.92%`** | `37.30%` | `62.21%` | `43.58%` | — | `18.63` |
 
-### Table 2 — LongMemEval-V2 (`451` Questions): `CML v3.2` vs. External Systems
+### Table 2 — LongMemEval-V2 (`451` Questions): `CML v3.4` / `v3.2` vs. External Systems
 
 | System / Method | Family | Reader / Judge | Static (`189`) | Dynamic (`127`) | Workflow (`106`) | Gotchas (`29`) | **Overall (`451`)** | Latency | API Cost |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **CML v3.2 Neuro-Faithful** | Neuro Memory | `qwen4-35b-a3b` (`32k` ctx) | `56.61%` | `56.69%` | **`76.42%`** | **`65.52%`** | **`61.86%`** (**`58.26` LAFS**) | `12.10s` | **`$0.00`** |
+| **CML v3.4 ActiveCML (`full`, Cloud Judge)** | ActiveCML (`KV + Logit`) | `qwen4-35b-a3b` + `deepseek-v4-pro-0813` | `59.79%` | **`62.99%`** | `66.04%` | `65.52%` | **`62.53%`** (**`56.60` LAFS**) | `35.10s` *(12.55s Ent.)* | Cloud Judge |
+| **CML v3.4 ActiveCML (`full`, 100% Local)** | ActiveCML (`KV + Logit`) | `qwen4-35b-a3b` + `qwen4-35b-a3b` | **`60.32%`** | `62.20%` | `66.04%` | **`68.97%`** | **`62.75%`** (**`56.65` LAFS**) | `35.10s` *(12.55s Ent.)* | **`$0.00`** |
+| **CML v3.2 Neuro-Faithful** | Neuro Memory | `qwen4-35b-a3b` (`32k` ctx) | `56.61%` | `56.69%` | **`76.42%`** | `65.52%` | `61.86%` (**`58.26` LAFS**) | **`12.10s`** | **`$0.00`** |
 | **AgentRunbook-R** *(Multi-Turn 3-Pool)* | Active RAG | `Qwen3.5-9B` + `Qwen3-Embed-8B` + `gpt-5.2` | `66.10%` | `58.30%` | `52.80%` | `31.00%` | `58.60%` | `26.90s` | Cloud |
 | **Perpetual Recall V3** *(Equinox Labs)* | Hybrid Retrieval | `Qwen3.5-9B` + `gpt-5.2` | `58.20%` | `46.46%` | `56.60%` | `37.93%` | `53.22%` | `1.96s` | Cloud |
 | **RAG: `query -> slice + notes`** | RAG Baseline | `Qwen3.5-9B` + `Qwen3-Embed-8B` + `gpt-5.2` | `52.40%` | `49.60%` | `52.80%` | `41.40%` | `51.00%` | `0.20s` | Cloud |

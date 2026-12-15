@@ -63,6 +63,7 @@ Evaluated across **all `2,387` samples (`0` errors)** — `1,986` LoCoMo factual
 
 | System / Version | Backbone / Judge | Single-hop (`841`) | Multi-hop (`282`) | Temporal (`321`) | Common-sense (`96`) | Adversarial (`446`) | **Factual Avg (`1,986`)** | **Cognitive (`401`)** | **Overall (`2,387`)** | **Gap** ↓ | API Cost | Artifact |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **CML v3.4 ActiveCML (`full`)** (`2026-12-15`) | `qwen4-35b-a3b` + `deepseek/deepseek-v4-pro-0813` | `72.06%` | `44.86%` | `63.55%` | `44.27%` | `89.01%` | `69.28%` | `50.62%` | `66.15%` | `18.66` | Cloud Judge | [Summary JSON](../evaluation/results/locomo_plus/locomo_plus_2026-12-15_cml_v3_4_active_qwen4_35b_a3b_dsv4pro_full_2387_summary.json) |
 | **CML v3.2 Whole-Brain** (`2026-12-05`) | `qwen4-35b-a3b` (`NVFP4`, local) | **`79.43%`** | **`55.32%`** | `68.54%` | `52.60%` | `91.26%` | **`75.60%`** | `55.11%` | **`72.16%`** | `20.49` | **`$0.00`** | [Summary JSON](../evaluation/results/locomo_plus/locomo_plus_2026-12-05_cml_v3_2_qwen4_35b_a3b_wholebrain_full_2387_summary.json) |
 | **CML v3.1 Whole-Brain** (`2026-12-03`) | `qwen3.8-27b` (`NVFP4`, local) | `74.61%` | `51.06%` | **`70.72%`** | `51.56%` | **`91.93%`** | `73.41%` | **`59.10%`** | `71.01%` | **`14.31`** | **`$0.00`** | [Summary JSON](../evaluation/results/locomo_plus/locomo_plus_2026-12-03_cml_v3_1_qwen38_wholebrain_full_2387_summary.json) |
 | **CML v3.1 Official Table 1** (`2026-11-27`) | `openai/gpt-4o` + `gemini-2.5-flash` | `71.70%` | `47.87%` | `60.59%` | `50.52%` | `91.70%` | `69.99%` | `50.12%` | `66.65%` | `19.87` | `$8.41` | [Summary JSON](../evaluation/results/locomo_plus/locomo_plus_2026-11-27_cml_v3_1_gpt4o_gemini25flash_full_2387_summary.json) |
@@ -85,15 +86,15 @@ Evaluated across **all `2,387` samples (`0` errors)** — `1,986` LoCoMo factual
 
 ## LoCoMo-Plus 4-Axis Implicit Cognitive Breakdown (`401` Samples)
 
-Comparison across the 4 implicit cognitive constraint axes (`Causal`, `State`, `Value`, `Goal`) comparing `v3.1` (`qwen3.8-27b`) and `v3.2` (`qwen4-35b-a3b` + `BA10` Prospective Goal/Value Indexing):
+Comparison across the 4 implicit cognitive constraint axes (`Causal`, `State`, `Value`, `Goal`) comparing `v3.4` ActiveCML (`qwen4-35b-a3b` + `deepseek/deepseek-v4-pro-0813` judge), `v3.1` (`qwen3.8-27b`), and `v3.2` (`qwen4-35b-a3b` + `BA10` Prospective Goal/Value Indexing):
 
-| Cognitive Axis (`401`) | `v3.1` (`qwen3.8-27b`) | `v3.2` (`qwen4-35b-a3b` + `BA10`) | Constraint Surfaced (`27B` / `35B`) | Key CML Mechanism Driving Performance |
-| :--- | :---: | :---: | :---: | :--- |
-| **`Causal`** (`101` — past mishaps, injuries, scares) | **`72.28%`** | `69.31%` | `97.03%` / `95.05%` | Grounded Proustian Cue Pointers + 4-angle Cognitive HyDE |
-| **`State`** (`100` — active conditions, diagnoses, limits) | **`65.00%`** | `51.00%` | `98.00%` / `97.00%` | `MemoryType.STATE_TRANSITION` + Redis Executive Working Memory |
-| **`Value`** (`100` — core principles, boundaries, ethics) | **`53.00%`** | `45.00%` (`40.0%` EvRecall) | **`100.00%`** / `96.00%` | Conway Tier-3 DMN Self-Profiles + zero-decay `[Value]` invariants |
-| **`Goal`** (`100` — long-horizon plans, commitments) | `46.00%` | **`55.00%`** (`+9.00pp`, `44.0%` EvRecall) | `98.00%` / `94.00%` | `BA10` Prospective Goal/Value Indexing + `AssociativeResidualAdapter` |
-| **Total `Cognitive` (`401`)** | **`59.10%`** | `55.11%` | **`98.25%`** / `95.51%` | **`0 / 688`** `WriteGate` gold-cue drops across `213,936` ingested turns |
+| Cognitive Axis (`401`) | `v3.4` ActiveCML (`qwen4-35b-a3b` + `dsv4-pro`) | `v3.1` (`qwen3.8-27b`) | `v3.2` (`qwen4-35b-a3b` + `BA10`) | Constraint Surfaced (`v3.4` / `27B` / `35B`) | Key CML Mechanism Driving Performance |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`Causal`** (`101` — past mishaps, injuries, scares) | `66.34%` (`53.47%` EvRecall) | **`72.28%`** | `69.31%` | **`99.01%`** / `97.03%` / `95.05%` | Grounded Proustian Cue Pointers + 4-angle Cognitive HyDE |
+| **`State`** (`100` — active conditions, diagnoses, limits) | `45.00%` (`29.00%` EvRecall) | **`65.00%`** | `51.00%` | **`99.00%`** / `98.00%` / `97.00%` | `MemoryType.STATE_TRANSITION` + Redis Executive Working Memory |
+| **`Value`** (`100` — core principles, boundaries, ethics) | `52.00%` (`43.00%` EvRecall) | **`53.00%`** | `45.00%` (`40.0%` EvRecall) | **`100.00%`** / **`100.00%`** / `96.00%` | Conway Tier-3 DMN Self-Profiles + zero-decay `[Value]` invariants |
+| **`Goal`** (`100` — long-horizon plans, commitments) | `39.00%` (`34.00%` EvRecall) | `46.00%` | **`55.00%`** (`+9.00pp`, `44.0%` EvRecall) | `97.00%` / `98.00%` / `94.00%` | `BA10` Prospective Goal/Value Indexing + `AssociativeResidualAdapter` |
+| **Total `Cognitive` (`401`)** | `50.62%` (`39.90%` EvRecall) | **`59.10%`** | `55.11%` | **`98.75%`** / `98.25%` / `95.51%` | **`0 / 508`** (`v3.4`) & **`0 / 688`** (`v3.2`) `WriteGate` gold-cue drops |
 
 ---
 
@@ -105,7 +106,9 @@ Evaluated across **all `451` questions (`0` errors)** of **LongMemEval-V2** (`LM
 
 | System / Version | Family | Reader / Judge | Static (`189`) | Dynamic (`127`) | Workflow (`106`) | Gotchas (`29`) | **Overall (`451`)** | Latency | API Cost | Artifact |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **CML v3.2 Neuro-Faithful** (`2026-12-05`) | Neuro Memory | `qwen4-35b-a3b` (`32k` ctx, local) | **`56.61%`** | **`56.69%`** | **`76.42%`** | **`65.52%`** | **`61.86%`** (`60.68%` non-abs, **`64.84%`** abs, **`58.26` LAFS**) | **`12.10s`** (`10.8s` Web / `13.6s` Ent.) | **`$0.00`** | [Summary JSON](../evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-05_cml_qwen435ba3b_small_full_451_v32_neuro_summary.json) |
+| **CML v3.4 ActiveCML (`full`, Cloud Judge)** (`2026-12-15`) | ActiveCML (`KV + Logit`) | `qwen4-35b-a3b` + `deepseek/deepseek-v4-pro-0813` | `59.79%` | **`62.99%`** | `66.04%` (`70.27%` non-abs, `85.71%` Web) | `65.52%` (`80.00%` Web) | **`62.53%`** (`62.54%` non-abs, `62.50%` abs, `67.08%` Web, `56.60` LAFS) | `35.10s` (`16.76s` Web p50 / `12.55s` Ent. mean) | Cloud Judge | [Summary JSON](../evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-15_cml_qwen435ba3b_small_full_451_v34_active_dsv4pro_summary.json) |
+| **CML v3.4 ActiveCML (`full`, 100% Local)** (`2026-12-15`) | ActiveCML (`KV + Logit`) | `qwen4-35b-a3b` + `qwen4-35b-a3b` | **`60.32%`** | `62.20%` | `66.04%` (`70.27%` non-abs, `85.71%` Web) | **`68.97%`** (**`86.67%`** Web) | **`62.75%`** (`62.85%` non-abs, `62.50%` abs, **`67.92%`** Web, `56.65` LAFS) | `35.10s` (`16.76s` Web p50 / `12.55s` Ent. mean) | **`$0.00`** | [Summary JSON](../evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-15_cml_qwen435ba3b_small_full_451_v34_active_summary.json) |
+| **CML v3.2 Neuro-Faithful** (`2026-12-05`) | Neuro Memory | `qwen4-35b-a3b` (`32k` ctx, local) | `56.61%` | `56.69%` | **`76.42%`** | `65.52%` | `61.86%` (`60.68%` non-abs, **`64.84%`** abs, **`58.26` LAFS**) | **`12.10s`** (`10.8s` Web / `13.6s` Ent.) | **`$0.00`** | [Summary JSON](../evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-05_cml_qwen435ba3b_small_full_451_v32_neuro_summary.json) |
 | **CML v3.1 `18k`** (`2026-12-03`) | Neuro Memory | `qwen3.8-27b` (`--ctx-size 18432`, local) | `47.09%` | `43.31%` | `54.72%` | `48.28%` | `47.89%` (`56.04%` non-abs, `27.34%` abs, `50.00%` Web, `45.50%` Ent.) | **`9.73s`** Ent. (`20.0s` all) | **`$0.00`** | [Summary JSON](../evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-03_cml_qwen3827b_small_full_451_v31_qwen38_18k_summary.json) |
 | **CML v3.1 `14k` Local** (`2026-11-27`) | Neuro Memory | `qwen3.8-27b` (`IQ3_S` + DFlash 2, local) | — | — | `61.32%` (`90.48%` Web) | `51.72%` (`66.67%` Web) | `47.67%` (`56.97%` non-abs) | `19.65s` (`13.17s` Web) | **`$0.00`** | [Summary JSON](../evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-27_cml_qwen3827b_small_full_451_summary.json) |
 | **CML v3.1 + `gpt-5.2` Judge** (`2026-11-28`) | Neuro Memory | `qwen3.8-27b` + `openai/gpt-5.2` | `44.44%` | `39.37%` | `61.32%` | `37.93%` | `46.56%` (`55.73%` non-abs) | `19.65s` | **`$0.43`** | [Summary JSON](../evaluation/results/longmemeval_v2/longmemeval_v2_2026-11-28_cml_qwen3827b_gpt52_small_full_451_summary.json) |
