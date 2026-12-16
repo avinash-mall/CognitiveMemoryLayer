@@ -42,6 +42,8 @@ COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/pytho
 COPY --from=builder /usr/local/bin /usr/local/bin
 
 COPY src ./src
+COPY site ./site
+COPY assets ./assets
 COPY scripts ./scripts
 COPY alembic.ini VERSION ./
 COPY migrations ./migrations/
@@ -83,6 +85,8 @@ COPY pyproject.toml README.md hatch_build.py VERSION ./
 COPY evaluation ./evaluation
 COPY examples ./examples
 COPY src ./src
+COPY site ./site
+COPY assets ./assets
 COPY tests ./tests
 COPY packages ./packages
 COPY scripts ./scripts

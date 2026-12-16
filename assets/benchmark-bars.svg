@@ -1,0 +1,190 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 390" width="1200" height="390" role="img" aria-labelledby="bench-title bench-desc">
+  <title id="bench-title">Cognitive Memory Layer Benchmark Comparisons</title>
+  <desc id="bench-desc">Side-by-side horizontal bar charts comparing CML against frontier baselines on LoCoMo-Plus (2,387 samples) and LongMemEval-V2 (451 questions).</desc>
+
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#07090F"/>
+      <stop offset="100%" stop-color="#0C1220"/>
+    </linearGradient>
+
+    <linearGradient id="barCyanIndigo" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="barIndigo" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+    <linearGradient id="barSlate" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="barMuted" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#334155"/>
+    </linearGradient>
+
+    <radialGradient id="glowCyan" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowIndigo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0"/>
+    </radialGradient>
+
+    <filter id="barGlow" x="-10%" y="-60%" width="120%" height="220%">
+      <feGaussianBlur stdDeviation="2.8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <pattern id="techGrid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="rgba(148,163,184,0.06)" stroke-width="1"/>
+    </pattern>
+
+    <clipPath id="cardClip">
+      <rect x="1" y="1" width="1198" height="388" rx="18"/>
+    </clipPath>
+  </defs>
+
+  <style>
+    .ui { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
+
+    @keyframes barGrow {
+      0% { transform: scaleX(0); opacity: 0.35; }
+      100% { transform: scaleX(1); opacity: 1; }
+    }
+
+    .bar-fill { transform-box: fill-box; transform-origin: left center; }
+    .b1 { animation: barGrow 0.85s cubic-bezier(0.22, 1, 0.36, 1) both 0.05s; }
+    .b2 { animation: barGrow 0.85s cubic-bezier(0.22, 1, 0.36, 1) both 0.14s; }
+    .b3 { animation: barGrow 0.85s cubic-bezier(0.22, 1, 0.36, 1) both 0.23s; }
+    .b4 { animation: barGrow 0.85s cubic-bezier(0.22, 1, 0.36, 1) both 0.32s; }
+    .b5 { animation: barGrow 0.85s cubic-bezier(0.22, 1, 0.36, 1) both 0.41s; }
+    .b6 { animation: barGrow 0.85s cubic-bezier(0.22, 1, 0.36, 1) both 0.50s; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .b1, .b2, .b3, .b4, .b5, .b6 {
+        animation: none !important;
+        transform: scaleX(1) !important;
+        opacity: 1 !important;
+      }
+    }
+  </style>
+
+  <!-- Canvas & Glows -->
+  <g clip-path="url(#cardClip)">
+    <rect x="0" y="0" width="1200" height="390" fill="url(#bgGrad)"/>
+    <rect x="0" y="0" width="1200" height="390" fill="url(#techGrid)"/>
+    <circle cx="300" cy="140" r="260" fill="url(#glowCyan)"/>
+    <circle cx="900" cy="140" r="260" fill="url(#glowIndigo)"/>
+  </g>
+  <rect x="1" y="1" width="1198" height="388" rx="18" fill="none" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- LEFT PANEL: LoCoMo-Plus -->
+  <g>
+    <rect x="36" y="24" width="548" height="342" rx="14" fill="rgba(12,18,32,0.82)" stroke="#1E293B" stroke-width="1.2"/>
+    <text x="56" y="52" class="ui" font-size="16" font-weight="800" fill="#F8FAFC">LoCoMo-Plus</text>
+    <rect x="466" y="34" width="98" height="22" rx="11" fill="rgba(16,185,129,0.12)" stroke="rgba(16,185,129,0.38)" stroke-width="1"/>
+    <text x="515" y="49" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#34D399">SOTA · $0 API</text>
+    <text x="56" y="70" class="ui" font-size="11.5" fill="#94A3B8">2,387 Samples — Factual / Adversarial</text>
+    <line x1="56" y1="82" x2="564" y2="82" stroke="#1E293B" stroke-width="1"/>
+
+    <!-- Row 1: CML v3.2 Whole-Brain -->
+    <text x="56" y="105" class="ui" font-size="12" font-weight="700" fill="#E0F2FE">CML v3.2 Whole-Brain ($0 Local)</text>
+    <text x="500" y="105" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#38BDF8">91.3% Adv · 72.2% Overall SOTA</text>
+    <rect x="56" y="113" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
+    <rect x="56" y="113" width="335.7" height="11" rx="5.5" fill="url(#barCyanIndigo)" filter="url(#barGlow)" class="bar-fill b1"/>
+    <text x="564" y="123" text-anchor="end" class="mono" font-size="12.5" font-weight="800" fill="#38BDF8">75.6%</text>
+
+    <!-- Row 2: Gemini-2.5-Pro -->
+    <text x="56" y="149" class="ui" font-size="12" font-weight="500" fill="#CBD5E1">Gemini-2.5-Pro (1M Context)</text>
+    <text x="500" y="149" text-anchor="end" class="mono" font-size="10.5" fill="#94A3B8">73.0% Adv</text>
+    <rect x="56" y="157" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
+    <rect x="56" y="157" width="318.8" height="11" rx="5.5" fill="url(#barSlate)" class="bar-fill b2"/>
+    <text x="564" y="167" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#CBD5E1">71.8%</text>
+
+    <!-- Row 3: CML v3.4 ActiveCML -->
+    <text x="56" y="193" class="ui" font-size="12" font-weight="700" fill="#E0E7FF">CML v3.4 ActiveCML ($0 / Cloud)</text>
+    <text x="500" y="193" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#A5B4FC">89.0% Adv · 98.8% Surfaced</text>
+    <rect x="56" y="201" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
+    <rect x="56" y="201" width="307.7" height="11" rx="5.5" fill="url(#barIndigo)" filter="url(#barGlow)" class="bar-fill b3"/>
+    <text x="564" y="211" text-anchor="end" class="mono" font-size="12.5" font-weight="800" fill="#A5B4FC">69.3%</text>
+
+    <!-- Row 4: GPT-4o -->
+    <text x="56" y="237" class="ui" font-size="12" font-weight="500" fill="#94A3B8">GPT-4o (Full Context)</text>
+    <text x="500" y="237" text-anchor="end" class="mono" font-size="10.5" fill="#64748B">49.0% Adv</text>
+    <rect x="56" y="245" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
+    <rect x="56" y="245" width="279.7" height="11" rx="5.5" fill="url(#barSlate)" class="bar-fill b4"/>
+    <text x="564" y="255" text-anchor="end" class="mono" font-size="12" font-weight="600" fill="#94A3B8">63.0%</text>
+
+    <!-- Row 5: A-Mem -->
+    <text x="56" y="281" class="ui" font-size="12" font-weight="500" fill="#94A3B8">A-Mem (gpt-4o)</text>
+    <text x="500" y="281" text-anchor="end" class="mono" font-size="10.5" fill="#64748B">35.2% Adv</text>
+    <rect x="56" y="289" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
+    <rect x="56" y="289" width="264.6" height="11" rx="5.5" fill="url(#barSlate)" class="bar-fill b5"/>
+    <text x="564" y="299" text-anchor="end" class="mono" font-size="12" font-weight="600" fill="#94A3B8">59.6%</text>
+
+    <!-- Row 6: Mem0 -->
+    <text x="56" y="325" class="ui" font-size="12" font-weight="500" fill="#94A3B8">Mem0 (gpt-4o)</text>
+    <text x="500" y="325" text-anchor="end" class="mono" font-size="10.5" fill="#64748B">30.5% Adv</text>
+    <rect x="56" y="333" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
+    <rect x="56" y="333" width="254.0" height="11" rx="5.5" fill="url(#barMuted)" class="bar-fill b6"/>
+    <text x="564" y="343" text-anchor="end" class="mono" font-size="12" font-weight="600" fill="#64748B">57.2%</text>
+  </g>
+
+  <!-- RIGHT PANEL: LongMemEval-V2 -->
+  <g>
+    <rect x="616" y="24" width="548" height="342" rx="14" fill="rgba(12,18,32,0.82)" stroke="#1E293B" stroke-width="1.2"/>
+    <text x="636" y="52" class="ui" font-size="16" font-weight="800" fill="#F8FAFC">LongMemEval-V2</text>
+    <rect x="1032" y="34" width="112" height="22" rx="11" fill="rgba(56,189,248,0.12)" stroke="rgba(56,189,248,0.38)" stroke-width="1"/>
+    <text x="1088" y="49" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#38BDF8">$0 LOCAL SOTA</text>
+    <text x="636" y="70" class="ui" font-size="11.5" fill="#94A3B8">451 Qs — Full-Set Overall</text>
+    <line x1="636" y1="82" x2="1144" y2="82" stroke="#1E293B" stroke-width="1"/>
+
+    <!-- Row 1: CML v3.4 ActiveCML -->
+    <text x="636" y="105" class="ui" font-size="12" font-weight="700" fill="#E0F2FE">CML v3.4 ActiveCML ($0 Local)</text>
+    <text x="1080" y="105" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#38BDF8">69.0% Gotchas</text>
+    <rect x="636" y="113" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
+    <rect x="636" y="113" width="278.8" height="11" rx="5.5" fill="url(#barCyanIndigo)" filter="url(#barGlow)" class="bar-fill b1"/>
+    <text x="1144" y="123" text-anchor="end" class="mono" font-size="12.5" font-weight="800" fill="#38BDF8">62.8%</text>
+
+    <!-- Row 2: CML v3.2 Neuro-Faithful -->
+    <text x="636" y="149" class="ui" font-size="12" font-weight="700" fill="#E0E7FF">CML v3.2 Neuro-Faithful ($0, 12.1s)</text>
+    <text x="1080" y="149" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#A5B4FC">76.4% Workflow · 64.8% Abst.</text>
+    <rect x="636" y="157" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
+    <rect x="636" y="157" width="274.8" height="11" rx="5.5" fill="url(#barIndigo)" filter="url(#barGlow)" class="bar-fill b2"/>
+    <text x="1144" y="167" text-anchor="end" class="mono" font-size="12.5" font-weight="800" fill="#A5B4FC">61.9%</text>
+
+    <!-- Row 3: AgentRunbook-R -->
+    <text x="636" y="193" class="ui" font-size="12" font-weight="500" fill="#CBD5E1">AgentRunbook-R (Cloud, 26.9s)</text>
+    <text x="1080" y="193" text-anchor="end" class="mono" font-size="10.5" fill="#94A3B8">31.0% Gotchas</text>
+    <rect x="636" y="201" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
+    <rect x="636" y="201" width="260.2" height="11" rx="5.5" fill="url(#barSlate)" class="bar-fill b3"/>
+    <text x="1144" y="211" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#CBD5E1">58.6%</text>
+
+    <!-- Row 4: Perpetual Recall V3 -->
+    <text x="636" y="237" class="ui" font-size="12" font-weight="500" fill="#94A3B8">Perpetual Recall V3 (Cloud)</text>
+    <rect x="636" y="245" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
+    <rect x="636" y="245" width="236.2" height="11" rx="5.5" fill="url(#barSlate)" class="bar-fill b4"/>
+    <text x="1144" y="255" text-anchor="end" class="mono" font-size="12" font-weight="600" fill="#94A3B8">53.2%</text>
+
+    <!-- Row 5: Vector RAG Slice+Notes -->
+    <text x="636" y="281" class="ui" font-size="12" font-weight="500" fill="#94A3B8">Vector RAG Slice+Notes (Cloud)</text>
+    <rect x="636" y="289" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
+    <rect x="636" y="289" width="226.4" height="11" rx="5.5" fill="url(#barSlate)" class="bar-fill b5"/>
+    <text x="1144" y="299" text-anchor="end" class="mono" font-size="12" font-weight="600" fill="#94A3B8">51.0%</text>
+
+    <!-- Row 6: Frontier LLM Weights Only -->
+    <text x="636" y="325" class="ui" font-size="12" font-weight="500" fill="#64748B">Frontier LLM Weights Only</text>
+    <rect x="636" y="333" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
+    <rect x="636" y="333" width="62.6" height="11" rx="5.5" fill="url(#barMuted)" class="bar-fill b6"/>
+    <text x="1144" y="343" text-anchor="end" class="mono" font-size="12" font-weight="600" fill="#64748B">14.1%</text>
+  </g>
+</svg>

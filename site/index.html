@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cognitive Memory Layer (CML v3.4) — Whole-Brain Memory Runtime for AI</title>
+  <meta
+    name="description"
+    content="A whole-brain neuro-inspired memory runtime for AI: fast hippocampal episodes, cortical hypergraphs, mid-think subconscious recall, idle DMN homeostatic drives, forward preplay, and active forgetting."
+  />
+  <meta name="theme-color" content="#06080E" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="bg-grid" aria-hidden="true"></div>
+  <div class="bg-glow bg-glow-cyan" aria-hidden="true"></div>
+  <div class="bg-glow bg-glow-indigo" aria-hidden="true"></div>
+
+  <!-- 1. Sticky Glass Nav -->
+  <header class="site-header" id="top">
+    <div class="container nav-inner">
+      <a class="brand" href="#top" aria-label="Cognitive Memory Layer v3.4 Home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+            <circle cx="14" cy="14" r="11.5" stroke="url(#brandGrad)" stroke-width="1.5" opacity="0.65" />
+            <circle cx="14" cy="7.5" r="2.1" fill="#38BDF8" />
+            <circle cx="8.2" cy="17.5" r="2.1" fill="#818CF8" />
+            <circle cx="19.8" cy="17.5" r="2.1" fill="#34D399" />
+            <circle cx="14" cy="13.8" r="2.3" fill="#F8FAFC" />
+            <path d="M14 9.6V11.5M10 16.4L12.1 14.9M18 16.4L15.9 14.9" stroke="#38BDF8" stroke-width="1.35" stroke-linecap="round" />
+            <defs>
+              <linearGradient id="brandGrad" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#38BDF8" />
+                <stop offset="0.5" stop-color="#818CF8" />
+                <stop offset="1" stop-color="#34D399" />
+              </linearGradient>
+            </defs>
+          </svg>
+        </span>
+        <span class="brand-text">CML <span class="brand-version">v3.4</span></span>
+      </a>
+
+      <button
+        class="nav-toggle"
+        id="navToggle"
+        type="button"
+        aria-expanded="false"
+        aria-controls="primaryNav"
+        aria-label="Toggle navigation menu"
+      >
+        <span></span>
+        <span></span>
+      </button>
+
+      <nav class="primary-nav" id="primaryNav" aria-label="Primary Navigation">
+        <div class="nav-links">
+          <a href="#why-cml">Why CML</a>
+          <a href="#subconscious-live">Subconscious Live</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#benchmarks">Benchmarks</a>
+          <a href="#quick-start">Quick Start</a>
+        </div>
+        <div class="nav-actions">
+          <a class="nav-pill" href="/dashboard/">Admin Dashboard</a>
+          <a class="nav-pill" href="/docs">API Docs</a>
+          <a
+            class="nav-pill nav-pill-primary"
+            href="https://github.com/avinash-mall/CognitiveMemoryLayer"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub
+          </a>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <!-- 2. Hero + Interactive 60fps Neural Synapse Canvas -->
+    <section class="hero-section">
+      <canvas id="neuralCanvas" class="neural-canvas" aria-hidden="true"></canvas>
+      <div class="container hero-content">
+        <div class="hero-badge">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span>Whole-Brain Neuro-Inspired Memory · v3.4.0</span>
+          <span class="badge-sep">·</span>
+          <span class="badge-mono">$0.00 Local SOTA</span>
+        </div>
+
+        <h1 class="hero-title">A Whole-Brain Memory Runtime for AI.</h1>
+
+        <p class="hero-subtitle">
+          Store fast hippocampal episodes, consolidate cortical hypergraphs during micro-sleep,
+          recall associative memories mid-<code>&lt;think&gt;</code> in <code>&lt;1.2 ms</code>,
+          mind-wander during idle cycles, simulate risky actions before acting, and actively
+          forget obsolete noise — in a single SQLite file or full Postgres + Neo4j + Redis cluster.
+        </p>
+
+        <!-- Interactive Install Switcher -->
+        <div class="install-switcher" id="installSwitcher">
+          <div class="install-tabs" role="tablist" aria-label="Installation Mode">
+            <button
+              type="button"
+              class="install-tab is-active"
+              role="tab"
+              aria-selected="true"
+              data-install-mode="embedded"
+            >
+              Embedded Python (Zero-Server)
+            </button>
+            <button
+              type="button"
+              class="install-tab"
+              role="tab"
+              aria-selected="false"
+              data-install-mode="docker"
+            >
+              Docker Production Cluster
+            </button>
+          </div>
+          <div class="install-command-bar">
+            <span class="cmd-prompt" aria-hidden="true">$</span>
+            <code id="installCommandText">pip install "cognitive-memory-layer[embedded]"</code>
+            <button
+              type="button"
+              class="copy-btn"
+              id="installCopyBtn"
+              data-copy-target="installCommandText"
+              aria-label="Copy install command"
+            >
+              <span class="copy-label">Copy</span>
+            </button>
+          </div>
+          <p class="install-hint" id="installHintText">
+            100%-feature-equivalent single-file <code>SQLite + FTS5 + Cortical Hypergraph</code> via <code>EmbeddedCognitiveMemoryLayer</code>.
+          </p>
+        </div>
+
+        <div class="hero-cta-row">
+          <a href="#subconscious-live" class="btn btn-primary">Watch Mid-&lt;think&gt; Recall Live</a>
+          <a href="#quick-start" class="btn btn-secondary">Explore SDK &amp; Cluster</a>
+        </div>
+
+        <!-- Animated Count-Up KPI Strip -->
+        <div class="kpi-strip" id="kpiStrip" aria-label="Key Performance Indicators">
+          <div class="kpi-card spotlight-card">
+            <div class="kpi-value" data-count-to="72.16" data-decimals="2" data-suffix="%">72.16%</div>
+            <div class="kpi-label">LoCoMo-Plus (<code>$0</code> API)</div>
+          </div>
+          <div class="kpi-card spotlight-card">
+            <div class="kpi-value" data-count-to="62.75" data-decimals="2" data-suffix="%">62.75%</div>
+            <div class="kpi-label">LongMemEval-V2 (<code>$0</code> Local)</div>
+          </div>
+          <div class="kpi-card spotlight-card">
+            <div class="kpi-value" data-count-to="211" data-decimals="0" data-suffix="ms">211ms</div>
+            <div class="kpi-label">Fast Ecphory (<code>fast_mode</code>)</div>
+          </div>
+          <div class="kpi-card spotlight-card">
+            <div class="kpi-value" data-count-to="0.25" data-decimals="2" data-suffix="ms">0.25ms</div>
+            <div class="kpi-label">Hidden-State Probe</div>
+          </div>
+          <div class="kpi-card spotlight-card">
+            <div class="kpi-value" data-count-to="58" data-decimals="0" data-suffix="/58">58/58</div>
+            <div class="kpi-label">Epistemic Safeguards</div>
+          </div>
+          <div class="kpi-card spotlight-card">
+            <div class="kpi-value" data-count-to="1896" data-decimals="0" data-format="comma">1,896</div>
+            <div class="kpi-label">Tests Passing</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Why Vector RAG Has Anterograde Amnesia -->
+    <section class="section" id="why-cml">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">The Anterograde Amnesia Problem</span>
+          <h2>Why Vector RAG Has Anterograde Amnesia</h2>
+          <p class="section-lead">
+            Standard LLMs and flat vector-RAG pipelines rely on static weights and nearest-neighbor chunk lookup.
+            CML replaces passive chunk storage with eight interacting neuro-computational safeguards.
+          </p>
+        </div>
+
+        <div class="amnesia-grid">
+          <article class="amnesia-card spotlight-card">
+            <div class="card-top-row">
+              <span class="failure-tag">Flat RAG Failure 01</span>
+              <span class="accent-pill pill-cyan">AGM Lineage</span>
+            </div>
+            <h3>Stale Beliefs</h3>
+            <p class="failure-desc">Superseded facts and outdated constraints stay equally weighted in top-k vector chunks.</p>
+            <div class="cml-solution">
+              <span class="solution-arrow" aria-hidden="true">→</span>
+              <span>Bi-Temporal AGM Reconsolidation (<code>:SUPERSEDES</code> / <code>:CONTRADICTS</code>) &amp; atomic <code>valid_to</code> retirement</span>
+            </div>
+          </article>
+
+          <article class="amnesia-card spotlight-card">
+            <div class="card-top-row">
+              <span class="failure-tag">Flat RAG Failure 02</span>
+              <span class="accent-pill pill-indigo">HippoRAG PPR</span>
+            </div>
+            <h3>Broken Multi-Hop Chains</h3>
+            <p class="failure-desc">Pairwise cosine similarity drops 2–3 hop entity bridges when the query omits bridge names.</p>
+            <div class="cml-solution">
+              <span class="solution-arrow" aria-hidden="true">→</span>
+              <span><code>&lt;5ms</code> Cortical N-ary Hypergraph PPR + <code>CA3–PFC</code> Session-IOR bridge loop</span>
+            </div>
+          </article>
+
+          <article class="amnesia-card spotlight-card">
+            <div class="card-top-row">
+              <span class="failure-tag">Flat RAG Failure 03</span>
+              <span class="accent-pill pill-cyan">Subconscious</span>
+            </div>
+            <h3>Mid-Thought Blindspots</h3>
+            <p class="failure-desc">Pre-turn retrieval freezes context before reasoning uncovers the crucial entity mid-<code>&lt;think&gt;</code>.</p>
+            <div class="cml-solution">
+              <span class="solution-arrow" aria-hidden="true">→</span>
+              <span>Continuous Subconscious <code>&lt;think&gt;</code> Recall (<code>0.33–1.16ms</code> boundary probe)</span>
+            </div>
+          </article>
+
+          <article class="amnesia-card spotlight-card">
+            <div class="card-top-row">
+              <span class="failure-tag">Flat RAG Failure 04</span>
+              <span class="accent-pill pill-emerald">Wakeful-Rest</span>
+            </div>
+            <h3>Wasted Idle Time</h3>
+            <p class="failure-desc">GPUs sit idle between user sessions without consolidating episodes or preparing upcoming goals.</p>
+            <div class="cml-solution">
+              <span class="solution-arrow" aria-hidden="true">→</span>
+              <span>Wakeful-Rest DMN + 4 Homeostatic Drives &amp; Proactive <code>"Aha!"</code> Outreach</span>
+            </div>
+          </article>
+
+          <article class="amnesia-card spotlight-card">
+            <div class="card-top-row">
+              <span class="failure-tag">Flat RAG Failure 05</span>
+              <span class="accent-pill pill-indigo">ActiveCML</span>
+            </div>
+            <h3>Prompt Bloat &amp; Slow TTFT</h3>
+            <p class="failure-desc">Stuffing tens of thousands of retrieved tokens into prompts destroys latency and KV locality.</p>
+            <div class="cml-solution">
+              <span class="solution-arrow" aria-hidden="true">→</span>
+              <span>ActiveCML 4-Depth Intrinsic Steering (<code>22.6x</code> TTFT, <code>-82%</code> prompt tokens)</span>
+            </div>
+          </article>
+
+          <article class="amnesia-card spotlight-card">
+            <div class="card-top-row">
+              <span class="failure-tag">Flat RAG Failure 06</span>
+              <span class="accent-pill pill-amber">Preplay + RPE</span>
+            </div>
+            <h3>Repeated Mistakes</h3>
+            <p class="failure-desc">Agents fire risky tool calls or ignore allergies without counterfactual verification or outcome learning.</p>
+            <div class="cml-solution">
+              <span class="solution-arrow" aria-hidden="true">→</span>
+              <span>Hippocampal Forward Preplay (<code>/simulate</code>) + Dopaminergic RPE Procedural Skills</span>
+            </div>
+          </article>
+
+          <article class="amnesia-card spotlight-card">
+            <div class="card-top-row">
+              <span class="failure-tag">Flat RAG Failure 07</span>
+              <span class="accent-pill pill-emerald">Fidelity Shield</span>
+            </div>
+            <h3>Silent Compaction Drift</h3>
+            <p class="failure-desc">Naive summarization inverts modality, mints numbers, drops negations, or launders failed traces.</p>
+            <div class="cml-solution">
+              <span class="solution-arrow" aria-hidden="true">→</span>
+              <span>Epistemic &amp; Deontic Fidelity Shield (<code>137</code> graduated safeguards, <code>58/58</code> A/B)</span>
+            </div>
+          </article>
+
+          <article class="amnesia-card spotlight-card">
+            <div class="card-top-row">
+              <span class="failure-tag">Flat RAG Failure 08</span>
+              <span class="accent-pill pill-amber">Rac1/Cofilin</span>
+            </div>
+            <h3>Context Pollution</h3>
+            <p class="failure-desc">Unpruned chatter and orphaned edges crowd out high-signal facts and leak deleted data.</p>
+            <div class="cml-solution">
+              <span class="solution-arrow" aria-hidden="true">→</span>
+              <span>Rac1/Cofilin 6-Factor Active Forgetting &amp; Cascading Tombstones</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Interactive Live <think> Subconscious Stream Simulator -->
+    <section class="section section-alt" id="subconscious-live">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">Decoupled Asynchronous Resonance</span>
+          <h2>Live <code>&lt;think&gt;</code> Subconscious Stream Simulator</h2>
+          <p class="section-lead">
+            Watch how CML decouples LLM decoding from 4-pathway associative probing, detects a
+            latent bridge cue mid-thought, crosses the leaky accumulator threshold, and injects a
+            grounded <code>[Recalled: ...]</code> boundary span without interrupting code or tool syntax.
+          </p>
+        </div>
+
+        <div class="sim-shell spotlight-card">
+          <div class="sim-toolbar">
+            <div class="scenario-tabs" role="tablist" aria-label="Subconscious Scenarios">
+              <button
+                type="button"
+                class="scenario-tab is-active"
+                role="tab"
+                aria-selected="true"
+                data-scenario="helios"
+              >
+                1. Project Helios 2-Hop Runbook
+              </button>
+              <button
+                type="button"
+                class="scenario-tab"
+                role="tab"
+                aria-selected="false"
+                data-scenario="alice"
+              >
+                2. Alice Shellfish Anaphylaxis
+              </button>
+              <button
+                type="button"
+                class="scenario-tab"
+                role="tab"
+                aria-selected="false"
+                data-scenario="dmn"
+              >
+                3. Wakeful-Rest DMN
+              </button>
+            </div>
+
+            <div class="sim-controls">
+              <button type="button" class="btn btn-primary btn-sm" id="replayTraceBtn">
+                Replay Live Trace
+              </button>
+              <button type="button" class="btn btn-secondary btn-sm" id="instantTraceBtn">
+                Show Completed
+              </button>
+            </div>
+          </div>
+
+          <div class="sim-prompt-banner">
+            <div class="sim-prompt-meta">
+              <span class="prompt-chip">Scenario Context</span>
+              <span class="sim-speedup-badge" id="simSpeedupBadge">3.6x Faster Grounded Resolution</span>
+            </div>
+            <p class="sim-prompt-text" id="simPromptText">
+              Prompt: "Write a concise 4-bullet disaster-recovery state snapshot runbook for Project Helios."
+            </p>
+            <p class="sim-prompt-sub" id="simPromptSub">
+              Pre-turn RAG only sees Hop 1 (Project Helios → Vault-9). Hop 2 is indexed solely under Vault-9.
+            </p>
+          </div>
+
+          <!-- 4-Pathway Resonance Telemetry -->
+          <div class="resonance-panel" aria-label="4-Pathway Resonance Telemetry">
+            <div class="resonance-header">
+              <span class="resonance-title">4-Pathway Probe Telemetry</span>
+              <span class="resonance-status" id="simTriggerStatus">Waiting for Replay…</span>
+            </div>
+            <div class="resonance-bars">
+              <div class="res-bar-item">
+                <div class="res-bar-top">
+                  <span>Hidden Proj (<code>0.25ms</code>)</span>
+                  <span class="res-val" id="resValHidden">0.00</span>
+                </div>
+                <div class="res-track"><div class="res-fill fill-cyan" id="resBarHidden"></div></div>
+              </div>
+              <div class="res-bar-item">
+                <div class="res-bar-top">
+                  <span>Hypergraph PPR</span>
+                  <span class="res-val" id="resValPpr">0.00</span>
+                </div>
+                <div class="res-track"><div class="res-fill fill-indigo" id="resBarPpr"></div></div>
+              </div>
+              <div class="res-bar-item">
+                <div class="res-bar-top">
+                  <span>Associative Bridge</span>
+                  <span class="res-val" id="resValBridge">0.00</span>
+                </div>
+                <div class="res-track"><div class="res-fill fill-emerald" id="resBarBridge"></div></div>
+              </div>
+              <div class="res-bar-item">
+                <div class="res-bar-top">
+                  <span>IDF Lexical (<code>&lt;1ms</code>)</span>
+                  <span class="res-val" id="resValLexical">0.00</span>
+                </div>
+                <div class="res-track"><div class="res-fill fill-amber" id="resBarLexical"></div></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Side-by-Side Stream Output -->
+          <div class="sim-streams">
+            <div class="stream-pane stream-pane-rag">
+              <div class="stream-pane-head">
+                <span class="pane-title">
+                  <span class="status-dot dot-muted"></span>
+                  Static Vector RAG (<code>subconscious=False</code>)
+                </span>
+                <span class="pane-metric" id="ragLatencyTag">31.0s · Gap</span>
+              </div>
+              <pre class="stream-output" id="ragStreamOutput"></pre>
+              <div class="stream-verdict verdict-warn" id="ragVerdict">
+                Misses Hop 2 constraint; flags encryption &amp; replication as unknown gaps.
+              </div>
+            </div>
+
+            <div class="stream-pane stream-pane-cml">
+              <div class="stream-pane-head">
+                <span class="pane-title">
+                  <span class="status-dot dot-cyan"></span>
+                  CML v3.4 Subconscious (<code>subconscious=True</code>)
+                </span>
+                <span class="pane-metric metric-emerald" id="cmlLatencyTag">8.6s · 3.6x Faster</span>
+              </div>
+              <pre class="stream-output" id="cmlStreamOutput"></pre>
+              <div class="stream-verdict verdict-ok" id="cmlVerdict">
+                Boundary cue injected at Token 53 (1.12ms probe); 0 leaks, exact YubiHSM2 + No-S3 output.
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Interactive Whole-Brain Subsystem Explorer -->
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">8 Neuro-Computational Subsystems</span>
+          <h2>Interactive Whole-Brain Subsystem Explorer</h2>
+          <p class="section-lead">
+            Select any cortical, hippocampal, or neuromodulatory circuit node below to inspect its
+            neuroscience origin, CML v3.4 mechanism, measured performance, and Python/REST call.
+          </p>
+        </div>
+
+        <div class="brain-explorer">
+          <div class="brain-circuit-card spotlight-card">
+            <svg
+              class="brain-svg"
+              viewBox="0 0 640 440"
+              role="img"
+              aria-label="Interactive Whole-Brain Circuit Diagram"
+            >
+              <defs>
+                <radialGradient id="brainAura" cx="50%" cy="48%" r="48%">
+                  <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16" />
+                  <stop offset="55%" stop-color="#818CF8" stop-opacity="0.08" />
+                  <stop offset="100%" stop-color="#06080E" stop-opacity="0" />
+                </radialGradient>
+              </defs>
+
+              <ellipse cx="320" cy="215" rx="265" ry="185" fill="url(#brainAura)" />
+
+              <!-- Subtle brain silhouette contour -->
+              <path
+                d="M145 255 C95 245, 86 172, 128 134 C146 84, 215 58, 285 68 C335 46, 435 56, 488 108 C545 130, 560 205, 520 258 C495 292, 442 302, 392 295 C358 340, 272 346, 224 304 C185 304, 160 282, 145 255 Z"
+                fill="rgba(12, 17, 28, 0.72)"
+                stroke="rgba(129, 140, 248, 0.25)"
+                stroke-width="1.5"
+              />
+
+              <!-- Synaptic circuit pathways -->
+              <g class="circuit-edges" stroke="rgba(148, 163, 184, 0.24)" stroke-width="1.5" fill="none">
+                <line x1="126" y1="215" x2="225" y2="142" />
+                <line x1="126" y1="215" x2="232" y2="275" />
+                <line x1="225" y1="142" x2="340" y2="108" />
+                <line x1="225" y1="142" x2="322" y2="215" />
+                <line x1="340" y1="108" x2="458" y2="145" />
+                <line x1="322" y1="215" x2="458" y2="145" />
+                <line x1="322" y1="215" x2="412" y2="282" />
+                <line x1="232" y1="275" x2="322" y2="215" />
+                <line x1="232" y1="275" x2="412" y2="282" />
+                <line x1="458" y1="145" x2="518" y2="235" />
+                <line x1="412" y1="282" x2="518" y2="235" />
+                <line x1="340" y1="108" x2="322" y2="215" />
+              </g>
+
+              <!-- 8 Clickable Subsystem Nodes -->
+              <g class="circuit-node is-active" data-subsystem="sensory" tabindex="0" role="button" aria-pressed="true" aria-label="Sensory and Time Cells">
+                <circle class="node-ring" cx="126" cy="215" r="24" />
+                <circle class="node-core" cx="126" cy="215" r="14" />
+                <text x="126" y="254" text-anchor="middle">Sensory &amp; Time Cells</text>
+              </g>
+
+              <g class="circuit-node" data-subsystem="hippocampal" tabindex="0" role="button" aria-pressed="false" aria-label="Hippocampal and MTT Shield">
+                <circle class="node-ring" cx="225" cy="142" r="24" />
+                <circle class="node-core" cx="225" cy="142" r="14" />
+                <text x="225" y="106" text-anchor="middle">Hippocampal &amp; MTT</text>
+              </g>
+
+              <g class="circuit-node" data-subsystem="hypergraph" tabindex="0" role="button" aria-pressed="false" aria-label="Cortical Hypergraph and Session-IOR">
+                <circle class="node-ring" cx="340" cy="108" r="24" />
+                <circle class="node-core" cx="340" cy="108" r="14" />
+                <text x="340" y="74" text-anchor="middle">Cortical Hypergraph</text>
+              </g>
+
+              <g class="circuit-node" data-subsystem="subconscious" tabindex="0" role="button" aria-pressed="false" aria-label="Subconscious think Recall">
+                <circle class="node-ring" cx="322" cy="215" r="26" />
+                <circle class="node-core" cx="322" cy="215" r="15" />
+                <text x="322" y="180" text-anchor="middle">Subconscious &lt;think&gt;</text>
+              </g>
+
+              <g class="circuit-node" data-subsystem="dmn" tabindex="0" role="button" aria-pressed="false" aria-label="Idle DMN and 4 Homeostatic Drives">
+                <circle class="node-ring" cx="458" cy="145" r="24" />
+                <circle class="node-core" cx="458" cy="145" r="14" />
+                <text x="458" y="110" text-anchor="middle">Idle DMN &amp; Drives</text>
+              </g>
+
+              <g class="circuit-node" data-subsystem="activecml" tabindex="0" role="button" aria-pressed="false" aria-label="ActiveCML 4-Depth Intrinsic">
+                <circle class="node-ring" cx="518" cy="235" r="24" />
+                <circle class="node-core" cx="518" cy="235" r="14" />
+                <text x="518" y="274" text-anchor="middle">ActiveCML 4-Depth</text>
+              </g>
+
+              <g class="circuit-node" data-subsystem="preplay" tabindex="0" role="button" aria-pressed="false" aria-label="Preplay and Dopaminergic RPE">
+                <circle class="node-ring" cx="232" cy="275" r="24" />
+                <circle class="node-core" cx="232" cy="275" r="14" />
+                <text x="232" y="314" text-anchor="middle">Preplay &amp; VTA RPE</text>
+              </g>
+
+              <g class="circuit-node" data-subsystem="forgetting" tabindex="0" role="button" aria-pressed="false" aria-label="Rac1 Cofilin Active Forgetting">
+                <circle class="node-ring" cx="412" cy="282" r="24" />
+                <circle class="node-core" cx="412" cy="282" r="14" />
+                <text x="412" y="321" text-anchor="middle">Rac1/Cofilin Pruning</text>
+              </g>
+            </svg>
+
+            <div class="subsystem-quick-list" role="tablist" aria-label="Subsystem Quick Selector">
+              <button type="button" class="subsys-pill is-active" data-subsystem="sensory">Sensory &amp; Time</button>
+              <button type="button" class="subsys-pill" data-subsystem="hippocampal">Hippocampal &amp; MTT</button>
+              <button type="button" class="subsys-pill" data-subsystem="hypergraph">Hypergraph &amp; IOR</button>
+              <button type="button" class="subsys-pill" data-subsystem="subconscious">Subconscious &lt;think&gt;</button>
+              <button type="button" class="subsys-pill" data-subsystem="dmn">Idle DMN &amp; Drives</button>
+              <button type="button" class="subsys-pill" data-subsystem="activecml">ActiveCML 4-Depth</button>
+              <button type="button" class="subsys-pill" data-subsystem="preplay">Preplay &amp; RPE</button>
+              <button type="button" class="subsys-pill" data-subsystem="forgetting">Rac1/Cofilin</button>
+            </div>
+          </div>
+
+          <aside class="subsystem-inspector spotlight-card" id="subsystemInspector" aria-live="polite">
+            <div class="inspector-badge" id="inspBadge">Subsystem 01 / 08</div>
+            <h3 id="inspTitle">Sensory &amp; Time Cells</h3>
+            <div class="inspector-metric-row">
+              <span class="inspector-metric-label">Key Metric</span>
+              <span class="inspector-metric-val" id="inspMetric">&gt;300 turns/s write_batch · Granularity-preserved timelines</span>
+            </div>
+
+            <div class="inspector-block">
+              <h4>Neuroscience Inspiration</h4>
+              <p id="inspNeuro">
+                Atkinson &amp; Shiffrin Sensory Buffer, Baddeley Working Memory, Perirhinal multimodal encoding, and Eichenbaum Multi-Scale Time Cells.
+              </p>
+            </div>
+
+            <div class="inspector-block">
+              <h4>CML v3.4 Mechanism</h4>
+              <p id="inspMechanism">
+                PerirhinalSensoryEncoder (media=), Redis-backed WorkingMemoryManager, SemchunkChunker, write_intent salted dedup, and deterministic Computed Event Timelines preserving day/month/year granularity without fabricating dates.
+              </p>
+            </div>
+
+            <div class="inspector-block">
+              <h4>Python / REST Call</h4>
+              <pre class="inspector-code"><code id="inspCode">await memory.write(
+    "I went into anaphylaxis from shrimp last April.",
+    session_id="s1",
+    media=[{"caption": "Allergy bracelet: NO SHELLFISH"}],
+)  # POST /api/v1/memory/write</code></pre>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. Interactive SOTA Benchmark Explorer -->
+    <section class="section section-alt" id="benchmarks">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">Verified Evaluations (v3.2 – v3.4)</span>
+          <h2>Interactive SOTA Benchmark Explorer</h2>
+          <p class="section-lead">
+            100%-local <code>$0.00</code> API-cost runs evaluated across LoCoMo-Plus (2,387 samples),
+            LongMemEval-V2 (451 Qs), real-model Subconscious &amp; ActiveCML A/B suites, and 58/58 epistemic safety tracks.
+          </p>
+        </div>
+
+        <div class="bench-shell spotlight-card">
+          <div class="bench-tabs" role="tablist" aria-label="Benchmark Datasets">
+            <button type="button" class="bench-tab is-active" role="tab" aria-selected="true" data-bench="locomo">
+              LoCoMo-Plus 2,387 Samples
+            </button>
+            <button type="button" class="bench-tab" role="tab" aria-selected="false" data-bench="longmemeval">
+              LongMemEval-V2 451 Qs
+            </button>
+            <button type="button" class="bench-tab" role="tab" aria-selected="false" data-bench="subconscious">
+              Subconscious &amp; ActiveCML A/B
+            </button>
+            <button type="button" class="bench-tab" role="tab" aria-selected="false" data-bench="safety">
+              Latency &amp; 58/58 Epistemic Safety
+            </button>
+          </div>
+
+          <div class="bench-summary-strip" id="benchSummaryStrip"></div>
+          <div class="bench-bars" id="benchBars"></div>
+          <p class="bench-footnote" id="benchFootnote"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. Tabbed Code Workbench -->
+    <section class="section" id="quick-start">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">Developer Workbench</span>
+          <h2>Start in One File or Full Cluster</h2>
+          <p class="section-lead">
+            Drop-in parity between <code>EmbeddedCognitiveMemoryLayer</code> (zero-server SQLite + FTS5)
+            and the FastAPI + Postgres + Neo4j + Redis server stack.
+          </p>
+        </div>
+
+        <div class="workbench-shell spotlight-card">
+          <div class="workbench-header">
+            <div class="workbench-tabs" role="tablist" aria-label="Code Examples">
+              <button type="button" class="wb-tab is-active" role="tab" aria-selected="true" data-wb="embedded">
+                Embedded SQLite (Zero-Server)
+              </button>
+              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-wb="streaming">
+                Subconscious Streaming
+              </button>
+              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-wb="dmn">
+                Idle DMN &amp; Homeostatic Drives
+              </button>
+              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-wb="docker">
+                Docker Cluster
+              </button>
+            </div>
+
+            <button
+              type="button"
+              class="copy-btn"
+              id="wbCopyBtn"
+              data-copy-target="workbenchCode"
+              aria-label="Copy code snippet"
+            >
+              <span class="copy-label">Copy</span>
+            </button>
+          </div>
+
+          <pre class="workbench-code"><code id="workbenchCode"></code></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- 8. Dual-Deployment Parity Comparison -->
+    <section class="section section-alt" id="parity">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">Universal Architecture Parity</span>
+          <h2>1-File SQLite + FTS5 ⇄ Postgres + pgvector + Neo4j + Redis</h2>
+          <p class="section-lead">
+            Develop locally with zero infrastructure or scale to multi-tenant enterprise clusters —
+            with identical ecphory, hypergraph, AGM reconsolidation, DMN, and ActiveCML contracts.
+          </p>
+        </div>
+
+        <div class="parity-grid">
+          <div class="parity-card spotlight-card">
+            <div class="parity-head">
+              <span class="accent-pill pill-cyan">Zero-Server Embedded</span>
+              <h3>1-File SQLite + FTS5</h3>
+            </div>
+            <ul class="parity-list">
+              <li><code>EmbeddedCognitiveMemoryLayer(db_path="brain.db")</code></li>
+              <li><code>SQLiteMemoryStore</code> + <code>FTS5</code> Dentate Gyrus sparse lexical traces</li>
+              <li><code>SQLiteFactStore</code> + <code>SQLiteGraphStore</code> Bipartite Cortical Hypergraph</li>
+              <li>Full AGM <code>valid_to</code> supersession, <code>fast_mode</code> &amp; <code>write_batch</code> (<code>&gt;300 turns/s</code>)</li>
+              <li><code>dmn_drives</code> SQLite WAL parity + <code>generate</code> / <code>generate_stream</code></li>
+            </ul>
+          </div>
+
+          <div class="parity-bridge" aria-hidden="true">
+            <div class="bridge-badge">100% API &amp; SDK Parity</div>
+            <div class="bridge-arrows">⇄</div>
+          </div>
+
+          <div class="parity-card spotlight-card">
+            <div class="parity-head">
+              <span class="accent-pill pill-indigo">Distributed Cluster</span>
+              <h3>Postgres + pgvector + Neo4j + Redis</h3>
+            </div>
+            <ul class="parity-list">
+              <li><code>PostgreSQL</code> + <code>pgvector</code> HNSW <code>iterative_scan</code> (<code>27.4ms</code> @ 50k rows) + <code>tsvector</code></li>
+              <li><code>Neo4j</code> Cortical Hypergraph + <code>CA3–PFC</code> Session-IOR spreading activation</li>
+              <li><code>Redis</code> Working Memory + binary <code>float32</code> embedding cache + rate limiting</li>
+              <li><code>DMNWorker</code> opportunistic GPU/idle scheduler + HMAC-SHA256 outreach webhooks</li>
+              <li>Prometheus <code>/metrics</code> + Admin Dashboard at <code>/dashboard/</code></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <div class="brand-text">Cognitive Memory Layer <span class="brand-version">v3.4</span></div>
+        <p class="footer-quote">
+          “CML v3.4 transforms the diary into a living whole-brain system that encodes, consolidates,
+          recalls subconsciously, simulates, adapts, and gracefully forgets.”
+        </p>
+      </div>
+
+      <div class="footer-links">
+        <div class="footer-col">
+          <h4>Runtime</h4>
+          <a href="/dashboard/">Admin Dashboard</a>
+          <a href="/docs">OpenAPI / Swagger Docs</a>
+          <a href="/metrics">Prometheus Metrics</a>
+          <a href="/api/v1/health">Health Endpoint</a>
+        </div>
+        <div class="footer-col">
+          <h4>Documentation</h4>
+          <a href="https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">Architecture</a>
+          <a href="https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/docs/usage.md" target="_blank" rel="noopener noreferrer">API &amp; Usage Guide</a>
+          <a href="https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/docs/evaluations.md" target="_blank" rel="noopener noreferrer">Evaluations</a>
+          <a href="https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/packages/py-cml/README.md" target="_blank" rel="noopener noreferrer">py-cml 3.4.0 SDK</a>
+        </div>
+      </div>
+    </div>
+    <div class="container footer-bottom">
+      <span>Cognitive Memory Layer (CML v3.4)</span>
+      <span class="license-badge">GPL-3.0 License</span>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

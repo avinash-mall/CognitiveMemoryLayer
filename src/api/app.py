@@ -29,6 +29,9 @@ from .routes import router
 
 # Resolve dashboard static files directory
 _DASHBOARD_DIR = pathlib.Path(__file__).resolve().parent.parent / "dashboard" / "static"
+_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+_SITE_DIR = _REPO_ROOT / "site"
+_ASSETS_DIR = _REPO_ROOT / "assets"
 
 
 @asynccontextmanager
@@ -174,6 +177,34 @@ def create_app() -> FastAPI:
             if index.is_file():
                 return FileResponse(str(index))
             return {"error": "Dashboard not found"}
+
+    # Landing page and repository assets
+    def _site_file_response(filename: str) -> Response:
+        target = _SITE_DIR / filename
+        if target.is_file():
+            return FileResponse(str(target))
+        return Response(status_code=404)
+
+    if _ASSETS_DIR.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(_ASSETS_DIR)), name="assets")
+
+    if _SITE_DIR.is_dir():
+        app.mount("/site", StaticFiles(directory=str(_SITE_DIR), html=True), name="site")
+
+        @app.get("/", include_in_schema=False)
+        async def landing_page() -> Response:
+            """Serve the interactive CML landing page at the root URL."""
+            return _site_file_response("index.html")
+
+        @app.get("/styles.css", include_in_schema=False)
+        async def landing_styles() -> Response:
+            """Serve the landing page stylesheet for root-relative resolution."""
+            return _site_file_response("styles.css")
+
+        @app.get("/app.js", include_in_schema=False)
+        async def landing_script() -> Response:
+            """Serve the landing page script for root-relative resolution."""
+            return _site_file_response("app.js")
 
     return app
 

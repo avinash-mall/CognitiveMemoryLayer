@@ -1,0 +1,304 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" role="img" aria-labelledby="flow-title flow-desc">
+  <title id="flow-title">Cognitive Memory Layer — Whole-Brain Pipeline Architecture</title>
+  <desc id="flow-desc">4-stage animated pipeline covering Sensory Encoding, Dual-Parity Memory Core with Wakeful-Rest DMN, 4-Pathway Ecphory and Subconscious Recall, and ActiveCML Steering with Preplay and VTA RPE feedback.</desc>
+
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#07090F"/>
+      <stop offset="55%" stop-color="#0A0F1D"/>
+      <stop offset="100%" stop-color="#0C1220"/>
+    </linearGradient>
+
+    <radialGradient id="glowCyan" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowIndigo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowEmerald" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowViolet" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#A855F7" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#A855F7" stop-opacity="0"/>
+    </radialGradient>
+
+    <filter id="pulseGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#818CF8"/>
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#10B981"/>
+    </marker>
+    <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#A855F7"/>
+    </marker>
+
+    <pattern id="techGrid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="rgba(148,163,184,0.06)" stroke-width="1"/>
+    </pattern>
+
+    <clipPath id="cardClip">
+      <rect x="1" y="1" width="1198" height="478" rx="18"/>
+    </clipPath>
+  </defs>
+
+  <style>
+    .ui { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
+
+    @keyframes dashMove {
+      0% { stroke-dashoffset: 36; }
+      100% { stroke-dashoffset: 0; }
+    }
+    @keyframes spinSlow {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    @keyframes softPulse {
+      0%, 100% { opacity: 0.65; }
+      50% { opacity: 1; }
+    }
+
+    .flow-dash { stroke-dasharray: 5 5; animation: dashMove 2.2s linear infinite; }
+    .rem-spin { transform-box: fill-box; transform-origin: center; animation: spinSlow 7s linear infinite; }
+    .badge-pulse { animation: softPulse 2.8s ease-in-out infinite; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .flow-dash, .rem-spin, .badge-pulse {
+        animation: none !important;
+        opacity: 1 !important;
+      }
+    }
+  </style>
+
+  <!-- Canvas & Ambient Spotlights -->
+  <g clip-path="url(#cardClip)">
+    <rect x="0" y="0" width="1200" height="480" fill="url(#bgGrad)"/>
+    <rect x="0" y="0" width="1200" height="480" fill="url(#techGrid)"/>
+    <circle cx="170" cy="240" r="240" fill="url(#glowCyan)"/>
+    <circle cx="460" cy="240" r="250" fill="url(#glowIndigo)"/>
+    <circle cx="770" cy="240" r="250" fill="url(#glowEmerald)"/>
+    <circle cx="1050" cy="240" r="230" fill="url(#glowViolet)"/>
+  </g>
+  <rect x="1" y="1" width="1198" height="478" rx="18" fill="none" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Top Header Bar -->
+  <g>
+    <text x="40" y="42" class="mono" font-size="12.5" font-weight="700" letter-spacing="1.2" fill="#E2E8F0">WHOLE-BRAIN COGNITIVE PIPELINE</text>
+    <text x="40" y="60" class="ui" font-size="12" fill="#64748B">End-to-end signal flow: fast hippocampal encoding → cortical consolidation → dual-mode recall → 4-depth model steering</text>
+    <rect x="912" y="25" width="248" height="26" rx="13" fill="rgba(99,102,241,0.10)" stroke="rgba(129,140,248,0.35)" stroke-width="1"/>
+    <text x="1036" y="42" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#C7D2FE">DUAL-PARITY · ZERO-LEAK RUNTIME</text>
+  </g>
+
+  <!-- STAGE 1 (x=40..280): Sensory & Encoding -->
+  <g>
+    <rect x="40" y="84" width="240" height="340" rx="14" fill="rgba(15,23,42,0.78)" stroke="rgba(56,189,248,0.35)" stroke-width="1.2"/>
+    <rect x="40" y="84" width="240" height="3" rx="1.5" fill="#38BDF8"/>
+    <text x="56" y="110" class="mono" font-size="11" font-weight="700" letter-spacing="0.8" fill="#38BDF8">01 · SENSORY &amp; ENCODING</text>
+
+    <!-- Module 1 -->
+    <rect x="54" y="128" width="212" height="58" rx="9" fill="rgba(56,189,248,0.08)" stroke="rgba(56,189,248,0.28)" stroke-width="1"/>
+    <text x="68" y="152" class="ui" font-size="12.5" font-weight="700" fill="#F1F5F9">Perirhinal + Baddeley WM</text>
+    <text x="68" y="171" class="ui" font-size="11" fill="#94A3B8">Novelty gate &amp; working buffer</text>
+
+    <!-- Module 2 -->
+    <rect x="54" y="198" width="212" height="58" rx="9" fill="rgba(56,189,248,0.08)" stroke="rgba(56,189,248,0.28)" stroke-width="1"/>
+    <text x="68" y="222" class="ui" font-size="12.5" font-weight="700" fill="#F1F5F9">CREB WriteGate</text>
+    <text x="68" y="241" class="ui" font-size="11" fill="#94A3B8">Salience &amp; surprise threshold</text>
+
+    <!-- Module 3 -->
+    <rect x="54" y="268" width="212" height="58" rx="9" fill="rgba(56,189,248,0.08)" stroke="rgba(56,189,248,0.28)" stroke-width="1"/>
+    <text x="68" y="292" class="ui" font-size="12.5" font-weight="700" fill="#F1F5F9">Hippocampal Time Cells</text>
+    <text x="68" y="311" class="ui" font-size="11" fill="#94A3B8">Temporal sequence indexing</text>
+
+    <!-- Module 4 -->
+    <rect x="54" y="338" width="212" height="68" rx="9" fill="rgba(16,185,129,0.10)" stroke="rgba(16,185,129,0.38)" stroke-width="1"/>
+    <text x="68" y="365" class="mono" font-size="13" font-weight="700" fill="#34D399">&gt;300 turns/s Batch</text>
+    <text x="68" y="387" class="ui" font-size="11" fill="#A7F3D0">High-throughput async ingest</text>
+  </g>
+
+  <!-- STAGE 2 (x=325..595): Dual-Parity Memory Core -->
+  <g>
+    <!-- Top Card: Episodic & Cortical Hypergraph -->
+    <rect x="325" y="84" width="270" height="150" rx="14" fill="rgba(15,23,42,0.82)" stroke="rgba(129,140,248,0.40)" stroke-width="1.2"/>
+    <rect x="325" y="84" width="270" height="3" rx="1.5" fill="#818CF8"/>
+    <text x="341" y="108" class="mono" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#818CF8">02A · DUAL-PARITY MEMORY CORE</text>
+    <text x="341" y="128" class="ui" font-size="13.5" font-weight="700" fill="#F8FAFC">Episodic &amp; Cortical Hypergraph</text>
+
+    <!-- Parity Left -->
+    <rect x="339" y="142" width="112" height="76" rx="8" fill="rgba(99,102,241,0.10)" stroke="rgba(129,140,248,0.32)" stroke-width="1"/>
+    <text x="395" y="164" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#E0E7FF">Postgres</text>
+    <text x="395" y="180" text-anchor="middle" class="mono" font-size="10" fill="#A5B4FC">+ pgvector</text>
+    <text x="395" y="196" text-anchor="middle" class="mono" font-size="10" fill="#A5B4FC">+ Neo4j + Redis</text>
+
+    <!-- Parity Sync Icon -->
+    <text x="460" y="185" text-anchor="middle" class="ui badge-pulse" font-size="16" font-weight="700" fill="#38BDF8">⇄</text>
+
+    <!-- Parity Right -->
+    <rect x="470" y="142" width="111" height="76" rx="8" fill="rgba(56,189,248,0.10)" stroke="rgba(56,189,248,0.32)" stroke-width="1"/>
+    <text x="525" y="164" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#E0F2FE">1-File SQLite</text>
+    <text x="525" y="182" text-anchor="middle" class="mono" font-size="10" fill="#7DD3FC">+ FTS5 Parity</text>
+    <text x="525" y="198" text-anchor="middle" class="ui" font-size="9.5" fill="#94A3B8">Zero-config local</text>
+
+    <!-- Bottom Card: Wakeful-Rest DMN & 4 Homeostatic Drives -->
+    <rect x="325" y="258" width="270" height="166" rx="14" fill="rgba(15,23,42,0.82)" stroke="rgba(168,85,247,0.40)" stroke-width="1.2"/>
+    <rect x="325" y="258" width="270" height="3" rx="1.5" fill="#A855F7"/>
+    <text x="341" y="281" class="mono" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#C084FC">02B · IDLE CONSOLIDATION</text>
+    <text x="341" y="300" class="ui" font-size="12.5" font-weight="700" fill="#F8FAFC">Wakeful-Rest DMN &amp; 4 Drives</text>
+
+    <!-- Animated REM Loop Icon -->
+    <g transform="translate(566, 286)">
+      <circle cx="0" cy="0" r="11" fill="rgba(168,85,247,0.14)" stroke="rgba(192,132,252,0.4)" stroke-width="1"/>
+      <g class="rem-spin">
+        <path d="M -5 -2 A 5.5 5.5 0 0 1 5 -2" fill="none" stroke="#E9D5FF" stroke-width="1.4" stroke-linecap="round"/>
+        <path d="M 5 2 A 5.5 5.5 0 0 1 -5 2" fill="none" stroke="#38BDF8" stroke-width="1.4" stroke-linecap="round"/>
+      </g>
+    </g>
+
+    <!-- 2x2 Drive Chips -->
+    <rect x="339" y="314" width="116" height="44" rx="7" fill="rgba(168,85,247,0.10)" stroke="rgba(168,85,247,0.32)" stroke-width="1"/>
+    <text x="397" y="340" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#F3E8FF">3-Stage REM</text>
+
+    <rect x="465" y="314" width="116" height="44" rx="7" fill="rgba(56,189,248,0.10)" stroke="rgba(56,189,248,0.32)" stroke-width="1"/>
+    <text x="523" y="333" text-anchor="middle" class="ui" font-size="10" font-weight="600" fill="#E0F2FE">"Aha!" Prospective</text>
+    <text x="523" y="347" text-anchor="middle" class="ui" font-size="10" font-weight="600" fill="#7DD3FC">Queue</text>
+
+    <rect x="339" y="366" width="116" height="44" rx="7" fill="rgba(16,185,129,0.10)" stroke="rgba(16,185,129,0.32)" stroke-width="1"/>
+    <text x="397" y="385" text-anchor="middle" class="ui" font-size="10" font-weight="600" fill="#D1FAE5">Epistemic Shield</text>
+    <text x="397" y="399" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#34D399">58/58</text>
+
+    <rect x="465" y="366" width="116" height="44" rx="7" fill="rgba(148,163,184,0.10)" stroke="rgba(148,163,184,0.28)" stroke-width="1"/>
+    <text x="523" y="385" text-anchor="middle" class="ui" font-size="10" font-weight="600" fill="#E2E8F0">Rac1/Cofilin</text>
+    <text x="523" y="399" text-anchor="middle" class="ui" font-size="10" fill="#94A3B8">Pruning</text>
+  </g>
+
+  <!-- STAGE 3 (x=640..900): Recall & Subconscious -->
+  <g>
+    <!-- Top Card: 4-Pathway Ecphory -->
+    <rect x="640" y="84" width="260" height="158" rx="14" fill="rgba(15,23,42,0.82)" stroke="rgba(56,189,248,0.40)" stroke-width="1.2"/>
+    <rect x="640" y="84" width="260" height="3" rx="1.5" fill="#38BDF8"/>
+    <text x="656" y="108" class="mono" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#38BDF8">03A · FAST RETRIEVAL</text>
+    <text x="656" y="128" class="ui" font-size="13.5" font-weight="700" fill="#F8FAFC">4-Pathway Ecphory</text>
+
+    <!-- 4 Pathways -->
+    <rect x="654" y="140" width="112" height="24" rx="6" fill="rgba(56,189,248,0.12)" stroke="rgba(56,189,248,0.32)" stroke-width="1"/>
+    <text x="710" y="156" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#E0F2FE">Dense</text>
+
+    <rect x="774" y="140" width="112" height="24" rx="6" fill="rgba(99,102,241,0.12)" stroke="rgba(129,140,248,0.32)" stroke-width="1"/>
+    <text x="830" y="156" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#E0E7FF">BM25</text>
+
+    <rect x="654" y="170" width="112" height="30" rx="6" fill="rgba(16,185,129,0.12)" stroke="rgba(16,185,129,0.32)" stroke-width="1"/>
+    <text x="710" y="183" text-anchor="middle" class="mono" font-size="9.5" font-weight="600" fill="#D1FAE5">&lt;5ms Hypergraph</text>
+    <text x="710" y="195" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#34D399">PPR</text>
+
+    <rect x="774" y="170" width="112" height="30" rx="6" fill="rgba(168,85,247,0.12)" stroke="rgba(168,85,247,0.32)" stroke-width="1"/>
+    <text x="830" y="189" text-anchor="middle" class="ui" font-size="10" font-weight="600" fill="#F3E8FF">Proustian Cues</text>
+
+    <!-- Monitor Bar -->
+    <rect x="654" y="208" width="232" height="24" rx="6" fill="rgba(15,23,42,0.9)" stroke="#334155" stroke-width="1"/>
+    <text x="770" y="224" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#7DD3FC">→ vlPFC &amp; CA1 Monitor</text>
+
+    <!-- Bottom Card: Continuous Subconscious Recall -->
+    <rect x="640" y="266" width="260" height="158" rx="14" fill="rgba(15,23,42,0.82)" stroke="rgba(16,185,129,0.45)" stroke-width="1.2"/>
+    <rect x="640" y="266" width="260" height="3" rx="1.5" fill="#10B981"/>
+    <text x="656" y="290" class="mono" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#34D399">03B · MID-STREAM PROBE</text>
+    <text x="656" y="309" class="ui" font-size="13" font-weight="700" fill="#F8FAFC">Continuous Subconscious Recall</text>
+
+    <rect x="654" y="321" width="232" height="26" rx="6" fill="rgba(16,185,129,0.12)" stroke="rgba(16,185,129,0.35)" stroke-width="1"/>
+    <text x="770" y="338" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#A7F3D0">&lt;0.25ms Hidden Projector</text>
+
+    <rect x="654" y="353" width="232" height="26" rx="6" fill="rgba(56,189,248,0.10)" stroke="rgba(56,189,248,0.30)" stroke-width="1"/>
+    <text x="770" y="370" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#E0F2FE">Leaky Accumulator</text>
+
+    <rect x="654" y="385" width="232" height="26" rx="6" fill="rgba(99,102,241,0.12)" stroke="rgba(129,140,248,0.32)" stroke-width="1"/>
+    <text x="770" y="402" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#E0E7FF">Boundary DeliveryGate</text>
+  </g>
+
+  <!-- STAGE 4 (x=945..1160): Steering & Plasticity -->
+  <g>
+    <!-- Top Card: ActiveCML 4-Depth -->
+    <rect x="945" y="84" width="215" height="166" rx="14" fill="rgba(15,23,42,0.82)" stroke="rgba(99,102,241,0.45)" stroke-width="1.2"/>
+    <rect x="945" y="84" width="215" height="3" rx="1.5" fill="#6366F1"/>
+    <text x="960" y="108" class="mono" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#A5B4FC">04A · MODEL STEERING</text>
+    <text x="960" y="128" class="ui" font-size="13.5" font-weight="700" fill="#F8FAFC">ActiveCML 4-Depth</text>
+
+    <rect x="959" y="140" width="187" height="22" rx="5" fill="rgba(56,189,248,0.10)" stroke="rgba(56,189,248,0.28)" stroke-width="1"/>
+    <text x="1052" y="155" text-anchor="middle" class="mono" font-size="10.5" fill="#E0F2FE">Logit Bias / kNN-LM</text>
+
+    <rect x="959" y="166" width="187" height="22" rx="5" fill="rgba(99,102,241,0.12)" stroke="rgba(129,140,248,0.30)" stroke-width="1"/>
+    <text x="1052" y="181" text-anchor="middle" class="mono" font-size="10.5" fill="#E0E7FF">Residual CAA</text>
+
+    <rect x="959" y="192" width="187" height="22" rx="5" fill="rgba(16,185,129,0.12)" stroke="rgba(16,185,129,0.30)" stroke-width="1"/>
+    <text x="1052" y="207" text-anchor="middle" class="mono" font-size="10.5" fill="#D1FAE5">Delta-RoPE KV</text>
+
+    <rect x="959" y="218" width="187" height="22" rx="5" fill="rgba(168,85,247,0.12)" stroke="rgba(168,85,247,0.30)" stroke-width="1"/>
+    <text x="1052" y="233" text-anchor="middle" class="mono" font-size="10.5" fill="#F3E8FF">LoRA</text>
+
+    <!-- Bottom Card: Preplay & VTA RPE -->
+    <rect x="945" y="274" width="215" height="150" rx="14" fill="rgba(15,23,42,0.82)" stroke="rgba(168,85,247,0.40)" stroke-width="1.2"/>
+    <rect x="945" y="274" width="215" height="3" rx="1.5" fill="#A855F7"/>
+    <text x="960" y="298" class="mono" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#C084FC">04B · PLASTICITY</text>
+    <text x="960" y="318" class="ui" font-size="13.5" font-weight="700" fill="#F8FAFC">Preplay &amp; VTA RPE</text>
+
+    <rect x="959" y="332" width="187" height="36" rx="7" fill="rgba(168,85,247,0.10)" stroke="rgba(168,85,247,0.32)" stroke-width="1"/>
+    <text x="1052" y="348" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#F3E8FF">/simulate</text>
+    <text x="1052" y="362" text-anchor="middle" class="ui" font-size="10" fill="#CBD5E1">Safety preplay rollouts</text>
+
+    <rect x="959" y="376" width="187" height="36" rx="7" fill="rgba(16,185,129,0.10)" stroke="rgba(16,185,129,0.32)" stroke-width="1"/>
+    <text x="1052" y="392" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#34D399">/feedback</text>
+    <text x="1052" y="406" text-anchor="middle" class="ui" font-size="10" fill="#CBD5E1">Procedural Skills &amp; RPE</text>
+  </g>
+
+  <!-- CONNECTIONS & ANIMATED LIGHT PULSES -->
+  <g>
+    <!-- Stage 1 -> Stage 2 Top -->
+    <path d="M 280 164 C 300 164, 305 160, 323 160" fill="none" stroke="rgba(56,189,248,0.65)" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+    <!-- Stage 2 Top <-> Stage 2 Bottom (DMN Consolidation Loop) -->
+    <path d="M 432 234 C 432 245, 432 248, 432 256" fill="none" stroke="rgba(168,85,247,0.65)" stroke-width="1.6" marker-end="url(#arrowViolet)"/>
+    <path d="M 488 258 C 488 247, 488 244, 488 236" fill="none" stroke="rgba(129,140,248,0.65)" stroke-width="1.6" marker-end="url(#arrowIndigo)"/>
+    <!-- Stage 2 Top -> Stage 3 Top -->
+    <path d="M 595 160 C 615 160, 620 160, 638 160" fill="none" stroke="rgba(129,140,248,0.70)" stroke-width="1.8" marker-end="url(#arrowIndigo)"/>
+    <!-- Stage 2 Top -> Stage 3 Bottom -->
+    <path d="M 595 196 C 620 196, 616 335, 638 335" fill="none" stroke="rgba(16,185,129,0.55)" stroke-width="1.6" class="flow-dash" marker-end="url(#arrowEmerald)"/>
+    <!-- Stage 3 Top -> Stage 4 Top -->
+    <path d="M 900 160 C 920 160, 925 160, 943 160" fill="none" stroke="rgba(56,189,248,0.70)" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+    <!-- Stage 3 Bottom -> Stage 4 Top -->
+    <path d="M 900 335 C 924 335, 920 202, 943 202" fill="none" stroke="rgba(16,185,129,0.70)" stroke-width="1.8" marker-end="url(#arrowEmerald)"/>
+    <!-- Stage 4 Top -> Stage 4 Bottom -->
+    <path d="M 1052 250 L 1052 272" fill="none" stroke="rgba(168,85,247,0.65)" stroke-width="1.6" marker-end="url(#arrowViolet)"/>
+
+    <!-- VTA RPE & DMN Feedback Loop along bottom (Stage 4 Bottom -> Stage 2 Bottom) -->
+    <path d="M 1052 424 C 1052 456, 460 458, 460 426" fill="none" stroke="rgba(168,85,247,0.60)" stroke-width="1.8" class="flow-dash" marker-end="url(#arrowViolet)"/>
+    <rect x="634" y="438" width="292" height="22" rx="11" fill="#0B1120" stroke="rgba(168,85,247,0.38)" stroke-width="1"/>
+    <text x="780" y="453" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#E9D5FF">VTA RPE &amp; DMN Consolidation Feedback</text>
+
+    <!-- Forward Recall Path Pulse -->
+    <circle r="4" fill="#38BDF8" filter="url(#pulseGlow)">
+      <animateMotion path="M 280 164 C 300 164, 305 160, 323 160 L 595 160 C 615 160, 620 160, 638 160 L 900 160 C 920 160, 925 160, 943 160" dur="3.6s" repeatCount="indefinite"/>
+    </circle>
+
+    <!-- Subconscious Mid-Stream Pulse -->
+    <circle r="3.8" fill="#10B981" filter="url(#pulseGlow)">
+      <animateMotion path="M 595 196 C 620 196, 616 335, 638 335 L 900 335 C 924 335, 920 202, 943 202" dur="3.4s" repeatCount="indefinite"/>
+    </circle>
+
+    <!-- DMN / VTA RPE Feedback Pulse -->
+    <circle r="3.8" fill="#C084FC" filter="url(#pulseGlow)">
+      <animateMotion path="M 1052 424 C 1052 456, 460 458, 460 426" dur="3.2s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+</svg>
