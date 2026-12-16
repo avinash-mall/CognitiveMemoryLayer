@@ -263,6 +263,27 @@ def _maybe_add_include_pending(
         kwargs["include_pending"] = inc
 
 
+def _maybe_add_probe_only(
+    kwargs: dict[str, Any], body: ReadMemoryRequest, orchestrator: Any
+) -> None:
+    """Forward probe_only (or fallback record_access=False) to orchestrator.read when supported."""
+    probe = bool(getattr(body, "probe_only", False))
+    try:
+        sig = inspect.signature(orchestrator.read)
+        params = sig.parameters
+        has_explicit = "probe_only" in params
+        has_rec_access = "record_access" in params
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        has_explicit = False
+        has_rec_access = False
+        has_var_kw = False
+    if has_explicit or (probe and has_var_kw):
+        kwargs["probe_only"] = probe
+    elif probe and has_rec_access:
+        kwargs["record_access"] = False
+
+
 async def _execute_read_memory(
     *,
     tenant_id: str,
@@ -296,6 +317,7 @@ async def _execute_read_memory(
     if getattr(body, "target_model", None) is not None:
         read_kwargs["target_model"] = body.target_model
     _maybe_add_include_pending(read_kwargs, body, orchestrator)
+    _maybe_add_probe_only(read_kwargs, body, orchestrator)
     packet = await orchestrator.read(**read_kwargs)
     elapsed_ms = (datetime.now(UTC) - start).total_seconds() * 1000
 
@@ -691,6 +713,7 @@ async def read_memory_stream(
             if getattr(body, "target_model", None) is not None:
                 stream_kwargs["target_model"] = body.target_model
             _maybe_add_include_pending(stream_kwargs, body, orchestrator)
+            _maybe_add_probe_only(stream_kwargs, body, orchestrator)
             packet = await orchestrator.read(**stream_kwargs)
             for mem in packet.all_memories:
                 item = _to_memory_item(mem)

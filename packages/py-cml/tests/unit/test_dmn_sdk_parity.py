@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import importlib.util
 import inspect
 import json
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -982,3 +983,327 @@ def test_dmn_and_active_cml_failure_code_operation_classification() -> None:
     ):
         assert classify_failure_code(422, operation=read_op) == OpFailureCode.READ_SCHEMA_REJECTED
         assert classify_failure_code(504, operation=read_op) == OpFailureCode.READ_TIMEOUT
+
+
+def test_read_probe_only_request_and_wire_body_parity() -> None:
+    """ReadMemoryRequest and build_read_body/build_read_stream_body preserve probe_only wire parity."""
+    import cml._endpoints as ep
+    from cml.models.requests import ReadRequest
+    from cml_contracts.models import ReadMemoryRequest
+
+    server_schemas = _load_server_schemas_module()
+    assert ReadMemoryRequest is ReadRequest
+    assert server_schemas.ReadMemoryRequest is ReadMemoryRequest
+
+    assert ReadMemoryRequest(query="q").probe_only is False
+    assert ReadMemoryRequest(query="q", probe_only=True).probe_only is True
+
+    default_body = ep.build_read_body("q")
+    assert "probe_only" not in default_body
+    false_body = ep.build_read_body("q", probe_only=False)
+    assert "probe_only" not in false_body
+    true_body = ep.build_read_body("q", probe_only=True)
+    assert true_body["probe_only"] is True
+
+    default_stream_body = ep.build_read_stream_body("q")
+    assert "probe_only" not in default_stream_body
+    false_stream_body = ep.build_read_stream_body("q", probe_only=False)
+    assert "probe_only" not in false_stream_body
+    true_stream_body = ep.build_read_stream_body("q", probe_only=True)
+    assert true_stream_body["probe_only"] is True
+
+
+def test_read_probe_only_five_client_signature_parity() -> None:
+    """All sync, async, and embedded read/read_safe/read_stream signatures expose probe_only=False."""
+    targets = (
+        (CognitiveMemoryLayer, "read"),
+        (CognitiveMemoryLayer, "read_safe"),
+        (CognitiveMemoryLayer, "read_stream"),
+        (AsyncCognitiveMemoryLayer, "read"),
+        (AsyncCognitiveMemoryLayer, "read_safe"),
+        (AsyncCognitiveMemoryLayer, "read_stream"),
+        (EmbeddedCognitiveMemoryLayer, "read"),
+    )
+    for cls, method_name in targets:
+        params = inspect.signature(getattr(cls, method_name)).parameters
+        assert "probe_only" in params, f"{cls.__name__}.{method_name} missing probe_only"
+        param = params["probe_only"]
+        assert param.kind == inspect.Parameter.KEYWORD_ONLY
+        assert param.default is False
+
+
+def test_sync_read_probe_only_http_transport(cml_config: CMLConfig) -> None:
+    """CognitiveMemoryLayer and NamespacedClient transmit probe_only=True and omit by default."""
+    recorded: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body: dict[str, Any] | None = (
+            json.loads(request.content.decode("utf-8")) if request.content else None
+        )
+        recorded.append((request.method, request.url.path, body))
+        if request.url.path == "/api/v1/memory/read":
+            return httpx.Response(
+                200,
+                json={"query": "q", "memories": [], "total_count": 0, "elapsed_ms": 1.0},
+            )
+        if request.url.path == "/api/v1/memory/read/stream":
+            return httpx.Response(
+                200,
+                content=b"event: done\ndata: {}\n\n",
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(404, json={"detail": f"Unhandled {request.url.path}"})
+
+    client = CognitiveMemoryLayer(config=cml_config)
+    client._transport._client = httpx.Client(
+        transport=httpx.MockTransport(handler),
+        base_url=cml_config.base_url,
+        headers=client._transport._build_headers(),
+    )
+    try:
+        client.read("q")
+        client.read("q", probe_only=True)
+        client.read_safe("q", probe_only=True)
+        assert list(client.read_stream("q", probe_only=True)) == []
+
+        ns = client.with_namespace("ns-probe")
+        assert isinstance(ns, NamespacedClient)
+        ns.read("q", probe_only=True)
+        assert list(ns.read_stream("q", probe_only=True)) == []
+    finally:
+        client.close()
+
+    assert recorded[0][0:2] == ("POST", "/api/v1/memory/read")
+    assert recorded[0][2] is not None and "probe_only" not in recorded[0][2]
+
+    for idx in (1, 2):
+        assert recorded[idx][0:2] == ("POST", "/api/v1/memory/read")
+        assert recorded[idx][2] is not None and recorded[idx][2]["probe_only"] is True
+    assert recorded[3][0:2] == ("POST", "/api/v1/memory/read/stream")
+    assert recorded[3][2] is not None and recorded[3][2]["probe_only"] is True
+
+    assert recorded[4][0:2] == ("POST", "/api/v1/memory/read")
+    assert recorded[4][2] is not None
+    assert recorded[4][2]["probe_only"] is True
+    assert recorded[4][2]["namespace"] == "ns-probe"
+    assert recorded[5][0:2] == ("POST", "/api/v1/memory/read/stream")
+    assert recorded[5][2] is not None and recorded[5][2]["probe_only"] is True
+
+
+@pytest.mark.asyncio
+async def test_async_read_probe_only_http_transport(cml_config: CMLConfig) -> None:
+    """AsyncCognitiveMemoryLayer and AsyncNamespacedClient transmit probe_only=True and omit by default."""
+    recorded: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body: dict[str, Any] | None = (
+            json.loads(request.content.decode("utf-8")) if request.content else None
+        )
+        recorded.append((request.method, request.url.path, body))
+        if request.url.path == "/api/v1/memory/read":
+            return httpx.Response(
+                200,
+                json={"query": "q", "memories": [], "total_count": 0, "elapsed_ms": 1.0},
+            )
+        if request.url.path == "/api/v1/memory/read/stream":
+            return httpx.Response(
+                200,
+                content=b"event: done\ndata: {}\n\n",
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(404, json={"detail": f"Unhandled {request.url.path}"})
+
+    client = AsyncCognitiveMemoryLayer(config=cml_config)
+    client._transport._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url=cml_config.base_url,
+        headers=client._transport._build_headers(),
+    )
+    try:
+        await client.read("q")
+        await client.read("q", probe_only=True)
+        await client.read_safe("q", probe_only=True)
+        assert [item async for item in client.read_stream("q", probe_only=True)] == []
+
+        ns = client.with_namespace("ns-async-probe")
+        assert isinstance(ns, AsyncNamespacedClient)
+        await ns.read("q", probe_only=True)
+        assert [item async for item in ns.read_stream("q", probe_only=True)] == []
+    finally:
+        await client.close()
+
+    assert recorded[0][0:2] == ("POST", "/api/v1/memory/read")
+    assert recorded[0][2] is not None and "probe_only" not in recorded[0][2]
+
+    for idx in (1, 2):
+        assert recorded[idx][0:2] == ("POST", "/api/v1/memory/read")
+        assert recorded[idx][2] is not None and recorded[idx][2]["probe_only"] is True
+    assert recorded[3][0:2] == ("POST", "/api/v1/memory/read/stream")
+    assert recorded[3][2] is not None and recorded[3][2]["probe_only"] is True
+
+    assert recorded[4][0:2] == ("POST", "/api/v1/memory/read")
+    assert recorded[4][2] is not None
+    assert recorded[4][2]["probe_only"] is True
+    assert recorded[4][2]["namespace"] == "ns-async-probe"
+    assert recorded[5][0:2] == ("POST", "/api/v1/memory/read/stream")
+    assert recorded[5][2] is not None and recorded[5][2]["probe_only"] is True
+
+
+@pytest.mark.asyncio
+async def test_fastapi_read_probe_only_forwards_and_preserves_activity_tracking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST /api/v1/memory/read forwards probe_only=True and does not disturb activity tracking."""
+    pytest.importorskip("fastapi")
+    from fastapi import FastAPI
+
+    from src.api import routes
+    from src.api.auth import AuthContext
+
+    _configure_no_env_llm(monkeypatch)
+    tenant_id = "api-probe-tenant"
+    cfg = EmbeddedConfig(
+        db_path=":memory:",
+        embedding_provider="mock",
+        tenant_id=tenant_id,
+        auto_dmn=False,
+    )
+    async with EmbeddedCognitiveMemoryLayer(config=cfg) as mem:
+        await mem.write("Alice scheduled a dental root canal at Harborview Clinic next week.")
+
+        orig_read = mem._orchestrator.read
+        forwarded_kwargs: list[dict[str, Any]] = []
+
+        @functools.wraps(orig_read)
+        async def _spy_read(*args: Any, **kwargs: Any) -> Any:
+            forwarded_kwargs.append(dict(kwargs))
+            return await orig_read(*args, **kwargs)
+
+        mem._orchestrator.read = _spy_read  # type: ignore[method-assign]
+
+        tracker = mem._orchestrator.dmn_worker.activity_tracker
+        backdated_at = datetime.now(UTC) - timedelta(seconds=120)
+        tracker._last_activity_at[tenant_id] = backdated_at
+        quiet_before = tracker.quiet_seconds(tenant_id)
+
+        mini_app = FastAPI()
+        mini_app.include_router(routes.router, prefix="/api/v1")
+        mini_app.dependency_overrides[routes.get_auth_context] = lambda: AuthContext(
+            tenant_id=tenant_id,
+            can_read=True,
+            can_write=True,
+            can_admin=False,
+        )
+        mini_app.dependency_overrides[routes.get_orchestrator] = lambda: mem._orchestrator
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=mini_app),
+            base_url="http://testserver",
+        ) as api_client:
+            probe_resp = await api_client.post(
+                "/api/v1/memory/read",
+                json={"query": "dental root canal", "fast_mode": True, "probe_only": True},
+            )
+            assert probe_resp.status_code == 200
+            assert forwarded_kwargs[-1].get("probe_only") is True
+            assert tracker.in_flight_count(tenant_id) == 0
+            assert tracker.last_activity_at(tenant_id) == backdated_at
+            assert tracker.quiet_seconds(tenant_id) >= quiet_before
+
+            commit_resp = await api_client.post(
+                "/api/v1/memory/read",
+                json={"query": "dental root canal", "fast_mode": True},
+            )
+            assert commit_resp.status_code == 200
+            assert forwarded_kwargs[-1].get("probe_only") is False
+            assert tracker.in_flight_count(tenant_id) == 0
+            last_after = tracker.last_activity_at(tenant_id)
+            assert last_after is not None and last_after > backdated_at
+            assert tracker.quiet_seconds(tenant_id) < 5.0
+
+
+@pytest.mark.asyncio
+async def test_embedded_sqlite_wal_read_probe_only_non_consuming_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EmbeddedCognitiveMemoryLayer.read(probe_only=True) preserves quiet_seconds, trigger fire budget, and access_count."""
+    _configure_no_env_llm(monkeypatch)
+    db_file = tmp_path / "probe_only_dmn.db"
+    cfg = EmbeddedConfig(
+        db_path=str(db_file),
+        embedding_provider="mock",
+        auto_dmn=False,
+    )
+    mock_llm = _DeterministicDMNLLMClient()
+
+    async with EmbeddedCognitiveMemoryLayer(config=cfg) as mem:
+        assert mem._sqlite_store is not None and mem._sqlite_store._db is not None
+        async with mem._sqlite_store._db.execute("PRAGMA journal_mode") as cursor:
+            row = await cursor.fetchone()
+        assert row is not None and str(row[0]).lower() == "wal"
+
+        w1 = await mem.write(
+            "Alice booked a dental root canal procedure at Harborview Clinic next Thursday."
+        )
+        w2 = await mem.write(
+            "Alice carries a medical alert card noting severe allergy to lidocaine anesthetic."
+        )
+
+        mem._orchestrator.dmn_worker.mind_wanderer.llm_client = mock_llm
+        mem._orchestrator.dmn_worker.llm_client = mock_llm
+
+        dmn_res = await mem.dmn_run(force=True, run_rem_chain=False)
+        assert isinstance(dmn_res, DMNRunResponse)
+        assert dmn_res.prospective_triggers_armed == 1
+        assert len(dmn_res.insights) == 1
+        cue_query = dmn_res.insights[0].condition_cue
+        trigger_id = dmn_res.insights[0].prospective_memory_id
+        assert cue_query
+        assert trigger_id is not None
+
+        status_before = await mem.dmn_status()
+        assert status_before.armed_triggers_count == 1
+
+        tracker = mem._orchestrator.dmn_worker.activity_tracker
+        tenant_id = mem._config.tenant_id
+        backdated_at = datetime.now(UTC) - timedelta(seconds=120)
+        tracker._last_activity_at[tenant_id] = backdated_at
+        quiet_before = tracker.quiet_seconds(tenant_id)
+
+        async with mem._sqlite_store._db.execute(
+            "SELECT id, access_count FROM memories WHERE id IN (?, ?)",
+            (str(w1.memory_id), str(w2.memory_id)),
+        ) as cursor:
+            initial_rows = await cursor.fetchall()
+        assert len(initial_rows) == 2
+        assert all(int(r[1] or 0) == 0 for r in initial_rows)
+
+        # Speculative probe must not disturb quiet_seconds, trigger budget, or access_count
+        probe_resp = await mem.read(cue_query, fast_mode=True, probe_only=True)
+        assert probe_resp.query == cue_query
+        assert tracker.in_flight_count(tenant_id) == 0
+        assert tracker.last_activity_at(tenant_id) == backdated_at
+        assert tracker.quiet_seconds(tenant_id) >= quiet_before
+
+        status_after_probe = await mem.dmn_status()
+        assert status_after_probe.armed_triggers_count == 1
+
+        async with mem._sqlite_store._db.execute(
+            "SELECT id, access_count FROM memories WHERE id IN (?, ?)",
+            (str(w1.memory_id), str(w2.memory_id)),
+        ) as cursor:
+            probe_rows = await cursor.fetchall()
+        assert len(probe_rows) == 2
+        assert all(int(r[1] or 0) == 0 for r in probe_rows)
+
+        # Committed read (probe_only=False) surfaces the trigger and consumes its max_fires=1 budget
+        commit_resp = await mem.read(cue_query, fast_mode=True, probe_only=False)
+        surfaced_ids = {str(m.id) for m in commit_resp.memories}
+        assert str(trigger_id) in surfaced_ids
+
+        status_after_commit = await mem.dmn_status()
+        assert status_after_commit.armed_triggers_count == 0
+        last_after = tracker.last_activity_at(tenant_id)
+        assert last_after is not None and last_after > backdated_at
+        assert tracker.quiet_seconds(tenant_id) < 5.0

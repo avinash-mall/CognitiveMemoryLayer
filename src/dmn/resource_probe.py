@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import os
 import re
 import time
@@ -25,9 +26,13 @@ logger = get_logger(__name__)
 _PROM_LINE_RE = re.compile(
     r"^([a-zA-Z0-9_:]+)(?:\{[^}]*\})?\s+([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?:\s+\d+)?$"
 )
-_RUNNING_METRICS = frozenset({"vllm:num_requests_running", "sglang:num_running_reqs"})
-_WAITING_METRICS = frozenset({"vllm:num_requests_waiting", "sglang:num_queue_reqs"})
-_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0"})
+_RUNNING_METRICS = frozenset(
+    {"vllm:num_requests_running", "sglang:num_running_reqs", "basalt_requests_running"}
+)
+_WAITING_METRICS = frozenset(
+    {"vllm:num_requests_waiting", "sglang:num_queue_reqs", "basalt_requests_waiting"}
+)
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1"})
 
 
 def resolve_dmn_settings(settings: Any | None = None) -> tuple[Any, bool]:
@@ -267,6 +272,32 @@ class ResourceProbe:
                 waiting += float(val_str)
         return round(running), round(waiting)
 
+    @staticmethod
+    def _parse_inference_queue_metrics(body: str) -> tuple[int, int]:
+        if body.lstrip().startswith("{"):
+            data = json.loads(body)
+            live = data.get("live") if isinstance(data, dict) else None
+            engine = data.get("engine") if isinstance(data, dict) else None
+            slots = live.get("slots") if isinstance(live, dict) else None
+            running = (
+                slots.get("active")
+                if isinstance(slots, dict) and "active" in slots
+                else (
+                    engine.get("running") if isinstance(engine, dict) and "running" in engine else 0
+                )
+            )
+            waiting = (
+                live.get("queued")
+                if isinstance(live, dict) and "queued" in live and live.get("queued") is not None
+                else (
+                    slots.get("queue_depth")
+                    if isinstance(slots, dict) and "queue_depth" in slots
+                    else 0
+                )
+            )
+            return max(0, int(running or 0)), max(0, int(waiting or 0))
+        return ResourceProbe._parse_prometheus_queue_metrics(body)
+
     async def _probe_inference_queue(self) -> tuple[int | None, int | None]:
         if not self.check_inference_metrics:
             return None, None
@@ -274,11 +305,11 @@ class ResourceProbe:
         if not metrics_url:
             return None, None
         try:
-            async with httpx.AsyncClient(timeout=0.3) as client:
+            async with httpx.AsyncClient(timeout=0.3, headers={"Accept": "text/plain"}) as client:
                 resp = await client.get(metrics_url)
             if resp.status_code != 200:
                 return None, None
-            return self._parse_prometheus_queue_metrics(resp.text)
+            return self._parse_inference_queue_metrics(resp.text)
         except Exception:
             return None, None
 

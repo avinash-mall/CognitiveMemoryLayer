@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -308,6 +309,135 @@ class TestResourceProbe:
         if not expected_eligible:
             assert snap.block_reason is not None
             assert snap.block_reason.startswith("inference_queue_busy:")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("running", "waiting", "expected_eligible"),
+        [
+            (1, 0, False),
+            (0, 2, False),
+            (0, 0, True),
+        ],
+    )
+    async def test_inference_metrics_basalt_prometheus_gauges_and_accept_header(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        running: int,
+        waiting: int,
+        expected_eligible: bool,
+    ) -> None:
+        meminfo, loadavg = _write_proc_files(tmp_path, mem_available_mb=16384)
+        probe = ResourceProbe(
+            min_mem_available_mb=4096,
+            max_cpu_load_ratio=None,
+            check_inference_metrics=True,
+            llm_base_url="http://127.0.0.1:8001/v1",
+            cache_ttl_seconds=0.0,
+            proc_meminfo_path=meminfo,
+            proc_loadavg_path=loadavg,
+        )
+        probe._gpu_unavailable = True
+
+        prom_body = (
+            "# HELP basalt_requests_running Active requests\n"
+            f'basalt_requests_running{{model_name="qwen4-35b-a3b"}} {running}\n'
+            "# HELP basalt_requests_waiting Queued requests\n"
+            f'basalt_requests_waiting{{model_name="qwen4-35b-a3b"}} {waiting}\n'
+        )
+        seen_client_kwargs: list[dict[str, Any]] = []
+        seen_urls: list[str] = []
+
+        class _FakeAsyncClient:
+            def __init__(self, **kwargs: Any) -> None:
+                seen_client_kwargs.append(kwargs)
+
+            async def __aenter__(self) -> _FakeAsyncClient:
+                return self
+
+            async def __aexit__(self, *_exc: Any) -> None:
+                return None
+
+            async def get(self, url: str) -> SimpleNamespace:
+                seen_urls.append(url)
+                return SimpleNamespace(status_code=200, text=prom_body)
+
+        monkeypatch.setattr("src.dmn.resource_probe.httpx.AsyncClient", _FakeAsyncClient)
+        snap = await probe.probe(force_refresh=True)
+        assert seen_urls == ["http://127.0.0.1:8001/metrics"]
+        assert len(seen_client_kwargs) == 1
+        assert seen_client_kwargs[0].get("headers") == {"Accept": "text/plain"}
+        assert snap.eligible is expected_eligible
+        assert snap.inference_running == running
+        assert snap.inference_waiting == waiting
+        if expected_eligible:
+            assert snap.block_reason is None
+        else:
+            assert snap.block_reason is not None
+            assert snap.block_reason.startswith("inference_queue_busy:")
+
+    @pytest.mark.asyncio
+    async def test_inference_metrics_json_fallback(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        meminfo, loadavg = _write_proc_files(tmp_path, mem_available_mb=16384)
+        probe = ResourceProbe(
+            min_mem_available_mb=4096,
+            max_cpu_load_ratio=None,
+            check_inference_metrics=True,
+            llm_base_url="http://127.0.0.1:8001/v1",
+            cache_ttl_seconds=0.0,
+            proc_meminfo_path=meminfo,
+            proc_loadavg_path=loadavg,
+        )
+        probe._gpu_unavailable = True
+
+        payloads = iter(
+            [
+                json.dumps(
+                    {
+                        "engine": {"running": 0},
+                        "live": {"queued": 2, "slots": {"active": 1, "queue_depth": 2}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "engine": {"running": 0},
+                        "live": {"queued": 0, "slots": {"active": 0, "queue_depth": 0}},
+                    }
+                ),
+            ]
+        )
+
+        class _FakeAsyncClient:
+            def __init__(self, **_kwargs: Any) -> None:
+                pass
+
+            async def __aenter__(self) -> _FakeAsyncClient:
+                return self
+
+            async def __aexit__(self, *_exc: Any) -> None:
+                return None
+
+            async def get(self, _url: str) -> SimpleNamespace:
+                return SimpleNamespace(status_code=200, text=next(payloads))
+
+        monkeypatch.setattr("src.dmn.resource_probe.httpx.AsyncClient", _FakeAsyncClient)
+
+        snap_busy = await probe.probe(force_refresh=True)
+        assert snap_busy.eligible is False
+        assert snap_busy.inference_running == 1
+        assert snap_busy.inference_waiting == 2
+        assert snap_busy.block_reason is not None
+        assert snap_busy.block_reason.startswith("inference_queue_busy:")
+
+        snap_idle = await probe.probe(force_refresh=True)
+        assert snap_idle.eligible is True
+        assert snap_idle.inference_running == 0
+        assert snap_idle.inference_waiting == 0
+        assert snap_idle.block_reason is None
 
 
 class TestSalienceActivityAndPreemption:

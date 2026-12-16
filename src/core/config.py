@@ -746,11 +746,19 @@ class DMNSettings(BaseSettings):
     )
     outreach_webhook_allowed_hosts: list[str] = Field(
         default_factory=list,
-        description="Optional allowlist of hostnames permitted for outbound DMN outreach webhooks.",
+        description=(
+            "Optional allowlist of hostnames permitted for outbound DMN outreach webhooks. "
+            "Loopback hosts (127.0.0.1, localhost, ::1) are permitted only when explicitly "
+            "listed here and outreach_webhook_allow_http_dev=True."
+        ),
     )
     outreach_webhook_allow_http_dev: bool = Field(
         default=False,
-        description="Allow plain http:// DMN outreach webhooks (development/testing only).",
+        description=(
+            "Allow plain http:// DMN outreach webhooks (development/testing only). "
+            "When True, loopback hosts (127.0.0.1, localhost, ::1) are also permitted if "
+            "explicitly listed in outreach_webhook_allowed_hosts."
+        ),
     )
     drives_enabled: bool = Field(
         default=True,

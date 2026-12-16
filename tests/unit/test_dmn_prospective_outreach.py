@@ -650,6 +650,111 @@ class TestOutreachDispatcherSSEAndSSRF:
             == "https://hooks.example.com/hook"
         )
 
+    def test_validate_webhook_url_ssrf_loopback_exemption_and_dns_rebinding_guard(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _mock_dns(mapping: dict[str, list[tuple[int, str, int]]]) -> None:
+            def _fake_getaddrinfo(
+                host: str, port: int, *_args: Any, **_kwargs: Any
+            ) -> list[tuple[int, int, int, str, tuple[Any, ...]]]:
+                entries = mapping[host]
+                out: list[tuple[int, int, int, str, tuple[Any, ...]]] = []
+                for fam, ip_str, p in entries:
+                    sa = (ip_str, p) if fam == socket.AF_INET else (ip_str, p, 0, 0)
+                    out.append((fam, socket.SOCK_STREAM, 6, "", sa))
+                return out
+
+            monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+
+        _mock_dns(
+            {
+                "127.0.0.1": [(socket.AF_INET, "127.0.0.1", 18789)],
+                "localhost": [
+                    (socket.AF_INET, "127.0.0.1", 18789),
+                    (socket.AF_INET6, "::1", 18789),
+                ],
+                "::1": [(socket.AF_INET6, "::1", 18789)],
+                "evil-rebind.example.com": [(socket.AF_INET, "127.0.0.1", 18789)],
+                "169.254.169.254": [(socket.AF_INET, "169.254.169.254", 80)],
+                "10.0.0.5": [(socket.AF_INET, "10.0.0.5", 80)],
+                "192.168.1.10": [(socket.AF_INET, "192.168.1.10", 80)],
+                "0.0.0.0": [(socket.AF_INET, "0.0.0.0", 18789)],
+            }
+        )
+
+        # Allowed canonical loopback hosts when allow_http_dev=True and explicitly allowlisted
+        assert (
+            validate_webhook_url_ssrf(
+                "http://127.0.0.1:18789/hook",
+                allow_http_dev=True,
+                allowed_hosts=["127.0.0.1"],
+            )
+            == "http://127.0.0.1:18789/hook"
+        )
+        assert (
+            validate_webhook_url_ssrf(
+                "http://localhost:18789/hook",
+                allow_http_dev=True,
+                allowed_hosts=["localhost"],
+            )
+            == "http://localhost:18789/hook"
+        )
+        assert (
+            validate_webhook_url_ssrf(
+                "http://[::1]:18789/hook",
+                allow_http_dev=True,
+                allowed_hosts=["[::1]"],
+            )
+            == "http://[::1]:18789/hook"
+        )
+        assert (
+            validate_webhook_url_ssrf(
+                "http://[::1]:18789/hook",
+                allow_http_dev=True,
+                allowed_hosts=["::1"],
+            )
+            == "http://[::1]:18789/hook"
+        )
+
+        # Blocked when allow_http_dev=True without non-empty allowed_hosts
+        for missing_allow in (None, []):
+            with pytest.raises(ValueError, match="disallowed IP"):
+                validate_webhook_url_ssrf(
+                    "http://127.0.0.1:18789/hook",
+                    allow_http_dev=True,
+                    allowed_hosts=missing_allow,
+                )
+
+        # Blocked when allow_http_dev=False even for https + allowlisted 127.0.0.1
+        with pytest.raises(ValueError, match="disallowed IP"):
+            validate_webhook_url_ssrf(
+                "https://127.0.0.1:18789/hook",
+                allow_http_dev=False,
+                allowed_hosts=["127.0.0.1"],
+            )
+
+        # DNS-rebinding guard: non-loopback hostname resolving to 127.0.0.1 must be blocked
+        with pytest.raises(ValueError, match="disallowed IP"):
+            validate_webhook_url_ssrf(
+                "http://evil-rebind.example.com:18789/hook",
+                allow_http_dev=True,
+                allowed_hosts=["evil-rebind.example.com"],
+            )
+
+        # Link-local, RFC1918 private, and unspecified 0.0.0.0 blocked even when allowlisted
+        for url, host in (
+            ("http://169.254.169.254/latest/meta-data/", "169.254.169.254"),
+            ("http://10.0.0.5/hook", "10.0.0.5"),
+            ("http://192.168.1.10/hook", "192.168.1.10"),
+            ("http://0.0.0.0:18789/hook", "0.0.0.0"),
+        ):
+            with pytest.raises(ValueError, match="disallowed IP"):
+                validate_webhook_url_ssrf(
+                    url,
+                    allow_http_dev=True,
+                    allowed_hosts=[host],
+                )
+
     @pytest.mark.asyncio
     async def test_dispatch_webhook_attaches_valid_hmac_signature_and_no_redirects(
         self, monkeypatch: pytest.MonkeyPatch

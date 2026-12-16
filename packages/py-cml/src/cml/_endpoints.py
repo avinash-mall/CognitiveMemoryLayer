@@ -102,6 +102,7 @@ def build_read_body(
     namespace: str | None = None,
     fast_mode: bool = False,
     target_model: str | None = None,
+    probe_only: bool = False,
 ) -> dict[str, Any]:
     payload = _dump_request(
         ReadRequest,
@@ -117,9 +118,12 @@ def build_read_body(
         namespace=namespace,
         fast_mode=fast_mode,
         target_model=target_model,
+        probe_only=probe_only,
     )
     if not fast_mode:
         payload.pop("fast_mode", None)
+    if not probe_only:
+        payload.pop("probe_only", None)
     return payload
 
 
@@ -135,6 +139,7 @@ def build_read_stream_body(
     namespace: str | None = None,
     fast_mode: bool = False,
     target_model: str | None = None,
+    probe_only: bool = False,
 ) -> dict[str, Any]:
     payload = _dump_request(
         ReadRequest,
@@ -149,9 +154,12 @@ def build_read_stream_body(
         namespace=namespace,
         fast_mode=fast_mode,
         target_model=target_model,
+        probe_only=probe_only,
     )
     if not fast_mode:
         payload.pop("fast_mode", None)
+    if not probe_only:
+        payload.pop("probe_only", None)
     return payload
 
 

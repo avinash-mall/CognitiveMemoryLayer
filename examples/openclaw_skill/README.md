@@ -22,7 +22,8 @@ Integrate [OpenClaw](https://openclaw.ai/) (`openclaw@2026.12.4+`) with the **Co
 | **Phenomenology** | Explicit `memory_search` tool calls & Markdown files (`MEMORY.md`) | **Zero memory tools** — memories surface organically in first-person awareness (`What comes to mind from my lived memory:`) and mid-stream `[Recalled: ...]` / neural hidden-state steering |
 | **Memory taxonomy** | General Markdown notes | Typed records (`episodic_event`, `semantic_fact`, `preference`, `constraint`, `hypothesis`, `state_transition`, `gotcha`, `procedure`) |
 | **Intrinsic injection depths** | Prompt text only | **Depth 3** (KV-cache-safe first-person recollections) + **Depth 2** (calibrated `CrossSpaceProjector` / reverse `HiddenToEmbeddingProjector` residual-stream steering) + **Depth 1** (`logit_bias` priming) |
-| **Continuous subconscious generation** | Static turn prompt | Native `/api/v1/memory/generate` & SSE `/api/v1/memory/generate/stream` (`subconscious=true` default) probe 4 pathways asynchronously every 12 tokens and hot-swap Depth 2 steering or inject mid-`<think>` `[Recalled: ...]` cues at sentence boundaries |
+| **Continuous subconscious generation** | Static turn prompt | Native `/api/v1/memory/generate` & SSE `/api/v1/memory/generate/stream` (`subconscious=true` default) probe 4 pathways asynchronously every 12 tokens and hot-swap Depth 2 steering or inject mid-`<think>` `[Recalled: ...]` cues at sentence boundaries (plus `probe_only: true` on `/api/v1/memory/read` for side-effect-free external bridge probes) |
+| **Homeostatic drives & proactive outreach** | Static heartbeat cron only | Allostatic `DMNWorker` evaluates 4 homeostatic drives (`GET /api/v1/memory/dmn/drives`), arms `dmn_prospective` triggers, streams proactive outreach (`GET /api/v1/memory/dmn/outreach/stream` or loopback webhook), and respects Basalt `/metrics` queue depth (`basalt_requests_running` / `basalt_requests_waiting`) |
 | **Mid-turn stream of consciousness** | Static turn prompt | Dynamically shifts **Depth 2** activation steering and **Depth 1** `logit_bias` mid-turn (`messages[-1].role == "tool"`) as the agent reads articles, posts, or tool outputs |
 | **Human-like reading memory** | None (tool outputs vanish after compaction) | Perceptual spool + deduplicated reading ledger automatically encodes deep-read posts, peer comments, feed scans, and the agent's own replies/reflections after each turn |
 | **Untrusted content quarantine** | Shared Markdown workspace | Hard `source_trust: "untrusted_external"` quarantine in `MemoryOrchestrator.write` and `WindowedMicroSleepConsolidator` prevents external posts from poisoning operator `constraint`s, `preference`s, or `user:*` facts |
@@ -52,8 +53,9 @@ OpenClaw Gateway (:18789, Node.js >= 24.16)
 ActiveCML Intrinsic Bridge (`active_cml_bridge.py` on 127.0.0.1:8002)
   ├─ Never mutates `messages[0]` (preserves static system-prompt + tools KV checkpoint)
   ├─ Step 0: Consumes primed spec -> attaches Depth 1 `logit_bias` + Depth 2 `steering_vectors`
-  ├─ Mid-Turn (`role == "tool"`): Extracts sanitized cognitive cue from tool observation ->
-  │    updates Depth 2 `steering_vectors` + Depth 1 `logit_bias` live (`X-CML-Midturn-Steering: true`)
+  ├─ Mid-Turn (`role == "tool"`) & Mid-`<think>` Speculative Probes:
+  │    ├─ Extracts sanitized cognitive cue -> probes `/memory/read` (`probe_only: true`)
+  │    └─ Updates Depth 2 `steering_vectors` + Depth 1 `logit_bias` live (`X-CML-Midturn-Steering: true`)
   └─ Auto-forces `reasoning_effort: "none"` on OpenClaw compaction calls (`default: "low"`)
   │
   ├───────────────────────────────────────────────┐
@@ -63,10 +65,10 @@ Local Inference Engine (`basalt` on :8000)      CML API (`cml-api` on 127.0.0.1:
   (`n_layers=40, n_embd=2048, hc=4, vocab=248320`) ├─ Calibrated rank-64 `CrossSpaceProjector` (768 -> 2048)
   ├─ Single-slot `kv: int8`, `kv-pool: true`      │    persisted in `.cache/cml_intrinsic/projectors/*.npz`
   ├─ Depth 1: `slot_bias=1` token logit biasing   ├─ `untrusted_external` write/consolidation quarantine
-  ├─ Depth 2: Seed GGUF (`{16, 20, 23, 26}`),     ├─ PostgreSQL + pgvector (`:6432`)
-  │    decode-only CUDA-graph `cvec_update_dynamic`├─ Neo4j Cortical Hypergraph (`:6687`)
-  │    + `live_steered` KV-checkpoint isolation   └─ Redis Working Memory & Cache (`:6379`)
-  └─ Calibration tap: `PROBE tap` / `/v1/internal/tap_hidden`
+  ├─ Depth 2: Seed GGUF (`{16, 20, 23, 26}`),     ├─ Idle DMN (`DMNWorker`) + Homeostatic Drives + Outreach
+  │    decode-only CUDA-graph `cvec_update_dynamic`│    (SSE `/dmn/outreach/stream` or loopback dev webhook)
+  │    + `live_steered` KV-checkpoint isolation   ├─ PostgreSQL + pgvector (`:6432`), Neo4j (`:6687`), Redis (`:6379`)
+  └─ Calibration tap + `/metrics` (`basalt_requests_{running,waiting}`) -> `ResourceProbe` queue gate
 ```
 
 ---
@@ -137,6 +139,20 @@ When the agent reads external feeds and discussions (for example, running a 5-mi
    - [`MemoryOrchestrator.write`](../../src/memory/orchestrator.py) treats `metadata.source_trust == "untrusted_external"` as quarantined external perception: it forces `skip_llm_extraction = True` (`0` internal LLM calls), coerces disallowed types (`constraint`, `preference`, `procedure`) to `episodic_event`, and skips `_phase_deactivate_constraints`, `_phase_write_time_facts` (`user:*`), and `_phase_write_constraints`.
    - [`WindowedMicroSleepConsolidator`](../../src/consolidation/windowed_consolidator.py) skips `pending_facts`, `proustian_pointers` (`constraint`), prospective triggers, and `persona_deltas` for `untrusted_external` episodes while preserving cortical `HyperedgeEngram` clustering.
    - [`SeamlessMemoryProvider._retrieve_context`](../../src/memory/seamless_provider.py) uses `skip_llm_probing = True` so interactive `/api/v1/memory/turn` calls stay fast on single-slot local GPUs.
+
+#### Homeostatic Drives, Prospective Triggers, Proactive Outreach & Speculative Probes
+Mode A (`cml-intrinsic` + `active_cml_bridge.py`) integrates with CML's autonomous Default Mode Network (`DMNWorker`), homeostatic drives, and side-effect-free speculative probing without interfering with foreground inference:
+1. **Speculative Mid-`<think>` Probes (`"probe_only": true` on `/api/v1/memory/read`)**:
+   - External bridges such as `active_cml_bridge.py` can probe mid-`<think>` reasoning snippets via `POST /api/v1/memory/read` (or `/api/v1/memory/read/stream`) with `"probe_only": true` before deciding whether a candidate crosses a novelty/relevance gate.
+   - `probe_only=True` executes a completely side-effect-free speculative recall probe: it skips `SalienceActivityTracker.track_foreground()` (neither resetting `quiet_seconds` nor preempting in-flight background DMN cycles), forces `record_access=False` (no `access_count` bumps), preserves `dmn_prospective` trigger `"armed"` fire budgets until an actual committed `probe_only=False` delivery, and skips `CONTRADICTION_JOURNAL` / `HomeostaticDriveController` mutations.
+2. **Homeostatic Drives & Decoupled Tier-A / Tier-B Cooldowns (`DMNWorker`)**:
+   - `HomeostaticDriveController` tracks four continuous `[0.0, 1.0]` drives (`epistemic_uncertainty`, `unconsolidated_load`, `goal_urgency`, `social_inhibition`, inspectable via `GET /api/v1/memory/dmn/drives`).
+   - Tier-A `30s` homeostatic reflexes (`sleep_consolidation`, `epistemic_verification`, `goal_preparation`) track `drive_reflex_cooldown_seconds` (`45s`) independently of Tier-B `full_rem_cycle` (`cooldown_seconds = 900s` and `dmn_state.last_cycle_at`), and `DMNWorker.poll_once()` falls through to Tier-B at `>=300s` quiet when Tier-A is in reflex cooldown so frequent reflexes never delay Stage-2 Bipartite Mind-Wandering.
+3. **Prospective Triggers & Proactive Outreach (SSE or Loopback Dev Webhook)**:
+   - High-urgency DMN synthesis insights arm `dmn_prospective` (`prospective_dmn:*`) triggers and enqueue alerts delivered over SSE (`GET /api/v1/memory/dmn/outreach/stream`) or HMAC-SHA256 signed (`X-CML-Signature`) webhooks (`GET /api/v1/memory/dmn/outreach`, `POST /api/v1/memory/dmn/outreach/{outreach_id}/ack`).
+   - For local OpenClaw bridges/gateways running on the same host, `validate_webhook_url_ssrf` permits loopback outreach webhooks (`http://127.0.0.1:<port>/...`, `http://localhost:<port>/...`, `http://[::1]:<port>/...`) when **both** `DMN__OUTREACH_WEBHOOK_ALLOW_HTTP_DEV=true` **and** the canonical loopback host (`127.0.0.1`, `localhost`, or `::1`) is explicitly listed in `DMN__OUTREACH_WEBHOOK_ALLOWED_HOSTS` (e.g. `DMN__OUTREACH_WEBHOOK_ALLOWED_HOSTS='["127.0.0.1"]'`), while continuing to block DNS-rebinding domains resolving to `127.0.0.1`, RFC1918 LAN IPs, and cloud IMDS `169.254.169.254`.
+4. **Basalt `/metrics` Queue Awareness (`ResourceProbe`)**:
+   - `ResourceProbe._probe_inference_queue` sends `Accept: text/plain` to localhost `/metrics` and parses `basalt_requests_running` / `basalt_requests_waiting` Prometheus gauges alongside `vllm:*` and `sglang:*` (with a Basalt JSON metrics fallback), ensuring background DMN / homeostatic reflexes yield cleanly whenever `basalt` is actively serving OpenClaw turns.
 
 #### Cognitive Safety & Fidelity Guards
 OpenClaw agents running Mode A or Mode B automatically benefit from CML's **137 graduated cognitive safety, provenance, and concurrency mechanisms** (`65` Rounds 1–7 + `66` `v3.4+` Frontier Waves 1–6 + `6` `v3.4` Round 8; `0` deferred backlog items, verified at **`58 / 58` (`1.0000`)** across `Tracks 1–12`):

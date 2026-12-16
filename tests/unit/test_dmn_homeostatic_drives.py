@@ -1287,3 +1287,149 @@ class TestRealModelRegressionGuards:
         row = await adapter.get_drives("t_decay_anchor")
         assert row["social_inhibition"] == pytest.approx(0.0625, abs=1e-4)
         assert row["epistemic_uncertainty"] == pytest.approx(0.8 * (0.5 ** (8.0 / 24.0)), abs=1e-4)
+
+    @pytest.mark.asyncio
+    async def test_probe_only_read_preserves_quiet_timer_access_count_prospective_budget_and_contradiction_journal(
+        self,
+    ) -> None:
+        from src.retrieval.reality_monitor import get_recent_contradictions
+
+        store = await _make_sqlite_store()
+        try:
+            emb = MockEmbeddingClient(dimensions=64)
+            orch = await MemoryOrchestrator.create_lite(store, emb, llm_client=None)
+            tid = "t_probe_only_guard"
+            cue_query = "Did Alice deploy billing-api on Mars?"
+            cue_emb = (await emb.embed(cue_query)).embedding
+
+            ep = await _seed_episode(
+                store,
+                tid,
+                "Bob deployed billing-api to staging on port 8080.",
+                embedding=cue_emb,
+                namespace=None,
+            )
+            assert ep.access_count == 0
+
+            assert orch.dmn_worker is not None
+            trig = await orch.dmn_worker.prospective_store.arm_trigger(
+                tid,
+                condition_cue=cue_query,
+                insight_summary="Verify TLS certificate bundle before promoting billing-api.",
+                verdict="prospective_trigger",
+                confidence=0.92,
+                source_episode_ids=[str(ep.id)],
+            )
+            assert trig is not None
+            assert (await orch.dmn_worker.get_status(tid)).armed_triggers_count == 1
+
+            orch.activity_tracker.register_tenant(tid)
+            orch.activity_tracker._last_activity_at[tid] = datetime.now(UTC) - timedelta(
+                seconds=180
+            )
+            assert orch.activity_tracker.quiet_seconds(tid) >= 175.0
+            initial_contradictions = len(get_recent_contradictions(tenant_id=tid))
+
+            # Side-effect-free probe_only=True read
+            await orch.read(tid, cue_query, skip_llm_probing=True, probe_only=True)
+            await asyncio.sleep(0.02)
+
+            assert orch.activity_tracker.quiet_seconds(tid) >= 175.0
+            ep_after_probe = await store.get_by_id(ep.id)
+            assert ep_after_probe is not None
+            assert ep_after_probe.access_count == 0
+            assert (await orch.dmn_worker.get_status(tid)).armed_triggers_count == 1
+            assert len(get_recent_contradictions(tenant_id=tid)) == initial_contradictions
+
+            # Subsequent committed read resets quiet timer, consumes trigger, and records side effects
+            await orch.read(tid, cue_query, skip_llm_probing=True, probe_only=False)
+            await asyncio.sleep(0.02)
+
+            assert orch.activity_tracker.quiet_seconds(tid) < 5.0
+            assert (await orch.dmn_worker.get_status(tid)).armed_triggers_count == 0
+            ep_after_commit = await store.get_by_id(ep.id)
+            assert ep_after_commit is not None
+            assert ep_after_commit.access_count >= 1
+            assert len(get_recent_contradictions(tenant_id=tid)) > initial_contradictions
+        finally:
+            await store.close()
+
+    @pytest.mark.asyncio
+    async def test_tier_a_reflex_does_not_delay_tier_b_full_rem_cycle_and_poll_once_falls_through(
+        self,
+    ) -> None:
+        store = await _make_sqlite_store()
+        try:
+            tracker = SalienceActivityTracker()
+            settings = _drive_settings(
+                cooldown_seconds=900.0,
+                drive_reflex_cooldown_seconds=45.0,
+                drive_min_quiet_seconds=30.0,
+                idle_quiet_seconds=300.0,
+                run_rem_consolidation=True,
+                run_rem_forgetting=False,
+            )
+            cw = SimpleNamespace(
+                consolidate=AsyncMock(
+                    return_value=SimpleNamespace(
+                        episodes_sampled=16, facts_created=1, swr_links_created=2
+                    )
+                )
+            )
+            worker = DMNWorker(
+                store,
+                activity_tracker=tracker,
+                resource_probe=_eligible_probe(eligible=True),
+                consolidation_worker=cw,
+                settings=settings,
+            )
+
+            tid = "t_tier_a_b_decoupled"
+            for i in range(16):
+                await _seed_episode(store, tid, f"Unconsolidated event {i}")
+                await worker.adapter.bump_write_seq(tid)
+
+            tracker.register_tenant(tid)
+            tracker._last_activity_at[tid] = datetime.now(UTC) - timedelta(seconds=40)
+
+            res_tier_a = await worker.poll_once()
+            assert len(res_tier_a) == 1
+            assert res_tier_a[0].status == "completed"
+            assert res_tier_a[0].selected_effector == "sleep_consolidation"
+            assert res_tier_a[0].rem_episodes_consolidated == 16
+
+            state_after_tier_a = await worker.adapter.get_state(tid)
+            assert state_after_tier_a.get("last_cycle_at") is None
+            assert int(state_after_tier_a.get("last_explored_seq", 0) or 0) == 0
+
+            # Advance past idle_quiet_seconds=300s immediately after Tier-A reflex, and seed a fresh
+            # unaddressed conflict + high epistemic_uncertainty so Tier-A hits its 45s reflex
+            # cooldown and poll_once() must fall through to Tier-B full_rem_cycle.
+            tracker._last_activity_at[tid] = datetime.now(UTC) - timedelta(seconds=305)
+            await _seed_episode(
+                store,
+                tid,
+                "Fresh unaddressed port discrepancy.",
+                key="dmn_contradiction:fresh",
+                metadata={"epistemic_state": "pending", "dmn_contradiction_candidate": True},
+            )
+            await worker.adapter.apply_drive_mutation(
+                tid,
+                lambda cur: {
+                    **cur,
+                    "epistemic_uncertainty": 0.75,
+                    "updated_at": datetime.now(UTC),
+                },
+            )
+
+            results = await worker.poll_once()
+            completed_full_rem = [
+                r
+                for r in results
+                if r.tenant_id == tid
+                and r.status == "completed"
+                and r.selected_effector == "full_rem_cycle"
+            ]
+            assert len(completed_full_rem) == 1
+        finally:
+            await store.close()

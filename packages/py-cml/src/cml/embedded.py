@@ -673,6 +673,7 @@ class EmbeddedCognitiveMemoryLayer:
         target_model: str | None = None,
         include_pending: bool = False,
         record_access: bool | None = None,
+        probe_only: bool = False,
     ) -> ReadResponse:
         """Retrieve memories by query."""
         self._ensure_initialized()
@@ -699,27 +700,32 @@ class EmbeddedCognitiveMemoryLayer:
             read_kwargs["target_model"] = target_model
         if include_pending:
             read_kwargs["include_pending"] = True
-        if record_access is not None:
-            read_kwargs["record_access"] = record_access
-        async with self._track_foreground(is_mutation=False):
-            try:
-                packet = await self._orchestrator.read(**read_kwargs)
-            except TypeError as exc:
-                err_msg = str(exc)
-                popped = False
-                if "target_model" in err_msg and "target_model" in read_kwargs:
-                    read_kwargs.pop("target_model", None)
-                    popped = True
-                if "include_pending" in err_msg and "include_pending" in read_kwargs:
-                    read_kwargs.pop("include_pending", None)
-                    popped = True
-                if "record_access" in err_msg and "record_access" in read_kwargs:
-                    read_kwargs.pop("record_access", None)
-                    popped = True
-                if popped:
+        effective_record_access = False if probe_only else record_access
+        if probe_only:
+            read_kwargs["probe_only"] = True
+            read_kwargs["record_access"] = False
+        elif effective_record_access is not None:
+            read_kwargs["record_access"] = effective_record_access
+        fg_ctx: Any = (
+            contextlib.nullcontext() if probe_only else self._track_foreground(is_mutation=False)
+        )
+        async with fg_ctx:
+            packet = None
+            for _ in range(5):
+                try:
                     packet = await self._orchestrator.read(**read_kwargs)
-                else:
-                    raise
+                    break
+                except TypeError as exc:
+                    err_msg = str(exc)
+                    popped = False
+                    for kw in ("target_model", "include_pending", "record_access", "probe_only"):
+                        if kw in err_msg and kw in read_kwargs:
+                            read_kwargs.pop(kw, None)
+                            popped = True
+                    if not popped:
+                        raise
+            if packet is None:
+                packet = await self._orchestrator.read(**read_kwargs)
         elapsed_ms = (time.perf_counter() - t0) * 1000
         effective_format = response_format if response_format is not None else format
         return _packet_to_read_response(query, packet, elapsed_ms, effective_format)

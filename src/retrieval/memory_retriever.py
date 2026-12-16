@@ -1883,10 +1883,11 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                         mem_ids = [
                             str(m.record.id) for m in reranked[:10] if getattr(m, "record", None)
                         ]
-                        for rw in rm_verdict.warnings:
-                            record_contradiction(
-                                tenant_id, query, "reality_monitoring", rw, memory_ids=mem_ids
-                            )
+                        if should_record_access:
+                            for rw in rm_verdict.warnings:
+                                record_contradiction(
+                                    tenant_id, query, "reality_monitoring", rw, memory_ids=mem_ids
+                                )
                         rm_meta_payload["conflicts"] = [
                             {"type": "reality_monitoring", "detail": rw}
                             for rw in rm_verdict.warnings
@@ -1899,7 +1900,9 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
             if should_record_access:
                 _schedule_access_count_update(self.retriever.hippocampal, reranked)
             if return_packet:
-                build_kwargs: dict[str, Any] = {}
+                build_kwargs: dict[str, Any] = {
+                    "record_contradictions": bool(should_record_access),
+                }
                 if llm_grounding_info:
                     build_kwargs["llm_grounding"] = llm_grounding_info
                 if effective_include_pending:
@@ -1908,6 +1911,7 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     packet = self.packet_builder.build(reranked, query, **build_kwargs)
                 except TypeError:
                     build_kwargs.pop("include_pending", None)
+                    build_kwargs.pop("record_contradictions", None)
                     packet = self.packet_builder.build(reranked, query, **build_kwargs)
 
                 if quarantined_candidates:

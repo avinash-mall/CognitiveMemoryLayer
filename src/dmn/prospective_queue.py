@@ -849,19 +849,47 @@ class DMNProspectiveStore:
         return consumed
 
 
-def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if (
+def _is_loopback_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(
+        ip_obj.is_loopback
+        or (
+            isinstance(ip_obj, ipaddress.IPv6Address)
+            and ip_obj.ipv4_mapped is not None
+            and ip_obj.ipv4_mapped.is_loopback
+        )
+    )
+
+
+def _is_canonical_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".").strip("[]")
+    if not h:
+        return False
+    if h in {"localhost", "::1"}:
+        return True
+    try:
+        parsed_ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return _is_loopback_ip(parsed_ip)
+
+
+def _is_disallowed_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_loopback: bool = False,
+) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return _is_disallowed_ip(ip_obj.ipv4_mapped, allow_loopback=allow_loopback)
+    if allow_loopback and ip_obj.is_loopback:
+        return False
+    return bool(
         ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_link_local
         or ip_obj.is_multicast
         or ip_obj.is_reserved
         or ip_obj.is_unspecified
-    ):
-        return True
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        return _is_disallowed_ip(ip_obj.ipv4_mapped)
-    return False
+    )
 
 
 def validate_webhook_url_ssrf(
@@ -887,10 +915,18 @@ def validate_webhook_url_ssrf(
     if not host:
         raise ValueError("Webhook URL missing hostname")
 
-    if allowed_hosts:
-        normalized_allow = {h.strip().lower() for h in allowed_hosts if h and h.strip()}
-        if host not in normalized_allow:
-            raise ValueError(f"Webhook host {host!r} not in allowed_hosts")
+    normalized_allow = {
+        h.strip().lower().strip("[]") for h in (allowed_hosts or ()) if h and h.strip()
+    }
+    if normalized_allow and host not in normalized_allow:
+        raise ValueError(f"Webhook host {host!r} not in allowed_hosts")
+
+    allow_loopback = bool(
+        allow_http_dev
+        and normalized_allow
+        and host in normalized_allow
+        and _is_canonical_loopback_host(host)
+    )
 
     port = parsed.port or (443 if scheme == "https" else 80)
     try:
@@ -904,7 +940,7 @@ def validate_webhook_url_ssrf(
     for _family, _socktype, _proto, _canonname, sockaddr in addr_infos:
         ip_str = str(sockaddr[0]).split("%")[0]
         ip_obj = ipaddress.ip_address(ip_str)
-        if _is_disallowed_ip(ip_obj):
+        if _is_disallowed_ip(ip_obj, allow_loopback=allow_loopback):
             raise ValueError(f"Webhook host {host!r} resolved to disallowed IP {ip_str}")
 
     return raw

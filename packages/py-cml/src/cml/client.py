@@ -211,6 +211,7 @@ class CognitiveMemoryLayer:
         fast_mode: bool = False,
         target_model: str | None = None,
         include_pending: bool = False,
+        probe_only: bool = False,
     ) -> ReadResponse:
         """Retrieve memories by query."""
         body = ep.build_read_body(
@@ -225,6 +226,7 @@ class CognitiveMemoryLayer:
             namespace=namespace,
             fast_mode=fast_mode,
             target_model=target_model,
+            probe_only=probe_only,
         )
         if include_pending:
             body["include_pending"] = True
@@ -245,6 +247,7 @@ class CognitiveMemoryLayer:
         fast_mode: bool = False,
         target_model: str | None = None,
         include_pending: bool = False,
+        probe_only: bool = False,
     ) -> ReadResponse:
         """Retrieve memories scoped to a specific session id."""
         body = ep.build_read_body(
@@ -258,6 +261,7 @@ class CognitiveMemoryLayer:
             user_timezone=user_timezone,
             fast_mode=fast_mode,
             target_model=target_model,
+            probe_only=probe_only,
         )
         if include_pending:
             body["include_pending"] = True
@@ -279,6 +283,7 @@ class CognitiveMemoryLayer:
         fast_mode: bool = False,
         target_model: str | None = None,
         include_pending: bool = False,
+        probe_only: bool = False,
     ) -> ReadResponse:
         """Read with graceful degradation on connection/timeout failure."""
         try:
@@ -294,6 +299,7 @@ class CognitiveMemoryLayer:
                 fast_mode=fast_mode,
                 target_model=target_model,
                 include_pending=include_pending,
+                probe_only=probe_only,
             )
         except ConnectionError:
             logger.warning("CML server unreachable, returning empty context", exc_info=False)
@@ -315,6 +321,7 @@ class CognitiveMemoryLayer:
         fast_mode: bool = False,
         target_model: str | None = None,
         include_pending: bool = False,
+        probe_only: bool = False,
     ) -> Iterator[MemoryItem]:
         """Stream memories incrementally via Server-Sent Events (SSE)."""
         body = ep.build_read_stream_body(
@@ -327,6 +334,7 @@ class CognitiveMemoryLayer:
             user_timezone=user_timezone,
             fast_mode=fast_mode,
             target_model=target_model,
+            probe_only=probe_only,
         )
         if include_pending:
             body["include_pending"] = True
@@ -1612,6 +1620,7 @@ class SessionScope:
         fast_mode: bool = False,
         target_model: str | None = None,
         include_pending: bool = False,
+        probe_only: bool = False,
     ) -> ReadResponse:
         return self._parent._read_session(
             self.session_id,
@@ -1626,6 +1635,7 @@ class SessionScope:
             fast_mode=fast_mode,
             target_model=target_model,
             include_pending=include_pending,
+            probe_only=probe_only,
         )
 
     def turn(

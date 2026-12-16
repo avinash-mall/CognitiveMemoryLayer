@@ -115,6 +115,11 @@ _CUE_STOPWORDS = frozenset(
 )
 
 
+def _latest_utc(*dts: datetime | None) -> datetime | None:
+    normalized = [dt if dt.tzinfo else dt.replace(tzinfo=UTC) for dt in dts if dt is not None]
+    return max(normalized) if normalized else None
+
+
 def _extract_anchor_words(text: str, *, min_words: int = 3, max_words: int = 10) -> list[str]:
     seen: set[str] = set()
     anchors: list[str] = []
@@ -226,6 +231,10 @@ class DMNWorker:
         self._stop_event = asyncio.Event()
         self._active_tenants: set[str] = set()
         self._last_run_at: dict[str, datetime] = {}
+        # Alias _last_reflex_at to _last_run_at so callers/tests backdating _last_run_at
+        # also backdate reflex cooldown without affecting _last_full_rem_at.
+        self._last_reflex_at: dict[str, datetime] = self._last_run_at
+        self._last_full_rem_at: dict[str, datetime] = {}
         self._last_status: dict[str, str] = {}
         self._hourly_tokens: deque[tuple[float, int]] = deque()
 
@@ -332,11 +341,12 @@ class DMNWorker:
                         force=False,
                         effector=drives.recommended_effector,
                     )
-                    results.append(resp)
-                    continue
+                    if resp.status not in {"cooldown", "quiescent"} or quiet < idle_quiet:
+                        results.append(resp)
+                        continue
             if quiet >= idle_quiet:
-                resp = await self.run_cycle(tenant_id, force=False, effector="full_rem_cycle")
-                results.append(resp)
+                full_resp = await self.run_cycle(tenant_id, force=False, effector="full_rem_cycle")
+                results.append(full_resp)
         return results
 
     async def _scan_active_records(
@@ -778,9 +788,9 @@ class DMNWorker:
         now_utc = datetime.now(UTC)
         await self.adapter.update_state(
             tenant_id,
-            last_cycle_at=now_utc,
             cycles_delta=1,
         )
+        self._last_reflex_at[tenant_id] = now_utc
         self._last_run_at[tenant_id] = now_utc
         return rem_consolidated, rem_facts, rem_swr, forgetting_compressed
 
@@ -932,10 +942,10 @@ class DMNWorker:
         now_utc = datetime.now(UTC)
         await self.adapter.update_state(
             tenant_id,
-            last_cycle_at=now_utc,
             tokens_delta=tokens_used,
             cycles_delta=1,
         )
+        self._last_reflex_at[tenant_id] = now_utc
         self._last_run_at[tenant_id] = now_utc
         return (
             contract_insights,
@@ -1218,10 +1228,10 @@ class DMNWorker:
         now_utc = datetime.now(UTC)
         await self.adapter.update_state(
             tenant_id,
-            last_cycle_at=now_utc,
             tokens_delta=tokens_used,
             cycles_delta=1,
         )
+        self._last_reflex_at[tenant_id] = now_utc
         self._last_run_at[tenant_id] = now_utc
         return (
             contract_insights,
@@ -1426,16 +1436,21 @@ class DMNWorker:
                     )
                 cooldown = float(getattr(self.settings, "drive_reflex_cooldown_seconds", 45.0))
 
-            last_run = self._last_run_at.get(tenant_id) or state.get("last_cycle_at")
-            if last_run is not None:
-                ref_last = last_run if last_run.tzinfo else last_run.replace(tzinfo=UTC)
-                if (datetime.now(UTC) - ref_last).total_seconds() < cooldown:
-                    return _make_response(
-                        "cooldown",
-                        block_reason="tenant_cooldown_active",
-                        selected_effector=resolved_effector,
-                        drives_before=drives_before,
-                    )
+            if resolved_effector == "full_rem_cycle":
+                last_run = _latest_utc(
+                    self._last_full_rem_at.get(tenant_id), state.get("last_cycle_at")
+                )
+            else:
+                last_run = _latest_utc(
+                    self._last_reflex_at.get(tenant_id), self._last_run_at.get(tenant_id)
+                )
+            if last_run is not None and (datetime.now(UTC) - last_run).total_seconds() < cooldown:
+                return _make_response(
+                    "cooldown",
+                    block_reason="tenant_cooldown_active",
+                    selected_effector=resolved_effector,
+                    drives_before=drives_before,
+                )
 
             budget = self._hourly_token_budget()
             if (
@@ -1740,7 +1755,7 @@ class DMNWorker:
                         tenant_id, token=preemption_token
                     )
 
-                self._last_run_at[tenant_id] = now_utc
+                self._last_full_rem_at[tenant_id] = now_utc
                 if drives_enabled:
                     await self.drive_controller.apply_sleep_relief(
                         tenant_id, consolidated_seq=write_seq
@@ -1828,7 +1843,29 @@ class DMNWorker:
         fg_count = self.activity_tracker.in_flight_count(tenant_id)
         quiet = self.activity_tracker.quiet_seconds(tenant_id)
         quiet_val: float | None = None if quiet == float("inf") else round(quiet, 2)
-        last_cycle_at = self._last_run_at.get(tenant_id) or state_dict.get("last_cycle_at")
+        last_full_rem = _latest_utc(
+            self._last_full_rem_at.get(tenant_id), state_dict.get("last_cycle_at")
+        )
+        last_cycle_at = _latest_utc(
+            last_full_rem,
+            self._last_reflex_at.get(tenant_id),
+            self._last_run_at.get(tenant_id),
+        )
+        last_reflex = _latest_utc(
+            self._last_reflex_at.get(tenant_id), self._last_run_at.get(tenant_id)
+        )
+        now_utc = datetime.now(UTC)
+        full_rem_in_cooldown = (
+            last_full_rem is not None
+            and (now_utc - last_full_rem).total_seconds() < self._cooldown_seconds()
+        )
+        reflex_cooldown = float(getattr(self.settings, "drive_reflex_cooldown_seconds", 45.0))
+        drives = await self.get_drives(tenant_id) if self.drive_controller.is_enabled() else None
+        reflex_ready = (
+            drives is not None
+            and drives.above_threshold
+            and (last_reflex is None or (now_utc - last_reflex).total_seconds() >= reflex_cooldown)
+        )
 
         worker_state: _WorkerState
         if not enabled:
@@ -1839,19 +1876,10 @@ class DMNWorker:
             worker_state = "active_foreground"
         elif write_seq <= explored_seq:
             worker_state = "quiescent"
-        elif (
-            last_cycle_at is not None
-            and (
-                datetime.now(UTC)
-                - (last_cycle_at if last_cycle_at.tzinfo else last_cycle_at.replace(tzinfo=UTC))
-            ).total_seconds()
-            < self._cooldown_seconds()
-        ):
+        elif full_rem_in_cooldown and not reflex_ready:
             worker_state = "cooldown"
         else:
             worker_state = "idle"
-
-        drives = await self.get_drives(tenant_id) if self.drive_controller.is_enabled() else None
 
         return DMNStatusResponse(
             tenant_id=tenant_id,

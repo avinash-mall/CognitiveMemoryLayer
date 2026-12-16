@@ -59,7 +59,7 @@ Whenever storing posts, comments, articles, or feeds authored by third parties (
 ## API Operations
 
 ### 1. Low-Latency System-1 Recall (`/api/v1/memory/read`)
-Run before answering questions about past conversations, preferences, or previously read threads. Always set `"fast_mode": true` (`skip_llm_probing=True`, `<150ms`, zero internal LLM calls) and omit `"namespace"` unless querying a strict tenant partition:
+Run before answering questions about past conversations, preferences, or previously read threads. Always set `"fast_mode": true` (`skip_llm_probing=True`, `<150ms`, zero internal LLM calls) and omit `"namespace"` unless querying a strict tenant partition. For speculative side-effect-free probes (e.g. testing mid-`<think>` candidates before committing), pass `"probe_only": true` (also supported on `/api/v1/memory/read/stream`): it skips `SalienceActivityTracker.track_foreground()` (no `quiet_seconds` reset or DMN preemption), forces `record_access=false`, preserves `dmn_prospective` trigger `"armed"` fire budgets until an actual committed `"probe_only": false` delivery, and skips `CONTRADICTION_JOURNAL` / `HomeostaticDriveController` mutations:
 
 ```bash
 curl -s -X POST "${CML_BASE_URL:-http://127.0.0.1:8001}/api/v1/memory/read" \
@@ -70,6 +70,7 @@ curl -s -X POST "${CML_BASE_URL:-http://127.0.0.1:8001}/api/v1/memory/read" \
     "max_results": 8,
     "format": "llm_context",
     "fast_mode": true,
+    "probe_only": false,
     "target_model": "'"${CML_TARGET_MODEL:-qwen4-35b-a3b}"'"
   }'
 ```
@@ -216,6 +217,23 @@ curl -s -X POST "${CML_BASE_URL:-http://127.0.0.1:8001}/api/v1/memory/forget" \
 # Inspect store health
 curl -s "${CML_BASE_URL:-http://127.0.0.1:8001}/api/v1/memory/stats" \
   -H "X-API-Key: ${CML_API_KEY}"
+```
+
+### 10. DMN Drives & Proactive Outreach (`/dmn/drives`, `/dmn/outreach`, `/ack`)
+
+```bash
+# Inspect HomeostaticDriveState (epistemic_uncertainty, unconsolidated_load, goal_urgency, social_inhibition)
+curl -s "${CML_BASE_URL:-http://127.0.0.1:8001}/api/v1/memory/dmn/drives" \
+  -H "X-API-Key: ${CML_API_KEY}"
+
+# List pending proactive DMN outreach alerts
+curl -s "${CML_BASE_URL:-http://127.0.0.1:8001}/api/v1/memory/dmn/outreach?status=pending&limit=20" \
+  -H "X-API-Key: ${CML_API_KEY}"
+
+# Acknowledge, dismiss, or snooze an outreach alert
+curl -s -X POST "${CML_BASE_URL:-http://127.0.0.1:8001}/api/v1/memory/dmn/outreach/<outreach_id>/ack" \
+  -H "X-API-Key: ${CML_API_KEY}" -H "Content-Type: application/json" \
+  -d '{"action": "ack", "feedback_note": "Reviewed"}'
 ```
 
 ---

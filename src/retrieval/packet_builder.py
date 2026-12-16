@@ -947,6 +947,7 @@ class MemoryPacketBuilder:
         include_pending: bool = False,
         *,
         live_state: dict[str, Any] | None = None,
+        record_contradictions: bool = True,
     ) -> MemoryPacket:
         """Build a memory packet from retrieved memories."""
         _ = include_provenance
@@ -1192,23 +1193,26 @@ class MemoryPacketBuilder:
             structured_conflicts.append({"type": "reality_monitoring", "detail": rw})
 
         if structured_conflicts:
-            try:
-                from .reality_monitor import record_contradiction
+            if record_contradictions:
+                try:
+                    from .reality_monitor import record_contradiction
 
-                tenant_id = (
-                    str(getattr(memories[0].record, "tenant_id", "") or "") if memories else ""
-                )
-                mem_ids = [str(m.record.id) for m in memories[:10] if getattr(m, "record", None)]
-                for item in structured_conflicts:
-                    record_contradiction(
-                        tenant_id,
-                        query,
-                        str(item["type"]),
-                        str(item["detail"]),
-                        memory_ids=mem_ids,
+                    tenant_id = (
+                        str(getattr(memories[0].record, "tenant_id", "") or "") if memories else ""
                     )
-            except Exception:
-                pass
+                    mem_ids = [
+                        str(m.record.id) for m in memories[:10] if getattr(m, "record", None)
+                    ]
+                    for item in structured_conflicts:
+                        record_contradiction(
+                            tenant_id,
+                            query,
+                            str(item["type"]),
+                            str(item["detail"]),
+                            memory_ids=mem_ids,
+                        )
+                except Exception:
+                    pass
             meta_copy = dict(packet.retrieval_meta or {})
             rm_meta = dict(meta_copy.get("reality_monitoring") or {})
             rm_meta["conflicts"] = structured_conflicts

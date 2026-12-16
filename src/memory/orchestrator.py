@@ -1,6 +1,7 @@
 """Memory orchestrator: coordinates all memory operations."""
 
 import asyncio
+import contextlib
 import inspect
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -999,11 +1000,18 @@ class MemoryOrchestrator(WritePipelineMixin):
         target_model: str | None = None,
         include_pending: bool = False,
         record_access: bool | None = None,
+        probe_only: bool = False,
     ) -> MemoryPacket:
         """Retrieve relevant memories. Holistic: tenant-only."""
-        async with self._get_activity_tracker().track_foreground(
-            tenant_id, is_mutation=False, store=self._foreground_store()
-        ):
+        effective_record_access = False if probe_only else record_access
+        fg_ctx: Any = (
+            contextlib.nullcontext()
+            if probe_only
+            else self._get_activity_tracker().track_foreground(
+                tenant_id, is_mutation=False, store=self._foreground_store()
+            )
+        )
+        async with fg_ctx:
             retrieve_kwargs: dict[str, Any] = {
                 "tenant_id": tenant_id,
                 "query": query,
@@ -1025,8 +1033,8 @@ class MemoryOrchestrator(WritePipelineMixin):
                 merged_filters = dict(retrieve_kwargs.get("filters") or {})
                 merged_filters["include_pending"] = True
                 retrieve_kwargs["filters"] = merged_filters
-            if record_access is not None:
-                retrieve_kwargs["record_access"] = record_access
+            if effective_record_access is not None:
+                retrieve_kwargs["record_access"] = effective_record_access
 
             packet: MemoryPacket | None = None
             for _ in range(5):
@@ -1050,12 +1058,15 @@ class MemoryOrchestrator(WritePipelineMixin):
                     raise
             if packet is None:
                 packet = await self.retriever.retrieve(**retrieve_kwargs)
-            dc = self._notify_drive_controller()
-            if dc is not None and dc.is_enabled():
-                rm_meta = (getattr(packet, "retrieval_meta", None) or {}).get("reality_monitoring")
-                conflicts = rm_meta.get("conflicts") if isinstance(rm_meta, dict) else None
-                if conflicts:
-                    dc.record_contradiction_impulse(tenant_id, count=len(conflicts))
+            if not probe_only:
+                dc = self._notify_drive_controller()
+                if dc is not None and dc.is_enabled():
+                    rm_meta = (getattr(packet, "retrieval_meta", None) or {}).get(
+                        "reality_monitoring"
+                    )
+                    conflicts = rm_meta.get("conflicts") if isinstance(rm_meta, dict) else None
+                    if conflicts:
+                        dc.record_contradiction_impulse(tenant_id, count=len(conflicts))
             return packet
 
     async def update(
