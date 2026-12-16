@@ -3,7 +3,7 @@
 <img src="./assets/hero-banner.svg" alt="Cognitive Memory Layer v3.4 — Whole-Brain Memory Runtime for AI" width="100%"/>
 
 [![Quick Start](https://img.shields.io/badge/Quick%20Start-5%20min-success?style=for-the-badge&logo=rocket)](#quick-start)
-[![Interactive Landing Page](https://img.shields.io/badge/Interactive-Landing%20Page-8B5CF6?style=for-the-badge&logo=googlechrome&logoColor=white)](./site/index.html)
+[![Interactive Landing Page](https://img.shields.io/badge/Live-Landing%20Page-8B5CF6?style=for-the-badge&logo=googlechrome&logoColor=white)](https://avinash-mall.github.io/CognitiveMemoryLayer/)
 [![Architecture](https://img.shields.io/badge/Architecture-Neuro%20Runtime-0EA5E9?style=for-the-badge&logo=gitbook&logoColor=white)](./docs/architecture.md)
 [![Benchmarks](https://img.shields.io/badge/Benchmarks-SOTA%20v3.4-F59E0B?style=for-the-badge&logo=speedtest&logoColor=white)](#benchmarks)
 [![Tests](https://img.shields.io/badge/Tests-1%2C896-brightgreen?style=for-the-badge&logo=pytest)](./tests/README.md)
@@ -239,7 +239,7 @@ See [`docs/evaluations.md`](./docs/evaluations.md), [`evaluation/EVALUATION_REPO
 
 ## Dashboard & Docs
 
-CML ships an **Interactive Web Landing Page** ([`./site/index.html`](./site/index.html), served live at **`http://localhost:8000/`**) and a zero-dependency **7-View Admin Dashboard** at **`http://localhost:8000/dashboard/`** (*Overview*, *Tenants & Sessions*, *Memory & Facts Explorer*, *Knowledge Graph*, *Retrieval Test*, *Components & Config*, and *Management* with live DMN/Consolidation/Forgetting triggers).
+CML ships an **Interactive Web Landing Page** (**[avinash-mall.github.io/CognitiveMemoryLayer](https://avinash-mall.github.io/CognitiveMemoryLayer/)** · source in [`./site/index.html`](./site/index.html), also served live at **`http://localhost:8000/`**) and a zero-dependency **7-View Admin Dashboard** at **`http://localhost:8000/dashboard/`** (*Overview*, *Tenants & Sessions*, *Memory & Facts Explorer*, *Knowledge Graph*, *Retrieval Test*, *Components & Config*, and *Management* with live DMN/Consolidation/Forgetting triggers).
 
 ```bash
 pytest tests/unit -q                                              # 1,469 hermetic unit tests (no DB/LLM)

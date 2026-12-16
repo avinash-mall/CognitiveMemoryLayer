@@ -968,4 +968,32 @@ curl http://localhost:8000/api/v1/health
   });
 
   selectWorkbench("embedded");
+
+  /* -----------------------------------------------------------------------
+   * 10. Static Host Link Adapter (GitHub Pages / file:// fallback)
+   * ----------------------------------------------------------------------- */
+  const isStaticHost =
+    window.location.protocol === "file:" ||
+    window.location.hostname.endsWith(".github.io") ||
+    window.location.hostname.endsWith("githack.com");
+
+  if (isStaticHost) {
+    const fallbackMap = {
+      "/dashboard/":
+        "https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/docs/usage.md",
+      "/docs":
+        "https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/docs/usage.md",
+      "/api/v1/health":
+        "https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/docs/usage.md",
+      "/metrics":
+        "https://github.com/avinash-mall/CognitiveMemoryLayer/blob/main/docs/usage.md",
+    };
+    Object.entries(fallbackMap).forEach(([localPath, docUrl]) => {
+      document.querySelectorAll(`a[href="${localPath}"]`).forEach((anchor) => {
+        anchor.setAttribute("href", docUrl);
+        anchor.setAttribute("target", "_blank");
+        anchor.setAttribute("rel", "noopener noreferrer");
+      });
+    });
+  }
 })();
