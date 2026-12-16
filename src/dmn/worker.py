@@ -230,6 +230,7 @@ class DMNWorker:
         self._bg_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._active_tenants: set[str] = set()
+        self._eval_frozen_tenants: set[str] = set()
         self._last_run_at: dict[str, datetime] = {}
         # Alias _last_reflex_at to _last_run_at so callers/tests backdating _last_run_at
         # also backdate reflex cooldown without affecting _last_full_rem_at.
@@ -242,6 +243,22 @@ class DMNWorker:
         if hasattr(self.settings, "enabled"):
             return bool(self.settings.enabled)
         return self._enabled_override
+
+    def mark_eval_frozen(self, tenant_id: str) -> None:
+        """Freeze background DMN polling for an eval tenant without blocking explicit run_cycle."""
+        clean = (tenant_id or "").strip()
+        if clean:
+            self._eval_frozen_tenants.add(clean)
+
+    def unmark_eval_frozen(self, tenant_id: str) -> None:
+        """Restore background DMN polling eligibility for a tenant."""
+        clean = (tenant_id or "").strip()
+        if clean:
+            self._eval_frozen_tenants.discard(clean)
+
+    def is_eval_frozen(self, tenant_id: str) -> bool:
+        """Return whether a tenant is currently frozen from background DMN polling."""
+        return (tenant_id or "").strip() in self._eval_frozen_tenants
 
     def _cooldown_seconds(self) -> float:
         return float(
@@ -330,6 +347,8 @@ class DMNWorker:
         for tenant_id in candidate_tenants:
             if self.activity_tracker.is_foreground_active():
                 break
+            if self.is_eval_frozen(tenant_id):
+                continue
             if self.activity_tracker.in_flight_count(tenant_id) > 0:
                 continue
             quiet = self.activity_tracker.quiet_seconds(tenant_id)

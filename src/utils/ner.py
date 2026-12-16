@@ -181,6 +181,16 @@ _FAST_STOP_ENTITIES = frozenset(
         "just",
         "really",
         "also",
+        "statictext",
+        "rootwebarea",
+        "inlinetextbox",
+        "labeltext",
+        "rowgroup",
+        "listitem",
+        "disclosuretriangle",
+        "combobox",
+        "textbox",
+        "checkbox",
     }
 )
 

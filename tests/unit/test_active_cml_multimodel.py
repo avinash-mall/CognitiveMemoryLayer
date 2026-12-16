@@ -38,6 +38,7 @@ from src.intrinsic import (
     ModelFamily,
     ModelProfileRegistry,
     SynapticKVInjector,
+    SynapticKVManager,
     TieredIntrinsicStore,
     TokenizerRegistry,
 )
@@ -363,6 +364,125 @@ class TestMultiFamilyProfilesAndTokenizers:
             assert bias == {}
             assert boosted == []
             assert suppressed == []
+
+    def test_logit_bias_filters_ui_noise_observations_and_calibrates_weights(self) -> None:
+        reg = ModelProfileRegistry()
+        tok_reg = TokenizerRegistry()
+        tok = TinyWordTokenizer()
+        tok_reg.register_hf_tokenizer("Qwen/tiny-noise-test", tok)
+        synth = LogitBiasSynthesizer(tokenizer_registry=tok_reg, profile_registry=reg)
+
+        obs_mem = _make_memory(
+            "StaticText RootWebArea click button on Dashboard Page Summary",
+            mem_type=MemoryType.OBSERVATION,
+            key="obs:ui:1",
+            entities=[
+                EntityMention(text="StaticText", normalized="statictext", entity_type="CONCEPT"),
+                EntityMention(text="RootWebArea", normalized="rootwebarea", entity_type="CONCEPT"),
+                EntityMention(text="click", normalized="click", entity_type="CONCEPT"),
+                EntityMention(text="Helios", normalized="helios", entity_type="PROJECT"),
+            ],
+        )
+        proc_mem = _make_memory(
+            "Deploy Kubernetes cluster in Zurich",
+            mem_type=MemoryType.PROCEDURE,
+            key="proc:deploy:1",
+            entities=[EntityMention(text="Kubernetes", normalized="kubernetes", entity_type="TOOL")],
+        )
+        fact_mem = _make_memory(
+            "Melanie visited Rome in 2023.",
+            key="fact:melanie:rome",
+            entities=[EntityMention(text="Rome", normalized="rome", entity_type="LOCATION")],
+            metadata={"belief_evolution": {"previous_belief": "Madrid"}},
+        )
+        packet = SimpleNamespace(
+            query="Why did Melanie use a Chromebook in Madrid?",
+            facts=[fact_mem],
+            preferences=[],
+            constraints=[],
+            procedures=[proc_mem],
+            recent_episodes=[obs_mem],
+            all_memories=[fact_mem, proc_mem, obs_mem],
+            superseded_values=["Madrid"],
+        )
+
+        # Float bias model (Qwen): UI noise/observation free-text excluded; superseded >> presupposition
+        bias_qwen, boosted_qwen, suppressed_qwen = synth.synthesize(
+            packet,
+            gate_strength=0.7,
+            unverified_presuppositions=["Chromebook"],
+            superseded_values=["Madrid"],
+            target_model="Qwen/tiny-noise-test",
+        )
+        for noisy in ("StaticText", "RootWebArea", "click", "Dashboard", "Summary", "Page"):
+            assert noisy not in boosted_qwen
+        assert "Helios" in boosted_qwen
+        assert "Kubernetes" in boosted_qwen
+        assert "Rome" in boosted_qwen
+        assert "Madrid" in suppressed_qwen
+        assert "Chromebook" in suppressed_qwen
+
+        madrid_tid = str(tok.encode("Madrid")[0])
+        chromebook_tid = str(tok.encode("Chromebook")[0])
+        rome_tid = str(tok.encode("Rome")[0])
+        assert bias_qwen[rome_tid] <= 1.45
+        assert bias_qwen[madrid_tid] == -3.9
+        assert bias_qwen[chromebook_tid] == -0.9
+
+        # Integer-only gpt-4o: Chromebook rounds to -1 while Madrid remains -4
+        bias_oai, _, suppressed_oai = synth.synthesize(
+            packet,
+            gate_strength=0.7,
+            unverified_presuppositions=["Chromebook"],
+            superseded_values=["Madrid"],
+            target_model="gpt-4o",
+        )
+        assert "Chromebook" in suppressed_oai
+        assert "Madrid" in suppressed_oai
+        assert any(v == -1.0 for v in bias_oai.values())
+        assert any(v == -4.0 for v in bias_oai.values())
+
+    def test_synaptic_kv_manager_prefers_durable_memories_and_compacts_text(self) -> None:
+        mgr = SynapticKVManager()
+        long_fact = "Melanie   visited\n\nRome   " + ("detail " * 50)
+        fact_mem = _make_memory(long_fact, key="fact:1")
+        proc_mem = _make_memory("Check   Helm   chart", mem_type=MemoryType.PROCEDURE, key="proc:1")
+        obs_mem = _make_memory(
+            "StaticText RootWebArea observation noise",
+            mem_type=MemoryType.OBSERVATION,
+            key="obs:1",
+        )
+
+        pkt_mixed = SimpleNamespace(
+            facts=[fact_mem],
+            preferences=[],
+            constraints=[],
+            procedures=[proc_mem],
+            recent_episodes=[obs_mem],
+        )
+        prefix, prefix_hash, eids = mgr.build_canonical_prefix(pkt_mixed)
+        assert prefix_hash
+        assert str(obs_mem.record.id) not in eids
+        assert str(fact_mem.record.id) in eids
+        assert str(proc_mem.record.id) in eids
+        assert "RootWebArea" not in prefix
+        assert "Check Helm chart" in prefix
+        for line in prefix.splitlines()[1:-1]:
+            body = line.split("] ", 1)[1]
+            assert len(body) <= 240
+            assert "  " not in body
+
+        # Falls back to observation memories only when no durable memories exist
+        pkt_obs_only = SimpleNamespace(
+            facts=[],
+            preferences=[],
+            constraints=[],
+            procedures=[],
+            recent_episodes=[obs_mem],
+        )
+        obs_prefix, _, obs_eids = mgr.build_canonical_prefix(pkt_obs_only)
+        assert str(obs_mem.record.id) in obs_eids
+        assert "StaticText RootWebArea observation noise" in obs_prefix
 
 
 class TestTieredIntrinsicStore:

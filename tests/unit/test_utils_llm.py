@@ -300,3 +300,110 @@ async def test_empty_content_from_reasoning_model_is_logged(
     assert event == "llm_empty_content"
     assert extra["finish_reason"] == "length"
     assert extra["reasoning_chars"] == 1212
+
+
+def test_parse_json_from_response_strips_thinking_blocks() -> None:
+    assert llm._parse_json_from_response('<think>[1]</think>{"selected": [1]}') == {"selected": [1]}
+    assert llm._parse_json_from_response(
+        '<think>Checking [1] and [4]...</think>\n{"selected": [1, 4]}'
+    ) == {"selected": [1, 4]}
+    assert llm._parse_json_from_response('<think>partial reasoning {"ok": true}') == {"ok": True}
+    assert llm._strip_thinking_blocks("<think>unfinished reasoning cut off at max_tokens") == ""
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_reasoning_model_extra_body_and_400_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    async def _create(**kwargs):
+        calls.append(kwargs)
+        extra_body = kwargs.get("extra_body") or {}
+        if "reasoning" in extra_body:
+            err = RuntimeError("HTTP 400: extra inputs are not permitted: reasoning")
+            err.status_code = 400  # type: ignore[attr-defined]
+            raise err
+        if "response_format" in kwargs:
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content='<think>[1]</think>{"selected": [1]}')
+                    )
+                ]
+            )
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(message=SimpleNamespace(content="<think>hmm</think>\nplain answer"))
+            ]
+        )
+
+    class _FakeAsyncOpenAI:
+        def __init__(self, *, base_url: str, api_key: str) -> None:
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=_create))
+
+    initial_extra = {"top_k": 20}
+    monkeypatch.setattr(llm, "AsyncOpenAI", _FakeAsyncOpenAI)
+    monkeypatch.setattr(
+        llm,
+        "get_settings",
+        lambda: _settings(model="qwen4-35b-a3b", extra_body=initial_extra),
+    )
+
+    client = llm.OpenAICompatibleClient(base_url="http://local/v1", model="qwen4-35b-a3b")
+    assert client.extra_body == {"top_k": 20}
+
+    # 1. disable_thinking=False leaves extra_body untouched (streaming <think> preserved)
+    out_raw = await client.complete("prompt", disable_thinking=False)
+    assert out_raw == "<think>hmm</think>\nplain answer"
+    assert calls[0]["extra_body"] == {"top_k": 20}
+
+    # 2. disable_thinking=True injects chat_template_kwargs + reasoning, narrows out rejected
+    #    'reasoning' on 400 while preserving chat_template_kwargs, and strips <think>
+    out_clean = await client.complete("prompt", disable_thinking=True)
+    assert out_clean == "plain answer"
+    assert calls[1]["extra_body"] == {
+        "top_k": 20,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "reasoning": {"enabled": False},
+    }
+    assert calls[2]["extra_body"] == {
+        "top_k": 20,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+    # 3. Subsequent complete_json remembers rejected 'reasoning' key (no redundant 400 retry)
+    #    and never mutates client.extra_body
+    parsed = await client.complete_json("prompt")
+    assert parsed == {"selected": [1]}
+    assert len(calls) == 4
+    assert calls[3]["extra_body"] == {
+        "top_k": 20,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    assert client.extra_body == {"top_k": 20}
+
+    # 4. A backend that rejects ALL unknown extra_body keys falls back cleanly to client.extra_body
+    strict_calls: list[dict[str, object]] = []
+
+    async def _strict_create(**kwargs):
+        strict_calls.append(kwargs)
+        extra_body = kwargs.get("extra_body") or {}
+        if "chat_template_kwargs" in extra_body or "reasoning" in extra_body:
+            err = RuntimeError("HTTP 422: extra inputs are not permitted")
+            err.status_code = 422  # type: ignore[attr-defined]
+            raise err
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": 1}'))]
+        )
+
+    class _StrictFakeAsyncOpenAI:
+        def __init__(self, *, base_url: str, api_key: str) -> None:
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=_strict_create))
+
+    monkeypatch.setattr(llm, "AsyncOpenAI", _StrictFakeAsyncOpenAI)
+    strict_client = llm.OpenAICompatibleClient(base_url="http://local/v1", model="deepseek-r1")
+    assert await strict_client.complete_json("prompt") == {"ok": 1}
+    assert strict_calls[-1]["extra_body"] == {"top_k": 20}
+    assert strict_client.extra_body == {"top_k": 20}
+

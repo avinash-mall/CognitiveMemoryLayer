@@ -54,12 +54,14 @@ class SynapticKVManager:
 
         Returns (canonical_prefix_str, prefix_sha256, engram_ids).
         """
-        stable_items: list[tuple[str, str, str]] = []
+        durable_items: list[tuple[str, str, str]] = []
+        observation_items: list[tuple[str, str, str]] = []
 
         all_mems = (
             list(getattr(packet, "constraints", [])[:4])
             + list(getattr(packet, "facts", [])[:5])
             + list(getattr(packet, "preferences", [])[:4])
+            + list(getattr(packet, "procedures", [])[:3])
             + list(getattr(packet, "recent_episodes", [])[:4])
         )
         seen_ids: set[str] = set()
@@ -72,13 +74,21 @@ class SynapticKVManager:
                 continue
             seen_ids.add(eid)
             sort_key = str(getattr(rec, "key", "") or eid)
-            mtype = getattr(getattr(rec, "type", None), "value", str(getattr(rec, "type", "mem")))
-            text = str(getattr(rec, "text", "") or "").strip()
+            mtype = str(
+                getattr(getattr(rec, "type", None), "value", getattr(rec, "type", "mem"))
+            )
+            text = " ".join(str(getattr(rec, "text", "") or "").split())
             if not text:
                 continue
+            if len(text) > 240:
+                text = text[:237].rstrip() + "..."
             line = f"[ENGRAM:{mtype}:{sort_key}] {text}"
-            stable_items.append((sort_key, eid, line))
+            if mtype.lower() == "observation":
+                observation_items.append((sort_key, eid, line))
+            else:
+                durable_items.append((sort_key, eid, line))
 
+        stable_items = durable_items if durable_items else observation_items
         if not stable_items:
             return "", "", []
 

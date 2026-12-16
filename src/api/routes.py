@@ -171,6 +171,10 @@ async def write_memory_batch(
     overhead for bulk ingestion. Use X-Eval-Mode: true to skip non-essential
     extraction phases."""
     eval_mode = (request.headers.get("X-Eval-Mode") or "").strip().lower() in ("true", "1", "yes")
+    if eval_mode:
+        dmn_worker = getattr(orchestrator, "dmn_worker", None)
+        if dmn_worker is not None and callable(getattr(dmn_worker, "mark_eval_frozen", None)):
+            dmn_worker.mark_eval_frozen(auth.tenant_id)
     try:
         turns = [
             {

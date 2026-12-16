@@ -12,7 +12,7 @@ from typing import Any
 
 import structlog
 
-from ..utils.llm import LLMClient
+from ..utils.llm import LLMClient, OpenAICompatibleClient, _strip_thinking_blocks
 
 logger = structlog.get_logger(__name__)
 
@@ -111,6 +111,25 @@ class HyDEGenerator:
     def __init__(self, llm_client: LLMClient) -> None:
         self._llm = llm_client
 
+    async def _complete_no_think(
+        self, prompt: str, *, temperature: float, max_tokens: int
+    ) -> str:
+        """Complete prompt with thinking disabled on OpenAI-compatible reasoning clients."""
+        if isinstance(self._llm, OpenAICompatibleClient):
+            raw = await self._llm.complete(
+                prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                disable_thinking=True,
+            )
+        else:
+            raw = await self._llm.complete(
+                prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        return _strip_thinking_blocks(raw or "")
+
     async def expand_multi_angle_queries(
         self,
         query: str,
@@ -130,7 +149,7 @@ class HyDEGenerator:
         max_angles = 4 if is_cognitive else 3
         temp = 0.4 if is_cognitive else 0.2
         try:
-            raw = await self._llm.complete(prompt, temperature=temp, max_tokens=220)
+            raw = await self._complete_no_think(prompt, temperature=temp, max_tokens=220)
             seen: set[str] = {query.strip().lower()}
             angles: list[str] = []
             for line in (raw or "").splitlines():
@@ -216,7 +235,7 @@ class HyDEGenerator:
             return []
         numbered = "\n".join(f"{i + 1}. {c[:180]}" for i, c in enumerate(candidates[:22]))
         try:
-            response = await self._llm.complete(
+            response = await self._complete_no_think(
                 _COGNITIVE_SELECT_PROMPT.format(query=query.strip(), candidates=numbered),
                 temperature=0.0,
                 max_tokens=32,
@@ -242,7 +261,7 @@ class HyDEGenerator:
             return None
         joined = "\n".join(f"- {s[:160]}" for s in snippets[:12])
         try:
-            response = await self._llm.complete(
+            response = await self._complete_no_think(
                 _BRIDGE_QUERY_PROMPT.format(query=query.strip(), snippets=joined),
                 temperature=0.0,
                 max_tokens=48,
@@ -260,7 +279,7 @@ class HyDEGenerator:
         if not query or not query.strip():
             return []
         try:
-            response = await self._llm.complete(
+            response = await self._complete_no_think(
                 _COGNITIVE_CUE_PROMPT.format(query=query.strip()),
                 temperature=0.6,
                 max_tokens=240,
@@ -284,7 +303,7 @@ class HyDEGenerator:
             return None
 
         try:
-            response = await self._llm.complete(
+            response = await self._complete_no_think(
                 _HYDE_PROMPT.format(query=query.strip()),
                 temperature=0.7,
                 max_tokens=200,

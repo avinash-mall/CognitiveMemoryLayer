@@ -63,6 +63,9 @@ class _FallbackMemory(ABC):
     def configure_runtime(self, **kwargs: object) -> None:
         _ = kwargs
 
+    def finalize_inserts(self) -> None:
+        return None
+
     def post_query_hook(
         self,
         *,
@@ -2022,6 +2025,49 @@ def _build_retrieval_queries(
     return dedup[: max(1, max_surface_queries)]
 
 
+def _cap_canonical_kv_prefix(canonical_prefix: str, max_chars: int = 1400) -> str:
+    """Bound canonical KV prefix size while keeping complete engram lines and valid XML tags."""
+    if len(canonical_prefix) <= max_chars:
+        return canonical_prefix
+
+    open_tag = "<synaptic_memory_kv_prefix>"
+    close_tag = "</synaptic_memory_kv_prefix>"
+    lines = canonical_prefix.splitlines()
+    engram_lines = [ln for ln in lines if ln.lstrip().startswith("[ENGRAM:")]
+    if not engram_lines:
+        if open_tag in canonical_prefix and close_tag in canonical_prefix:
+            inner_budget = max(0, max_chars - len(open_tag) - len(close_tag) - 2)
+            inner = "\n".join(
+                ln for ln in lines if ln.strip() not in {open_tag, close_tag}
+            ).strip()
+            if inner and inner_budget > 0:
+                return f"{open_tag}\n{inner[:inner_budget].rstrip()}\n{close_tag}"
+            return f"{open_tag}\n{close_tag}"[:max_chars]
+        return canonical_prefix[:max_chars]
+
+    kept: list[str] = [open_tag]
+    cur_len = len(open_tag)
+    closing_overhead = 1 + len(close_tag)
+    for idx, ln in enumerate(engram_lines):
+        addition = 1 + len(ln)
+        if cur_len + addition + closing_overhead <= max_chars:
+            kept.append(ln)
+            cur_len += addition
+        elif idx == 0:
+            avail = max_chars - cur_len - 1 - closing_overhead
+            if avail > 3:
+                kept.append(ln[: avail - 3].rstrip() + "...")
+            elif avail > 0:
+                kept.append(ln[:avail])
+            else:
+                kept.append(ln)
+            break
+        else:
+            break
+    kept.append(close_tag)
+    return "\n".join(kept)
+
+
 def _normalize_in_memory_trajectory(trajectory: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
     tid = str(
         trajectory.get("id") or trajectory.get("trajectory_id") or trajectory.get("task_id") or ""
@@ -3306,6 +3352,10 @@ class CMLMemory(Memory):
             all_turns.extend(turns_by_tid.get(tid) or [])
         self._ingest_namespace_if_needed(namespace, all_turns)
 
+    def finalize_inserts(self) -> None:
+        """Flush any staged haystack trajectories before online query timing starts."""
+        self._flush_pending_cml_turns()
+
     def insert(
         self,
         trajectories: dict[str, object] | list[dict[str, object]] | tuple[dict[str, object], ...],
@@ -4128,16 +4178,32 @@ class CMLMemory(Memory):
         # Optional ActiveCML canonical KV prefix prepended at top for APC prefix caching
         intrinsic_spec: dict[str, Any] = {}
         if self.intrinsic_mode != "off":
-            for role_key in ("primary", *tuple(cml_retrieval_meta.keys())):
+            preferred_roles = (
+                ("workflow", "gotcha", "primary")
+                if is_procedural_q
+                else ("gotcha", "workflow", "primary")
+            )
+            fallback_intrinsic_spec: dict[str, Any] | None = None
+            for role_key in dict.fromkeys((*preferred_roles, *tuple(cml_retrieval_meta.keys()))):
                 role_meta = cml_retrieval_meta.get(role_key)
-                if isinstance(role_meta, dict) and isinstance(
-                    role_meta.get("intrinsic_injection"), dict
-                ):
-                    intrinsic_spec = role_meta["intrinsic_injection"]
+                if not isinstance(role_meta, dict):
+                    continue
+                cand_spec = role_meta.get("intrinsic_injection")
+                if not isinstance(cand_spec, dict):
+                    continue
+                if fallback_intrinsic_spec is None:
+                    fallback_intrinsic_spec = cand_spec
+                has_prefix = bool(str(cand_spec.get("canonical_kv_prefix") or "").strip())
+                has_bias = bool(cand_spec.get("logit_bias"))
+                if has_prefix or has_bias:
+                    intrinsic_spec = cand_spec
                     break
+            if not intrinsic_spec and fallback_intrinsic_spec is not None:
+                intrinsic_spec = fallback_intrinsic_spec
             if self.intrinsic_mode in {"prefix", "full"}:
                 canonical_prefix = str(intrinsic_spec.get("canonical_kv_prefix") or "").strip()
                 if canonical_prefix:
+                    canonical_prefix = _cap_canonical_kv_prefix(canonical_prefix)
                     items.append({"type": "text", "value": f"{canonical_prefix}\n"})
 
         # Top-of-context Section: Active Environment Constraints, Gotchas & Premise Verification
@@ -4148,6 +4214,10 @@ class CMLMemory(Memory):
             verifier_lines.append("### CML Metacognitive & Reality-Monitor Signals\n")
             for sig_ln in cml_server_signals[:6]:
                 verifier_lines.append(f"- {sig_ln}\n")
+        if diag_contradictions:
+            verifier_lines.append("### Disconfirmed UI Premises (Diagnostic Contradictions)\n")
+            for dc in diag_contradictions[:4]:
+                verifier_lines.append(f"- [DIAGNOSTIC CONTRADICTION] {dc}\n")
         if premise_report["warnings"]:
             verifier_lines.append("### Premise & Affordance Warnings\n")
             for w in premise_report["warnings"][:6]:
@@ -4160,6 +4230,13 @@ class CMLMemory(Memory):
             verifier_lines.append("### Verified UI Controls & Options on Page\n")
             for v in premise_report["verified"][:10]:
                 verifier_lines.append(f"- [VERIFIED] {v}\n")
+        actual_ctrls_top = list(premise_report.get("actual_controls_on_page") or [])
+        if actual_ctrls_top and (
+            diag_contradictions or premise_report["warnings"] or premise_report["restricted"]
+        ):
+            verifier_lines.append("### Verified Controls & Options Actually Observed on Page\n")
+            for ac in actual_ctrls_top[:6]:
+                verifier_lines.append(f"- {ac}\n")
         if retrieved_gotcha_texts:
             verifier_lines.append("### Active Gotchas, Failure Traps & No-Op Warnings\n")
             for g_txt in retrieved_gotcha_texts[:8]:
@@ -4171,8 +4248,19 @@ class CMLMemory(Memory):
                     f"- [traj={tr['trajectory_id']} {tr['pre_state_index']}->{tr['post_state_index']}] "
                     f"{tr['text']}\n"
                 )
-        if len(verifier_lines) > 1:
-            items.append({"type": "text", "value": "".join(verifier_lines).strip() + "\n"})
+        verifier_lines.append(
+            "### Metacognitive Source-Monitoring & Recall-to-Reject Protocol\n"
+            "- **(a) Observed Premise Disconfirmation (Recall-to-Reject):** When the target "
+            "page/form/table/workflow IS shown below, verify spatial adjacency, exact counts, "
+            "tabs/columns/options, state transitions, and disabled/readonly flags. If the question "
+            "presupposes a field, N-th tab/option/stage/link, state change, or edit capability that "
+            "is absent or restricted on that observed page, explicitly state it does NOT exist and "
+            "cite what is actually shown — never guess a nearby control and NEVER output `UNKNOWN` "
+            "when the observed page disproves the premise.\n"
+            "- **(b) True Unobserved Target:** Reserve `UNKNOWN` strictly for when the target "
+            "page or workflow itself was never observed in memory.\n"
+        )
+        items.append({"type": "text", "value": "".join(verifier_lines).strip() + "\n"})
 
         # Section 2: Workflow Playbooks
         total_sessions = len(traj_order) or max(1, len(self.inserted_trajectory_ids))
@@ -4393,14 +4481,8 @@ class CMLMemory(Memory):
         scr_items: list[MemoryContextItem] = [
             {"type": "image", "value": scr_str} for scr_str in selected_screenshots
         ]
-        if slice_items:
-            items.append(slice_items[0])
-            items.extend(scr_items)
-            items.extend(slice_items[1:])
-        else:
-            items.extend(scr_items)
 
-        # Universal Bottom-Anchored Prefrontal Metacognitive Recall-to-Reject Block
+        # Prefrontal Metacognitive Recall-to-Reject Block (bottom-anchored for recency attention)
         meta_lines: list[str] = ["## Metacognitive Source-Monitoring & Premise Check\n"]
         if diag_contradictions or premise_report["warnings"] or premise_report["restricted"]:
             meta_lines.append("### Disconfirmed / Restricted Signals\n")
@@ -4427,7 +4509,15 @@ class CMLMemory(Memory):
             "- **(b) True Unobserved Target:** Reserve `UNKNOWN` strictly for when the target "
             "page or workflow itself was never observed in memory.\n"
         )
-        items.append({"type": "text", "value": "".join(meta_lines)})
+        meta_item: MemoryContextItem = {"type": "text", "value": "".join(meta_lines)}
+
+        if slice_items:
+            items.append(slice_items[0])
+            items.extend(scr_items)
+            items.extend(slice_items[1:])
+        else:
+            items.extend(scr_items)
+        items.append(meta_item)
 
         elapsed_s = round(time.perf_counter() - t0, 4)
         self._last_query_diagnostics_local.info = {

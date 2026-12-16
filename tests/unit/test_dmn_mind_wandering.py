@@ -1050,3 +1050,59 @@ class TestAntiApopheniaAndContradictions:
             assert reloaded.value == "5432"
         finally:
             await store.close()
+
+
+@pytest.mark.asyncio
+async def test_eval_freeze_skips_background_polling_without_blocking_run_cycle() -> None:
+    """mark_eval_frozen skips the tenant in poll_once while allowing explicit run_cycle,
+    and unmark_eval_frozen restores background polling.
+    """
+    store = SQLiteMemoryStore(db_path=":memory:")
+    await store.initialize()
+    try:
+        tracker = SalienceActivityTracker()
+        tracker.register_tenant("t_frozen")
+        tracker._last_activity_at["t_frozen"] = datetime.now(UTC) - timedelta(seconds=600)
+        await store.upsert(
+            MemoryRecordCreate(
+                tenant_id="t_frozen",
+                namespace="default",
+                type=MemoryType.EPISODIC_EVENT,
+                text="Eval frozen background polling check.",
+                confidence=0.9,
+                importance=0.8,
+                timestamp=datetime.now(UTC) - timedelta(hours=1),
+                provenance=Provenance(source=MemorySource.USER_EXPLICIT),
+            )
+        )
+
+        probe = MagicMock()
+        probe.probe = AsyncMock(
+            return_value=ResourceSnapshot(eligible=True, has_local_gpu=False)
+        )
+        worker = DMNWorker(
+            store,
+            activity_tracker=tracker,
+            resource_probe=probe,
+            settings=_dmn_test_settings(drive_min_quiet_seconds=30.0, idle_quiet_seconds=300.0),
+        )
+        await worker.adapter.bump_write_seq("t_frozen")
+
+        # Mark frozen -> poll_once must skip t_frozen
+        worker.mark_eval_frozen("t_frozen")
+        assert worker.is_eval_frozen("t_frozen") is True
+        frozen_results = await worker.poll_once()
+        assert all(r.tenant_id != "t_frozen" for r in frozen_results)
+
+        # Explicit run_cycle still executes for frozen tenant
+        explicit_resp = await worker.run_cycle("t_frozen", force=True)
+        assert explicit_resp.tenant_id == "t_frozen"
+        assert explicit_resp.status == "completed"
+
+        # Unmark frozen -> poll_once processes t_frozen again
+        worker.unmark_eval_frozen("t_frozen")
+        assert worker.is_eval_frozen("t_frozen") is False
+        resumed_results = await worker.poll_once()
+        assert any(r.tenant_id == "t_frozen" for r in resumed_results)
+    finally:
+        await store.close()

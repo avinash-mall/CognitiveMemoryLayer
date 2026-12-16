@@ -850,6 +850,8 @@ def build_prompt_row_with_per_question_memory(
                 f"trajectories in {insert_elapsed:.1f}s",
                 flush=True,
             )
+    if hasattr(memory, "finalize_inserts"):
+        memory.finalize_inserts()
     insert_elapsed = time.perf_counter() - insert_started_at
     print(
         f"[prompt-build][{question_id}] memory ready in {insert_elapsed:.1f}s; starting query",
@@ -1445,6 +1447,8 @@ def main() -> None:
                 for traj_id in tqdm(shared_haystack_ids, desc="Building memory", unit="traj"):
                     require(traj_id in trajectories, f"Missing trajectory id in trajectories data: {traj_id}")
                     shared_memory.insert(trajectories[traj_id])
+                if hasattr(shared_memory, "finalize_inserts"):
+                    shared_memory.finalize_inserts()
                 trajectories = None
                 _release_host_memory()
                 if args.save_memory:

@@ -113,6 +113,92 @@ _STOPWORDS = frozenset(
     }
 )
 
+_UI_AND_SCHEMA_NOISE_WORDS = frozenset(
+    {
+        # ARIA / AXTree roles
+        "statictext",
+        "rootwebarea",
+        "inlinetextbox",
+        "labeltext",
+        "listitem",
+        "rowgroup",
+        "combobox",
+        "textbox",
+        "checkbox",
+        "disclosuretriangle",
+        "generic",
+        "presentation",
+        "complementary",
+        "contentinfo",
+        "navigation",
+        "banner",
+        "heading",
+        # Booleans / abstention words
+        "true",
+        "false",
+        "unknown",
+        "yes",
+        "no",
+        "none",
+        "null",
+        # Schema / header words
+        "page",
+        "url",
+        "elements",
+        "observation",
+        "agent",
+        "action",
+        "actions",
+        "outcome",
+        "state",
+        "states",
+        "goal",
+        "prev",
+        "next",
+        "chapter",
+        "summary",
+        "prospective",
+        "insight",
+        "proustian",
+        "engram",
+        "step",
+        "steps",
+        "workflow",
+        "trajectory",
+        "sidebar",
+        "scope",
+        "primary",
+        "admin",
+        "panel",
+        # Generic UI verbs
+        "click",
+        "press",
+        "enter",
+        "select",
+        "search",
+        "filter",
+        "submit",
+        "cancel",
+        "save",
+        "edit",
+        "delete",
+        "reset",
+        "create",
+        "update",
+        "view",
+        "run",
+        "open",
+        "close",
+        "add",
+        "remove",
+        "choose",
+        "make",
+        "sort",
+        "show",
+        "hide",
+    }
+)
+
 
 _LAST_LM_HEAD_HIDDEN: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "cml_last_lm_head_hidden", default=None
@@ -273,6 +359,7 @@ class LogitBiasSynthesizer:
             list(getattr(packet, "constraints", [])[:4])
             + list(getattr(packet, "facts", [])[:5])
             + list(getattr(packet, "preferences", [])[:4])
+            + list(getattr(packet, "procedures", [])[:3])
             + list(getattr(packet, "recent_episodes", [])[:4])
         )
         for mem in all_mems:
@@ -281,31 +368,50 @@ class LogitBiasSynthesizer:
                 continue
             conf = float(getattr(rec, "confidence", 0.5) or 0.5)
             rel = float(getattr(mem, "relevance_score", 0.5) or 0.5)
-            weight = min(3.5, round(gate_strength * (1.2 + 1.5 * conf * max(0.4, rel)), 2))
+            weight = min(1.45, round(gate_strength * (0.65 + 0.85 * conf * max(0.4, rel)), 2))
 
             for ent in getattr(rec, "entities", []) or []:
                 ent_text = getattr(ent, "text", None) or getattr(ent, "normalized", None) or ""
                 for w in _WORD_RE.findall(str(ent_text)):
-                    if w.lower() not in _STOPWORDS and len(w) >= 3:
+                    w_low = w.lower()
+                    if (
+                        w_low not in _STOPWORDS
+                        and w_low not in _UI_AND_SCHEMA_NOISE_WORDS
+                        and len(w) >= 3
+                    ):
                         boost_candidates[w] = max(boost_candidates.get(w, 0.0), weight)
+
+            mtype = str(
+                getattr(getattr(rec, "type", None), "value", getattr(rec, "type", ""))
+            ).lower()
+            if mtype == "observation":
+                continue
 
             text = str(getattr(rec, "text", "") or "")
             for w in _WORD_RE.findall(text):
                 w_low = w.lower()
-                if w_low in _STOPWORDS:
+                if w_low in _STOPWORDS or w_low in _UI_AND_SCHEMA_NOISE_WORDS:
                     continue
                 if w[0].isupper() or w.isdigit():
                     boost_candidates[w] = max(boost_candidates.get(w, 0.0), weight)
 
         # 2. Negative bias on superseded values & CA1 unverified presuppositions
         auto_superseded = _extract_superseded_from_packet(packet)
-        neg_weight = -round(min(4.5, 2.5 + 2.0 * gate_strength), 2)
-        for term in (
-            list(unverified_presuppositions or []) + list(superseded_values or []) + auto_superseded
-        ):
+        superseded_neg_weight = -round(min(4.5, 2.5 + 2.0 * gate_strength), 2)
+        for term in list(superseded_values or []) + auto_superseded:
             for w in _WORD_RE.findall(str(term)):
                 if w.lower() not in _STOPWORDS and w not in boost_candidates:
-                    suppress_candidates[w] = neg_weight
+                    suppress_candidates[w] = superseded_neg_weight
+
+        presup_neg_weight = -round(min(1.25, 0.55 + 0.50 * gate_strength), 2)
+        for term in list(unverified_presuppositions or []):
+            for w in _WORD_RE.findall(str(term)):
+                if (
+                    w.lower() not in _STOPWORDS
+                    and w not in boost_candidates
+                    and w not in suppress_candidates
+                ):
+                    suppress_candidates[w] = presup_neg_weight
 
         max_keys = min(self.max_tokens, int(profile.capabilities.logit_bias_max_keys))
         if max_keys <= 0:

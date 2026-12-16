@@ -175,8 +175,11 @@ def _extra_body_for_model(model: str) -> dict:
         return {"reasoning": {"effort": "low"}}
     if "gemini-2.5" in m:
         return {"reasoning": {"enabled": False}}
-    if "qwen3" in m:
-        return {"chat_template_kwargs": {"enable_thinking": False}}
+    if any(k in m for k in ("qwen", "qwq", "deepseek", "nemotron", "r1")):
+        return {
+            "chat_template_kwargs": {"enable_thinking": False},
+            "reasoning": {"enabled": False},
+        }
     return {}
 
 
@@ -241,9 +244,34 @@ def _run_openrouter_sync(
             except urllib.error.HTTPError as exc:
                 err_body = exc.read().decode("utf-8", errors="replace")
                 last_err = RuntimeError(f"HTTP {exc.code}: {err_body[:300]}")
-                if exc.code in (400, 422) and "logit_bias" in body:
-                    body.pop("logit_bias", None)
-                    continue
+                if exc.code in (400, 422):
+                    err_low = err_body.lower()
+                    popped = False
+                    if "chat_template_kwargs" in body and any(
+                        tok in err_low
+                        for tok in (
+                            "chat_template_kwargs",
+                            "enable_thinking",
+                            "extra",
+                            "unrecognized",
+                        )
+                    ):
+                        body.pop("chat_template_kwargs", None)
+                        popped = True
+                    if "reasoning" in body and any(
+                        tok in err_low for tok in ("reasoning", "extra", "unrecognized")
+                    ):
+                        body.pop("reasoning", None)
+                        popped = True
+                    if "logit_bias" in body and ("logit_bias" in err_low or not popped):
+                        body.pop("logit_bias", None)
+                        popped = True
+                    if not popped and ("chat_template_kwargs" in body or "reasoning" in body):
+                        body.pop("chat_template_kwargs", None)
+                        body.pop("reasoning", None)
+                        popped = True
+                    if popped:
+                        continue
                 if exc.code == 402:
                     cur_mt = int(body.get("max_tokens") or 200)
                     if cur_mt > 80:

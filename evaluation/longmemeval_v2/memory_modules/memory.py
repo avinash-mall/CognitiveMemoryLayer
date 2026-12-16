@@ -57,6 +57,10 @@ class Memory(ABC):
         """Apply non-persisted runtime overrides after build/load."""
         return None
 
+    def finalize_inserts(self) -> None:
+        """Flush or finalize any staged trajectory inserts before online query timing starts."""
+        return None
+
     def post_query_hook(
         self,
         *,

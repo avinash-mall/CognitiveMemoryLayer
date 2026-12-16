@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from evaluation.harness import (
     build_messages,
@@ -14,8 +14,11 @@ from evaluation.harness import (
     extract_row_logit_bias,
     generate_all_reader_outputs,
     load_trajectories,
+    truncate_memory_context,
 )
 from evaluation.run_eval import build_memory_config
+from memory_modules.cml_memory import CMLMemory, _cap_canonical_kv_prefix
+from memory_modules.memory import Memory
 
 
 def make_reader_args() -> argparse.Namespace:
@@ -217,6 +220,208 @@ class ActiveCmlLogitBiasTest(unittest.TestCase):
             self.assertTrue(
                 full_messages[1]["content"][2]["image_url"]["url"].startswith("data:image/png;base64,")
             )
+
+    def test_finalize_inserts_default_and_cml_delegation(self) -> None:
+        class DummyMemory(Memory):
+            memory_type = "dummy"
+
+            def insert(self, trajectory: dict[str, object]) -> None:
+                _ = trajectory
+
+            def query(
+                self,
+                query: str,
+                query_image: str | None = None,
+            ) -> list[dict[str, str]]:
+                _ = query, query_image
+                return []
+
+        dummy = DummyMemory({})
+        self.assertIsNone(dummy.finalize_inserts())
+
+        cml = object.__new__(CMLMemory)
+        flush_mock = MagicMock()
+        cml._flush_pending_cml_turns = flush_mock  # type: ignore[method-assign]
+        cml.finalize_inserts()
+        flush_mock.assert_called_once_with()
+
+    def test_cap_canonical_kv_prefix_bounds_oversized_block(self) -> None:
+        short_block = (
+            "<synaptic_memory_kv_prefix>\n"
+            "[ENGRAM:fact:k1] Short memory fact.\n"
+            "</synaptic_memory_kv_prefix>"
+        )
+        self.assertEqual(_cap_canonical_kv_prefix(short_block), short_block)
+
+        engram_lines = [
+            f"[ENGRAM:episode:k{idx:03d}] " + ("word " * 25).strip()
+            for idx in range(30)
+        ]
+        oversized_block = "\n".join(
+            [
+                "<synaptic_memory_kv_prefix>",
+                *engram_lines,
+                "</synaptic_memory_kv_prefix>",
+            ]
+        )
+        self.assertGreater(len(oversized_block), 1400)
+        capped = _cap_canonical_kv_prefix(oversized_block)
+        self.assertLessEqual(len(capped), 1400)
+        self.assertTrue(capped.startswith("<synaptic_memory_kv_prefix>\n"))
+        self.assertTrue(capped.endswith("\n</synaptic_memory_kv_prefix>"))
+        inner_lines = capped.splitlines()[1:-1]
+        self.assertGreaterEqual(len(inner_lines), 1)
+        for line in inner_lines:
+            self.assertIn(line, engram_lines)
+
+        single_huge_engram = "\n".join(
+            [
+                "<synaptic_memory_kv_prefix>",
+                "[ENGRAM:fact:huge] " + ("x" * 2000),
+                "</synaptic_memory_kv_prefix>",
+            ]
+        )
+        capped_single = _cap_canonical_kv_prefix(single_huge_engram)
+        self.assertLessEqual(len(capped_single), 1400)
+        self.assertTrue(capped_single.startswith("<synaptic_memory_kv_prefix>\n[ENGRAM:"))
+        self.assertTrue(capped_single.endswith("\n</synaptic_memory_kv_prefix>"))
+
+    def test_truncate_memory_context_preserves_premise_check_before_tail_slices(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            mem = CMLMemory(
+                {
+                    "workspace_dir": str(Path(tmp_dir) / "ws"),
+                    "cml_params": {
+                        "base_url": "http://127.0.0.1:8000",
+                        "api_key": "test-key",
+                        "enable_windowed_consolidation": False,
+                        "intrinsic_mode": "full",
+                        "intrinsic_target_model": "qwen4-35b-a3b",
+                    },
+                    "retrieval_params": {
+                        "enable_query_expansion": False,
+                        "enable_vision_query": False,
+                        "max_workflows": 3,
+                        "max_state_slices": 3,
+                        "slice_radius": 0,
+                    },
+                }
+            )
+            mem._cml_write_batch = MagicMock()  # type: ignore[method-assign]
+            mem._cml_consolidate_windowed = MagicMock()  # type: ignore[method-assign]
+            for idx, (tid, title, btn) in enumerate(
+                [
+                    ("traj_inc", "Incident | ServiceNow", "Update"),
+                    ("traj_d1", "Catalog | ServiceNow", "Order Now"),
+                    ("traj_d2", "Users | ServiceNow", "New User"),
+                ]
+            ):
+                mem.insert(
+                    {
+                        "id": tid,
+                        "goal": f"Inspect {title}",
+                        "outcome": "SUCCESS",
+                        "states": [
+                            {
+                                "state_index": 0,
+                                "step": 0,
+                                "url": f"https://dev.service-now.com/page_{idx}",
+                                "text": (
+                                    f"[1] RootWebArea '{title}', focused\n"
+                                    f"[10] button '{btn}'\n"
+                                    + "\n".join(
+                                        f"[{20 + j}] StaticText 'Filler row {j} content'"
+                                        for j in range(18)
+                                    )
+                                ),
+                                "action": None,
+                                "thoughts": "",
+                            }
+                        ],
+                    }
+                )
+            mem._cml_read_with_meta = MagicMock(  # type: ignore[method-assign]
+                return_value=(
+                    [
+                        {
+                            "text": "Incident page",
+                            "relevance": 0.92,
+                            "type": "observation",
+                            "metadata": {
+                                "trajectory_id": "traj_inc",
+                                "lme_kind": "state",
+                                "state_index": 0,
+                            },
+                        },
+                        {
+                            "text": "Catalog page",
+                            "relevance": 0.85,
+                            "type": "observation",
+                            "metadata": {
+                                "trajectory_id": "traj_d1",
+                                "lme_kind": "state",
+                                "state_index": 0,
+                            },
+                        },
+                        {
+                            "text": "Users page",
+                            "relevance": 0.80,
+                            "type": "observation",
+                            "metadata": {
+                                "trajectory_id": "traj_d2",
+                                "lme_kind": "state",
+                                "state_index": 0,
+                            },
+                        },
+                    ],
+                    [],
+                    [],
+                    {
+                        "intrinsic_injection": {
+                            "canonical_kv_prefix": (
+                                "<synaptic_memory_kv_prefix>\n"
+                                "[ENGRAM:procedure:inc] ServiceNow Incident workflow\n"
+                                "</synaptic_memory_kv_prefix>"
+                            ),
+                            "logit_bias": {"123": 1.2},
+                        }
+                    },
+                )
+            )
+            memory_context = mem.query(
+                "On the ServiceNow Incident page, how do I click the 'Quantum Teleport' button?"
+            )
+
+        # Untruncated output retains bottom-anchored recency block
+        self.assertTrue(
+            memory_context[-1]["value"].startswith(
+                "## Metacognitive Source-Monitoring & Premise Check"
+            )
+        )
+
+        def fake_count_tokens(items: list[dict[str, str]], loaded_images: list[object]) -> int:
+            _ = loaded_images
+            return sum(len(item["value"]) for item in items)
+
+        # Budget fits prefix + primacy verifier + workflows + Slice 1, slicing off Slice 2/3 & bottom block
+        prefix_len_through_slice1 = sum(len(item["value"]) for item in memory_context[:4])
+        with patch("evaluation.harness.count_memory_context_tokens", side_effect=fake_count_tokens):
+            truncated, orig_tokens, trunc_tokens = truncate_memory_context(
+                memory_context,
+                max_tokens=prefix_len_through_slice1 + 10,
+                question_id="q-trunc",
+            )
+
+        self.assertGreater(orig_tokens, trunc_tokens)
+        self.assertEqual(len(truncated), 4)
+        joined_truncated = "\n".join(item["value"] for item in truncated)
+        self.assertIn("<synaptic_memory_kv_prefix>", joined_truncated)
+        self.assertIn("[DIAGNOSTIC CONTRADICTION]", joined_truncated)
+        self.assertIn("Quantum Teleport", joined_truncated)
+        self.assertIn("Observed Premise Disconfirmation (Recall-to-Reject)", joined_truncated)
+        self.assertIn("True Unobserved Target", joined_truncated)
+        self.assertNotIn("UI State Slice 2", joined_truncated)
+        self.assertNotIn("UI State Slice 3", joined_truncated)
 
 
 class ActiveCmlLogitBiasAsyncTest(unittest.IsolatedAsyncioTestCase):

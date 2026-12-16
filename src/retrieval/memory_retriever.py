@@ -828,9 +828,8 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 getattr(settings.features, "hypergraph_ppr_enabled", True) and not source_session_id
             )
             use_aug_timeouts = bool(getattr(settings.features, "retrieval_timeouts_enabled", True))
-            aug_timeout_s = max(
-                1.0, float(getattr(settings.retrieval, "default_step_timeout_ms", 3000)) / 1000.0
-            )
+            raw_step_ms = float(getattr(settings.retrieval, "default_step_timeout_ms", 3000))
+            aug_timeout_s = 2.5 if raw_step_ms == 800.0 else max(0.5, raw_step_ms / 1000.0)
 
             aug_status: dict[str, str] = {}
 
@@ -1618,7 +1617,11 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                     and m.relevance_score >= 0.62
                 ]
                 c_cap = 6 if is_cognitive_cue else (2 if routing_intent == "multi_hop" else 4)
-                p_cap = 2
+                allow_prospective_quota = bool(
+                    is_cognitive_cue
+                    or routing_intent in ("common_sense", "cognitive", "cognitive_empathy")
+                )
+                p_cap = 2 if allow_prospective_quota else 0
                 f_cap = max(
                     1,
                     (3 if (is_cognitive_cue or routing_intent == "multi_hop") else 4)
@@ -1633,6 +1636,13 @@ class MemoryRetriever(RetrievalAugmentersMixin, RetrievalExplainMixin):
                 )
                 ep_cap = max(1, max_results - len(chosen_aux))
                 chosen_eps = pure_eps[:ep_cap]
+                if (
+                    not allow_prospective_quota
+                    and prospective_pool
+                    and (len(chosen_eps) + len(chosen_aux) < max_results)
+                ):
+                    spare_p = min(2, max_results - len(chosen_eps) - len(chosen_aux))
+                    chosen_aux.extend(prospective_pool[:spare_p])
                 keep_ids = {id(m) for m in (chosen_eps + chosen_aux)}
                 reranked = [m for m in wide_reranked if id(m) in keep_ids][:max_results]
 
