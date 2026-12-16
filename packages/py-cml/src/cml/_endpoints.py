@@ -25,6 +25,7 @@ from cml.models import (
     DashboardSimulateRequest,
     DashboardWindowConsolidateRequest,
     DashboardWriteSimulationRequest,
+    DMNEffectorKind,
     DMNOutreachAckRequest,
     DMNOutreachItem,
     DMNRunRequest,
@@ -853,6 +854,7 @@ def build_dmn_run_body(
     use_llm: bool | None = None,
     run_rem_chain: bool = True,
     max_pairs: int | None = None,
+    effector: DMNEffectorKind | None = None,
 ) -> dict[str, Any]:
     return _dump_request(
         DMNRunRequest,
@@ -861,6 +863,7 @@ def build_dmn_run_body(
         use_llm=use_llm,
         run_rem_chain=run_rem_chain,
         max_pairs=max_pairs,
+        effector=effector,
     )
 
 

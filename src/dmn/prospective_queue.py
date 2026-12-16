@@ -13,7 +13,7 @@ import socket
 import time
 import weakref
 from collections import defaultdict
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -99,6 +99,7 @@ class _InMemoryDMNState:
     )
     leases: dict[str, tuple[str, int, float]] = field(default_factory=dict)
     lease_epochs: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    drives: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 _STORE_FALLBACK_STATES: weakref.WeakKeyDictionary[Any, _InMemoryDMNState] = (
@@ -147,12 +148,75 @@ def _dict_to_outreach_item(row: dict[str, Any] | DMNOutreachItem) -> DMNOutreach
     )
 
 
+def _clamp01_float(value: Any, default: float = 0.0) -> float:
+    try:
+        v = float(value if value is not None else default)
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, min(1.0, v))
+
+
+def _aware_utc_dt(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_mem_drives(
+    tenant_id: str,
+    payload: dict[str, Any],
+    *,
+    updated_at: datetime | None = None,
+) -> dict[str, Any]:
+    raw_cids = payload.get("addressed_conflict_ids") or []
+    cids = [str(x) for x in raw_cids if x is not None][-128:] if isinstance(raw_cids, list) else []
+
+    raw_wm = payload.get("prepared_goal_watermarks") or {}
+    watermarks: dict[str, int] = {}
+    if isinstance(raw_wm, dict):
+        for k, v in raw_wm.items():
+            if k is None:
+                continue
+            try:
+                watermarks[str(k)] = max(0, int(v))
+            except (TypeError, ValueError):
+                continue
+    if len(watermarks) > 64:
+        watermarks = dict(
+            sorted(watermarks.items(), key=lambda kv: (kv[1], kv[0]), reverse=True)[:64]
+        )
+
+    ref_updated = (
+        _aware_utc_dt(updated_at) or _aware_utc_dt(payload.get("updated_at")) or datetime.now(UTC)
+    )
+    return {
+        "tenant_id": str(tenant_id),
+        "epistemic_uncertainty": _clamp01_float(payload.get("epistemic_uncertainty")),
+        "unconsolidated_load": _clamp01_float(payload.get("unconsolidated_load")),
+        "goal_urgency": _clamp01_float(payload.get("goal_urgency")),
+        "social_inhibition": _clamp01_float(payload.get("social_inhibition")),
+        "last_consolidated_seq": max(0, int(payload.get("last_consolidated_seq") or 0)),
+        "open_goal_count": max(0, int(payload.get("open_goal_count") or 0)),
+        "open_goals_anchor_at": _aware_utc_dt(payload.get("open_goals_anchor_at")),
+        "addressed_conflict_ids": cids,
+        "prepared_goal_watermarks": watermarks,
+        "updated_at": ref_updated,
+    }
+
+
 class DMNStoreAdapter:
     """Adapter delegating ``dmn_*`` persistence to SQL stores with in-memory fallback."""
 
     def __init__(self, store: Any | None = None) -> None:
         self.store = store
         self._mem = _get_fallback_state(store)
+        self._mem_drives: dict[str, dict[str, Any]] = self._mem.drives
 
     async def _call_store(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
         fn = getattr(self.store, method_name)
@@ -553,6 +617,87 @@ class DMNStoreAdapter:
         if existing is not None and existing[0] == owner_id and existing[1] == lease_epoch:
             self._mem.leases.pop(lease_key, None)
 
+    async def get_drives(self, tenant_id: str) -> dict[str, Any]:
+        if self.store is not None and hasattr(self.store, "dmn_get_or_init_drives"):
+            try:
+                res = await self._call_store("dmn_get_or_init_drives", tenant_id)
+                if isinstance(res, dict):
+                    return _normalize_mem_drives(tenant_id, res)
+            except Exception as exc:
+                logger.debug("dmn_get_or_init_drives_fallback", error=str(exc))
+
+        existing = self._mem_drives.get(tenant_id)
+        if existing is None:
+            existing = _normalize_mem_drives(tenant_id, {}, updated_at=datetime.now(UTC))
+            self._mem_drives[tenant_id] = existing
+        return {
+            **existing,
+            "addressed_conflict_ids": list(existing["addressed_conflict_ids"]),
+            "prepared_goal_watermarks": dict(existing["prepared_goal_watermarks"]),
+        }
+
+    async def apply_drive_mutation(
+        self,
+        tenant_id: str,
+        mutator_fn: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        if self.store is not None and hasattr(self.store, "dmn_apply_drive_mutation"):
+            try:
+                res = await self._call_store("dmn_apply_drive_mutation", tenant_id, mutator_fn)
+                if isinstance(res, dict):
+                    return _normalize_mem_drives(tenant_id, res)
+            except Exception as exc:
+                logger.debug("dmn_apply_drive_mutation_fallback", error=str(exc))
+
+        current = await self.get_drives(tenant_id)
+        prev_updated = current["updated_at"]
+        mutator_input = {
+            **current,
+            "addressed_conflict_ids": list(current["addressed_conflict_ids"]),
+            "prepared_goal_watermarks": dict(current["prepared_goal_watermarks"]),
+        }
+        updated = mutator_fn(mutator_input)
+        if updated is None:
+            updated = mutator_input
+        raw_updated_at = updated.get("updated_at")
+        if raw_updated_at is None or raw_updated_at is prev_updated:
+            resolved_updated_at = datetime.now(UTC)
+        else:
+            resolved_updated_at = _aware_utc_dt(raw_updated_at) or datetime.now(UTC)
+        merged = {**current, **updated}
+        normalized = _normalize_mem_drives(tenant_id, merged, updated_at=resolved_updated_at)
+        self._mem_drives[tenant_id] = normalized
+        return {
+            **normalized,
+            "addressed_conflict_ids": list(normalized["addressed_conflict_ids"]),
+            "prepared_goal_watermarks": dict(normalized["prepared_goal_watermarks"]),
+        }
+
+    async def list_known_tenants(self, limit: int = 100) -> list[str]:
+        if limit <= 0:
+            return []
+        if self.store is not None and hasattr(self.store, "dmn_list_known_tenants"):
+            try:
+                res = await self._call_store("dmn_list_known_tenants", limit=limit)
+                if isinstance(res, (list, tuple, set)):
+                    return [str(t) for t in res][:limit]
+            except Exception as exc:
+                logger.debug("dmn_list_known_tenants_fallback", error=str(exc))
+
+        tenants: set[str] = set()
+        for tid, wseq in self._mem.write_seq.items():
+            if int(wseq or 0) > int(self._mem.explored_seq.get(tid, 0) or 0):
+                tenants.add(tid)
+        for tid, drow in self._mem_drives.items():
+            if (
+                int(drow.get("open_goal_count") or 0) > 0
+                or float(drow.get("epistemic_uncertainty") or 0.0) > 0.05
+                or float(drow.get("unconsolidated_load") or 0.0) > 0.05
+                or float(drow.get("goal_urgency") or 0.0) > 0.05
+            ):
+                tenants.add(tid)
+        return sorted(tenants)[:limit]
+
 
 class DMNProspectiveStore:
     """Arms, deduplicates, and consumes BA10-style prospective DMN triggers."""
@@ -834,12 +979,26 @@ class ProactiveOutreachDispatcher:
             defaultdict(set)
         )
 
-    def should_enqueue(self, *, urgency: str, confidence: float, verdict: str) -> bool:
-        """Return True if an insight meets confidence/urgency thresholds for proactive outreach."""
-        min_conf = float(getattr(self.settings, "outreach_min_confidence", 0.75))
-        if confidence < min_conf:
+    def should_enqueue(
+        self,
+        *,
+        urgency: str,
+        confidence: float,
+        verdict: str,
+        social_inhibition: float = 0.0,
+    ) -> bool:
+        """Return True if an insight meets confidence/urgency and social-inhibition gates."""
+        si = max(0.0, min(1.0, float(social_inhibition)))
+        suppress_thresh = float(
+            getattr(self.settings, "social_inhibition_suppress_threshold", 0.85)
+        )
+        if si >= suppress_thresh:
             return False
-        return urgency == "high" or verdict == "contradiction_candidate"
+        base_min_conf = float(getattr(self.settings, "outreach_min_confidence", 0.75))
+        eff_min_conf = min(0.99, base_min_conf + (0.99 - base_min_conf) * si)
+        if confidence < eff_min_conf:
+            return False
+        return urgency == "high" or verdict in {"contradiction_candidate", "clarifying_question"}
 
     @staticmethod
     def compute_dedup_key(
@@ -867,13 +1026,26 @@ class ProactiveOutreachDispatcher:
         condition_cue: str | None = None,
         shared_mechanism: str | None = None,
         namespace: str | None = None,
+        social_inhibition: float = 0.0,
         force: bool = False,
     ) -> DMNOutreachItem | None:
         """Persist outreach item if eligible/not rate-limited, broadcast SSE, and fire webhook."""
         if not force and not self.should_enqueue(
-            urgency=urgency, confidence=confidence, verdict=verdict
+            urgency=urgency,
+            confidence=confidence,
+            verdict=verdict,
+            social_inhibition=social_inhibition,
         ):
             return None
+
+        base_max_per_day = int(getattr(self.settings, "max_outreach_per_day", 5))
+        if not force and social_inhibition > 0.0:
+            si = max(0.0, min(1.0, float(social_inhibition)))
+            eff_max_per_day = max(0, round(base_max_per_day * (1.0 - 0.85 * si)))
+            if eff_max_per_day <= 0:
+                return None
+        else:
+            eff_max_per_day = base_max_per_day
 
         dedup_key = self.compute_dedup_key(
             tenant_id, namespace=namespace, verdict=verdict, source_ids=source_ids
@@ -896,12 +1068,11 @@ class ProactiveOutreachDispatcher:
             evidence_ids=[str(s) for s in source_ids],
             created_at=datetime.now(UTC),
         )
-        max_per_day = int(getattr(self.settings, "max_outreach_per_day", 5))
         cooldown_hours = float(getattr(self.settings, "outreach_cooldown_hours", 48.0))
         stored = await self.adapter.enqueue_outreach(
             candidate,
             dedup_key=dedup_key,
-            max_per_day=max_per_day,
+            max_per_day=eff_max_per_day,
             cooldown_hours=cooldown_hours,
         )
         if stored is None:

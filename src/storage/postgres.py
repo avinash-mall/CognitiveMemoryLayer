@@ -1,7 +1,10 @@
 """PostgreSQL memory store with pgvector."""
 
 import hashlib
+import json
+import math
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -17,6 +20,7 @@ from ..core.schemas import EntityMention, MemoryRecord, MemoryRecordCreate, Prov
 from ..utils.logging_config import get_logger
 from .base import MemoryStoreBase
 from .models import (
+    DMNDrivesModel,
     DMNOutreachQueueModel,
     DMNProspectiveTriggerModel,
     DMNSampledPairModel,
@@ -2367,3 +2371,221 @@ class PostgresMemoryStore(MemoryStoreBase):
             )
             await session.commit()
             return bool(res.rowcount and res.rowcount == 1)
+
+    # ── DMN Homeostatic Drives ─────────────────────────────────────────────
+
+    @staticmethod
+    def _clamp_drive(value: Any) -> float:
+        try:
+            num = float(0.0 if value is None else value)
+        except (TypeError, ValueError):
+            return 0.0
+        if math.isnan(num):
+            return 0.0
+        if math.isinf(num):
+            return 1.0 if num > 0 else 0.0
+        return max(0.0, min(1.0, num))
+
+    @staticmethod
+    def _normalize_conflict_ids(raw: Any) -> list[str]:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw or "[]")
+            except Exception:
+                raw = []
+        if not isinstance(raw, list):
+            return []
+        return [str(x) for x in raw if x is not None][-128:]
+
+    @staticmethod
+    def _normalize_goal_watermarks(raw: Any) -> dict[str, int]:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw or "{}")
+            except Exception:
+                raw = {}
+        if not isinstance(raw, dict):
+            return {}
+        cleaned: dict[str, int] = {}
+        for k, v in raw.items():
+            if k is None:
+                continue
+            try:
+                cleaned[str(k)] = max(0, int(v))
+            except (TypeError, ValueError):
+                continue
+        if len(cleaned) <= 64:
+            return cleaned
+        top = sorted(cleaned.items(), key=lambda kv: (kv[1], kv[0]), reverse=True)[:64]
+        return dict(top)
+
+    def _parse_drive_dt(self, val: Any) -> datetime | None:
+        if val is None:
+            return None
+        if isinstance(val, datetime):
+            return self._aware_utc(val)
+        try:
+            parsed = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+        return self._aware_utc(parsed)
+
+    def _normalize_drives_payload(
+        self,
+        tenant_id: str,
+        payload: dict[str, Any],
+        *,
+        updated_at: datetime,
+    ) -> dict[str, Any]:
+        return {
+            "tenant_id": str(tenant_id),
+            "epistemic_uncertainty": self._clamp_drive(payload.get("epistemic_uncertainty")),
+            "unconsolidated_load": self._clamp_drive(payload.get("unconsolidated_load")),
+            "goal_urgency": self._clamp_drive(payload.get("goal_urgency")),
+            "social_inhibition": self._clamp_drive(payload.get("social_inhibition")),
+            "last_consolidated_seq": max(0, int(payload.get("last_consolidated_seq") or 0)),
+            "open_goal_count": max(0, int(payload.get("open_goal_count") or 0)),
+            "open_goals_anchor_at": self._parse_drive_dt(payload.get("open_goals_anchor_at")),
+            "addressed_conflict_ids": self._normalize_conflict_ids(
+                payload.get("addressed_conflict_ids")
+            ),
+            "prepared_goal_watermarks": self._normalize_goal_watermarks(
+                payload.get("prepared_goal_watermarks")
+            ),
+            "updated_at": self._aware_utc(updated_at) or datetime.now(UTC),
+        }
+
+    def _dmn_drives_to_dict(self, row: DMNDrivesModel) -> dict[str, Any]:
+        updated_at = self._aware_utc(row.updated_at) or datetime.now(UTC)
+        return self._normalize_drives_payload(
+            str(row.tenant_id),
+            {
+                "epistemic_uncertainty": row.epistemic_uncertainty,
+                "unconsolidated_load": row.unconsolidated_load,
+                "goal_urgency": row.goal_urgency,
+                "social_inhibition": row.social_inhibition,
+                "last_consolidated_seq": row.last_consolidated_seq,
+                "open_goal_count": row.open_goal_count,
+                "open_goals_anchor_at": row.open_goals_anchor_at,
+                "addressed_conflict_ids": row.addressed_conflict_ids,
+                "prepared_goal_watermarks": row.prepared_goal_watermarks,
+            },
+            updated_at=updated_at,
+        )
+
+    async def dmn_get_or_init_drives(self, tenant_id: str) -> dict[str, Any]:
+        now_naive = _naive_utc(datetime.now(UTC))
+        async with self.session_factory() as session:
+            stmt = (
+                pg_insert(DMNDrivesModel)
+                .values(
+                    tenant_id=tenant_id,
+                    epistemic_uncertainty=0.0,
+                    unconsolidated_load=0.0,
+                    goal_urgency=0.0,
+                    social_inhibition=0.0,
+                    last_consolidated_seq=0,
+                    open_goal_count=0,
+                    open_goals_anchor_at=None,
+                    addressed_conflict_ids=[],
+                    prepared_goal_watermarks={},
+                    updated_at=now_naive,
+                )
+                .on_conflict_do_nothing(index_elements=[DMNDrivesModel.tenant_id])
+            )
+            await session.execute(stmt)
+            await session.commit()
+            res = await session.execute(
+                select(DMNDrivesModel).where(DMNDrivesModel.tenant_id == tenant_id)
+            )
+            row = res.scalar_one()
+            return self._dmn_drives_to_dict(row)
+
+    async def dmn_apply_drive_mutation(
+        self,
+        tenant_id: str,
+        mutator_fn: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        now_naive = _naive_utc(datetime.now(UTC))
+        async with self.session_factory() as session:
+            await session.execute(
+                pg_insert(DMNDrivesModel)
+                .values(
+                    tenant_id=tenant_id,
+                    epistemic_uncertainty=0.0,
+                    unconsolidated_load=0.0,
+                    goal_urgency=0.0,
+                    social_inhibition=0.0,
+                    last_consolidated_seq=0,
+                    open_goal_count=0,
+                    open_goals_anchor_at=None,
+                    addressed_conflict_ids=[],
+                    prepared_goal_watermarks={},
+                    updated_at=now_naive,
+                )
+                .on_conflict_do_nothing(index_elements=[DMNDrivesModel.tenant_id])
+            )
+            res = await session.execute(
+                select(DMNDrivesModel)
+                .where(DMNDrivesModel.tenant_id == tenant_id)
+                .with_for_update()
+            )
+            row = res.scalar_one()
+            current = self._dmn_drives_to_dict(row)
+            prev_updated_at = current["updated_at"]
+            mutator_input = {
+                **current,
+                "addressed_conflict_ids": list(current["addressed_conflict_ids"]),
+                "prepared_goal_watermarks": dict(current["prepared_goal_watermarks"]),
+            }
+            updated = mutator_fn(mutator_input)
+            if updated is None:
+                updated = mutator_input
+            raw_updated_at = updated.get("updated_at")
+            if raw_updated_at is None or raw_updated_at is prev_updated_at:
+                resolved_updated_at = datetime.now(UTC)
+            else:
+                resolved_updated_at = self._parse_drive_dt(raw_updated_at) or datetime.now(UTC)
+            merged = {**current, **updated}
+            normalized = self._normalize_drives_payload(
+                tenant_id,
+                merged,
+                updated_at=resolved_updated_at,
+            )
+
+            row.epistemic_uncertainty = normalized["epistemic_uncertainty"]
+            row.unconsolidated_load = normalized["unconsolidated_load"]
+            row.goal_urgency = normalized["goal_urgency"]
+            row.social_inhibition = normalized["social_inhibition"]
+            row.last_consolidated_seq = normalized["last_consolidated_seq"]
+            row.open_goal_count = normalized["open_goal_count"]
+            row.open_goals_anchor_at = _naive_utc(normalized["open_goals_anchor_at"])
+            row.addressed_conflict_ids = normalized["addressed_conflict_ids"]
+            row.prepared_goal_watermarks = normalized["prepared_goal_watermarks"]
+            row.updated_at = _naive_utc(normalized["updated_at"]) or now_naive
+
+            await session.commit()
+            await session.refresh(row)
+            return self._dmn_drives_to_dict(row)
+
+    async def dmn_list_known_tenants(self, limit: int = 100) -> list[str]:
+        if limit <= 0:
+            return []
+        async with self.session_factory() as session:
+            state_q = select(DMNStateModel.tenant_id).where(
+                DMNStateModel.write_seq > DMNStateModel.last_explored_seq
+            )
+            drives_q = select(DMNDrivesModel.tenant_id).where(
+                or_(
+                    DMNDrivesModel.open_goal_count > 0,
+                    DMNDrivesModel.epistemic_uncertainty > 0.05,
+                    DMNDrivesModel.unconsolidated_load > 0.05,
+                    DMNDrivesModel.goal_urgency > 0.05,
+                )
+            )
+            union_sq = state_q.union(drives_q).subquery()
+            stmt = (
+                select(union_sq.c.tenant_id).order_by(union_sq.c.tenant_id.asc()).limit(int(limit))
+            )
+            res = await session.execute(stmt)
+            return [str(t) for t in res.scalars().all()]

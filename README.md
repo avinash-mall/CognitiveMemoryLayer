@@ -75,6 +75,7 @@ The **Cognitive Memory Layer (CML v3.4)** translates **eight interacting mechani
    - **Opportunistic GPU/Idle Scheduling & Instant Salience Preemption (`ResourceProbe`, `SalienceActivityTracker`):** Complements active mid-`<think>` subconscious recall with wakeful-rest DMN cycles gated by host `MemAvailable >= 4096 MiB`, GPU SM utilization `<= 15%`, `0` running/waiting vLLM requests, and per-tenant quiet windows (`300 s`), instantly cancelling in-flight DMN calls via `SaliencePreemptionToken` when foreground traffic arrives without advancing `last_explored_seq`.
    - **3-Stage Artificial REM Chain (`DMNWorker`, `DMNMindWanderer`, `AntiApopheniaValidator`):** Runs Stage-1 windowed micro-sleep & SWR distillation → Stage-2 `70/20/10` bipartite cross-temporal synthesis (Goldilocks cosine `0.12..0.48` / 2-hop non-hub entity bridge / uniform serendipity + cross-session backfill, validated by deterministic quote-containment, circular-cue rejection, and quarantined `contradiction_candidate` filing) → Stage-3 evidence-pinned forgetting across `COMPRESS`, `SILENCE`, `ARCHIVE`, and `DELETE`.
    - **Dual-Payload Prospective Triggers & Proactive Outreach (`DMNProspectiveStore`, `ProactiveOutreachDispatcher`):** Arms `prospective_dmn:*` triggers that embed `condition_cue` (`X`) and surface `insight_summary` (`Y`) across `TenantResonanceIndex`, `MemoryRetriever`, and `MemoryPacketBuilder` (`## Prospective Insights (Inferred)`) with atomic SQL CAS single-fire consumption (`armed -> surfaced -> consumed`), while dispatching deduplicated high-urgency alerts via pull, SSE stream, and SSRF-hardened `X-CML-Signature` HMAC-SHA256 webhooks.
+   - **Homeostatic Drives — Allostatic Internal Motivation Control Plane (`src/dmn/homeostasis.py`, `HomeostaticDriveController`, `2026-12-16`):** Tracks 4 continuous `[0.0, 1.0]` scalar drives (`HomeostaticDriveState`: `epistemic_uncertainty`, `unconsolidated_load`, `goal_urgency`, `social_inhibition`) in `dmn_drives` (`migrations/versions/006_dmn_homeostatic_drives.py` + SQLite WAL parity) with two-tier `DMNWorker.poll_once()` scheduling: **Tier A** (`>= 30s` quiet + drive `>= 0.65`) dispatches targeted `sleep_consolidation`, `epistemic_verification`, or `goal_preparation` (including `[ENGRAM:...]` `<synaptic_memory_kv_prefix>` pre-warming in `SynapticKVManager` + `TenantResonanceRegistry`), while **Tier B** (`>= 300s` quiet) runs `full_rem_cycle`; `social_inhibition` continuously scales outreach thresholds and suppresses alerts at `>= 0.85` without blocking internal effectors.
 3. **6 Neuro-Computational Pillars:**
    - **Multiple Trace Theory (MTT) Verbatim Shield:** Protects raw episodic traces from abstraction loss via stratified CLS slot allocation.
    - **`BA10` Prospective Goal/Value Indexing:** Indexes future intention triggers (`+9.00pp` on LoCoMo-Plus `goal`, reaching `55.00%`).
@@ -143,7 +144,7 @@ flowchart TB
 | **Hippocampal Time Cells** | Eichenbaum Multi-Scale Time Cells | Granularity-aware anchors (`day`/`month`/`year`) + deterministic `Computed Event Timeline` |
 | **`BA10`, `vlPFC` & `CA1` Control** | Prospective Memory + Reality Monitoring + AGM | `ProspectiveMemoryEngine` (`BA10`), `vlPFC` gating, `CA1RealityMonitor` + `CONTRADICTION_JOURNAL`, `include_pending` quarantine, `pathway_diagnostics` |
 | **Continuous Subconscious Recall** | Asynchronous Spreading Activation + Boundary Gating | `SubconsciousStreamOrchestrator` (3-tier HF / `/v1/completions` / SSE), `SubconsciousProbeEngine` (`hidden_proj` `<0.25ms`, `associative_bridge`, `hypergraph_ppr`, `lexical`), `SubconsciousAccumulator` & `DeliveryGate` |
-| **Idle DMN & 3-Stage REM** | Wakeful-Rest DMN + Salience Preemption + REM | `DMNWorker` (`ResourceProbe` + `SalienceActivityTracker`), `DMNMindWanderer` (`70/20/10` bipartite synthesis + `AntiApopheniaValidator`), `DMNProspectiveStore` (`embed(X)->surface(Y)` CAS), `ProactiveOutreachDispatcher` & evidence-pinned forgetting |
+| **Idle DMN & 3-Stage REM** | Wakeful-Rest DMN + Allostatic Drives + Salience Preemption + REM | `DMNWorker` (`ResourceProbe` + `SalienceActivityTracker`), `HomeostaticDriveController` (`homeostasis.py`: 4 continuous `[0.0, 1.0]` drives + Tier-A targeted effectors), `DMNMindWanderer` (`70/20/10` bipartite synthesis + `AntiApopheniaValidator`), `DMNProspectiveStore` (`embed(X)->surface(Y)` CAS), `ProactiveOutreachDispatcher` & evidence-pinned forgetting |
 | **Basal Ganglia & Preplay** | VTA Dopaminergic RPE + Hippocampal Preplay | `DopamineRPEEngine` (`|rpe_delta| >= 0.35` `anomaly_lane` + skill compilation) + `HippocampalPreplaySimulator` (`/simulate`) |
 | **ActiveCML Intrinsic Memory** | Synaptic Plasticity + Neuromodulatory Steering | 4-depth `IntrinsicController` (`logit_bias`/`kNN-LM`, `CrossSpaceProjector`+`HiddenToEmbeddingProjector`+`CAA`+`steering_vectors_b64`, `DynamicCache`/APC KV, `MultiTenantLoRALinear`) |
 | **Rac1/Cofilin Active Forgetting** | Active Synaptic Pruning | 6-factor `ForgettingScorer`: Keep / Decay / Silence / Compress / Delete + `propagate_tombstones()` (`0.5 ** depth`) + `eviction_receipts` |
@@ -209,11 +210,12 @@ async def main():
 asyncio.run(main())
 ```
 
-**Idle DMN & Proactive Outreach (`EmbeddedConfig(auto_dmn=True)` or HTTP `CognitiveMemoryLayer`):**
+**Idle DMN, Homeostatic Drives & Proactive Outreach (`EmbeddedConfig(auto_dmn=True)` or HTTP `CognitiveMemoryLayer`):**
 
 ```python
 status = await memory.dmn_status()
-run = await memory.dmn_run(force=True)
+drives = await memory.dmn_drives()
+run = await memory.dmn_run(force=True, effector="auto")
 outreach = await memory.dmn_outreach(status="pending")
 for item in outreach.items:
     print(item.urgency, item.title, item.message)
@@ -264,8 +266,9 @@ uvicorn src.api.app:app --host 0.0.0.0 --port 8000
 | `POST /api/v1/memory/verify_steering` | Causal `<think>` & Hook Diagnostics | 3-arm `<think>` counterfactual + sham control or white-box per-layer L2/cosine + logit-lens verification (`memory.verify_steering`) |
 | `POST /api/v1/memory/intrinsic/calibrate` | Forward + Reverse Space Projectors | Calibrate `CrossSpaceProjector` & `HiddenToEmbeddingProjector` (`calibrate_reverse_projector=true`, `sample_tenant_memories=true`) or LoRA |
 | `POST /api/v1/memory/forget` | Rac1/Cofilin Active Pruning | Trigger targeted or policy-based forgetting / archiving |
-| `GET /api/v1/memory/dmn/status` | Idle DMN & Salience Switch | Live DMN worker state, quiescence watermark & host GPU/RAM telemetry |
-| `POST /api/v1/memory/dmn/run` | 3-Stage REM + Mind-Wandering | Run Stage-1 consolidation, Stage-2 `70/20/10` synthesis & Stage-3 evidence-pinned forgetting |
+| `GET /api/v1/memory/dmn/status` | Idle DMN & Salience Switch | Live DMN worker state, quiescence watermark, `drives` & host GPU/RAM telemetry |
+| `GET /api/v1/memory/dmn/drives` | Homeostatic Drives Control Plane | Inspect 4 continuous `[0.0, 1.0]` `HomeostaticDriveState` scalars (`epistemic_uncertainty`, `unconsolidated_load`, `goal_urgency`, `social_inhibition`) |
+| `POST /api/v1/memory/dmn/run` | Effector-Routed DMN / 3-Stage REM | Run targeted `effector` (`auto`, `sleep_consolidation`, `epistemic_verification`, `goal_preparation`, `full_rem_cycle`) |
 | `GET /api/v1/memory/dmn/outreach` | Proactive Outreach Queue | List deduplicated high-urgency DMN alerts (`pending` / `acked` / `dismissed` / `snoozed`) |
 | `POST /api/v1/memory/dmn/outreach/{outreach_id}/ack` | Outreach Lifecycle Feedback | Acknowledge, dismiss (`48h` cooldown), or snooze an outreach alert |
 | `GET /api/v1/memory/dmn/outreach/stream` | Proactive Outreach SSE | Real-time Server-Sent Events stream of pending and newly synthesized alerts |

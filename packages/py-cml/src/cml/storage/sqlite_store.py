@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -52,6 +53,7 @@ class SQLiteMemoryStore(MemoryStoreBase):
         self.db_path = db_path
         self._db: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        self._dmn_drive_lock = asyncio.Lock()
         self._retired_hashes: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
 
     def _record_retired_hash(
@@ -354,6 +356,26 @@ class SQLiteMemoryStore(MemoryStoreBase):
                 expires_at TEXT NOT NULL
             )
             """
+        )
+        await self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dmn_drives (
+                tenant_id TEXT PRIMARY KEY,
+                epistemic_uncertainty REAL NOT NULL DEFAULT 0.0,
+                unconsolidated_load REAL NOT NULL DEFAULT 0.0,
+                goal_urgency REAL NOT NULL DEFAULT 0.0,
+                social_inhibition REAL NOT NULL DEFAULT 0.0,
+                last_consolidated_seq INTEGER NOT NULL DEFAULT 0,
+                open_goal_count INTEGER NOT NULL DEFAULT 0,
+                open_goals_anchor_at TEXT,
+                addressed_conflict_ids TEXT NOT NULL DEFAULT '[]',
+                prepared_goal_watermarks TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+            )
+            """
+        )
+        await self._db.execute(
+            "CREATE INDEX IF NOT EXISTS ix_dmn_drives_updated_at ON dmn_drives(updated_at)"
         )
         await self._db.commit()
 
@@ -2653,3 +2675,223 @@ class SQLiteMemoryStore(MemoryStoreBase):
             )
             await self._db.commit()
         return bool(cur.rowcount and cur.rowcount == 1)
+
+    # ── DMN Homeostatic Drives ─────────────────────────────────────────────
+
+    @staticmethod
+    def _clamp_drive(value: Any) -> float:
+        try:
+            num = float(0.0 if value is None else value)
+        except (TypeError, ValueError):
+            return 0.0
+        if math.isnan(num):
+            return 0.0
+        if math.isinf(num):
+            return 1.0 if num > 0 else 0.0
+        return max(0.0, min(1.0, num))
+
+    @staticmethod
+    def _normalize_conflict_ids(raw: Any) -> list[str]:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw or "[]")
+            except Exception:
+                raw = []
+        if not isinstance(raw, list):
+            return []
+        return [str(x) for x in raw if x is not None][-128:]
+
+    @staticmethod
+    def _normalize_goal_watermarks(raw: Any) -> dict[str, int]:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw or "{}")
+            except Exception:
+                raw = {}
+        if not isinstance(raw, dict):
+            return {}
+        cleaned: dict[str, int] = {}
+        for k, v in raw.items():
+            if k is None:
+                continue
+            try:
+                cleaned[str(k)] = max(0, int(v))
+            except (TypeError, ValueError):
+                continue
+        if len(cleaned) <= 64:
+            return cleaned
+        top = sorted(cleaned.items(), key=lambda kv: (kv[1], kv[0]), reverse=True)[:64]
+        return dict(top)
+
+    def _normalize_drives_payload(
+        self,
+        tenant_id: str,
+        payload: dict[str, Any],
+        *,
+        updated_at: datetime,
+    ) -> dict[str, Any]:
+        return {
+            "tenant_id": str(tenant_id),
+            "epistemic_uncertainty": self._clamp_drive(payload.get("epistemic_uncertainty")),
+            "unconsolidated_load": self._clamp_drive(payload.get("unconsolidated_load")),
+            "goal_urgency": self._clamp_drive(payload.get("goal_urgency")),
+            "social_inhibition": self._clamp_drive(payload.get("social_inhibition")),
+            "last_consolidated_seq": max(0, int(payload.get("last_consolidated_seq") or 0)),
+            "open_goal_count": max(0, int(payload.get("open_goal_count") or 0)),
+            "open_goals_anchor_at": self._dmn_parse_dt(payload.get("open_goals_anchor_at")),
+            "addressed_conflict_ids": self._normalize_conflict_ids(
+                payload.get("addressed_conflict_ids")
+            ),
+            "prepared_goal_watermarks": self._normalize_goal_watermarks(
+                payload.get("prepared_goal_watermarks")
+            ),
+            "updated_at": self._dmn_aware_utc(updated_at) or datetime.now(UTC),
+        }
+
+    def _dmn_drives_row_to_dict(self, row: Any) -> dict[str, Any]:
+        updated_at = self._dmn_parse_dt(row["updated_at"]) or datetime.now(UTC)
+        return self._normalize_drives_payload(
+            str(row["tenant_id"]),
+            {
+                "epistemic_uncertainty": row["epistemic_uncertainty"],
+                "unconsolidated_load": row["unconsolidated_load"],
+                "goal_urgency": row["goal_urgency"],
+                "social_inhibition": row["social_inhibition"],
+                "last_consolidated_seq": row["last_consolidated_seq"],
+                "open_goal_count": row["open_goal_count"],
+                "open_goals_anchor_at": row["open_goals_anchor_at"],
+                "addressed_conflict_ids": row["addressed_conflict_ids"],
+                "prepared_goal_watermarks": row["prepared_goal_watermarks"],
+            },
+            updated_at=updated_at,
+        )
+
+    async def dmn_get_or_init_drives(self, tenant_id: str) -> dict[str, Any]:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_iso = self._dmn_dt_iso(datetime.now(UTC))
+        async with self._dmn_drive_lock, self._lock:
+            self._db.row_factory = aiosqlite.Row
+            await self._db.execute(
+                "INSERT OR IGNORE INTO dmn_drives (tenant_id, updated_at) VALUES (?, ?)",
+                (tenant_id, now_iso),
+            )
+            await self._db.commit()
+            async with self._db.execute(
+                "SELECT * FROM dmn_drives WHERE tenant_id = ?",
+                (tenant_id,),
+            ) as cur:
+                row = await cur.fetchone()
+        assert row is not None
+        return self._dmn_drives_row_to_dict(row)
+
+    async def dmn_apply_drive_mutation(
+        self,
+        tenant_id: str,
+        mutator_fn: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        now_iso = self._dmn_dt_iso(datetime.now(UTC))
+        async with self._dmn_drive_lock, self._lock:
+            self._db.row_factory = aiosqlite.Row
+            await self._db.execute(
+                "INSERT OR IGNORE INTO dmn_drives (tenant_id, updated_at) VALUES (?, ?)",
+                (tenant_id, now_iso),
+            )
+            async with self._db.execute(
+                "SELECT * FROM dmn_drives WHERE tenant_id = ?",
+                (tenant_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            assert row is not None
+            current = self._dmn_drives_row_to_dict(row)
+            prev_updated_at = current["updated_at"]
+            mutator_input = {
+                **current,
+                "addressed_conflict_ids": list(current["addressed_conflict_ids"]),
+                "prepared_goal_watermarks": dict(current["prepared_goal_watermarks"]),
+            }
+            updated = mutator_fn(mutator_input)
+            if updated is None:
+                updated = mutator_input
+            raw_updated_at = updated.get("updated_at")
+            if raw_updated_at is None or raw_updated_at is prev_updated_at:
+                resolved_updated_at = datetime.now(UTC)
+            else:
+                resolved_updated_at = self._dmn_parse_dt(raw_updated_at) or datetime.now(UTC)
+            merged = {**current, **updated}
+            normalized = self._normalize_drives_payload(
+                tenant_id,
+                merged,
+                updated_at=resolved_updated_at,
+            )
+
+            await self._db.execute(
+                """
+                UPDATE dmn_drives
+                SET epistemic_uncertainty = ?,
+                    unconsolidated_load = ?,
+                    goal_urgency = ?,
+                    social_inhibition = ?,
+                    last_consolidated_seq = ?,
+                    open_goal_count = ?,
+                    open_goals_anchor_at = ?,
+                    addressed_conflict_ids = ?,
+                    prepared_goal_watermarks = ?,
+                    updated_at = ?
+                WHERE tenant_id = ?
+                """,
+                (
+                    normalized["epistemic_uncertainty"],
+                    normalized["unconsolidated_load"],
+                    normalized["goal_urgency"],
+                    normalized["social_inhibition"],
+                    normalized["last_consolidated_seq"],
+                    normalized["open_goal_count"],
+                    self._dmn_dt_iso(normalized["open_goals_anchor_at"]),
+                    json.dumps(normalized["addressed_conflict_ids"]),
+                    json.dumps(normalized["prepared_goal_watermarks"]),
+                    self._dmn_dt_iso(normalized["updated_at"]),
+                    tenant_id,
+                ),
+            )
+            await self._db.commit()
+            async with self._db.execute(
+                "SELECT * FROM dmn_drives WHERE tenant_id = ?",
+                (tenant_id,),
+            ) as cur:
+                updated_row = await cur.fetchone()
+        assert updated_row is not None
+        return self._dmn_drives_row_to_dict(updated_row)
+
+    async def dmn_list_known_tenants(self, limit: int = 100) -> list[str]:
+        if limit <= 0:
+            return []
+        if self._db is None:
+            await self.initialize()
+        assert self._db is not None
+        async with (
+            self._lock,
+            self._db.execute(
+                """
+                SELECT tenant_id FROM (
+                    SELECT tenant_id FROM dmn_state
+                    WHERE write_seq > last_explored_seq
+                    UNION
+                    SELECT tenant_id FROM dmn_drives
+                    WHERE open_goal_count > 0
+                       OR epistemic_uncertainty > 0.05
+                       OR unconsolidated_load > 0.05
+                       OR goal_urgency > 0.05
+                )
+                ORDER BY tenant_id ASC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ) as cur,
+        ):
+            rows = await cur.fetchall()
+        return [str(r[0]) for r in rows]

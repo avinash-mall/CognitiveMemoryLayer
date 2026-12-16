@@ -24,6 +24,7 @@ from cml import (
     AsyncCognitiveMemoryLayer,
     AsyncNamespacedClient,
     CognitiveMemoryLayer,
+    DMNEffectorKind,
     DMNOutreachAckRequest,
     DMNOutreachAckResponse,
     DMNOutreachItem,
@@ -34,6 +35,7 @@ from cml import (
     DMNSynthesizedInsight,
     EmbeddedCognitiveMemoryLayer,
     EmbeddedConfig,
+    HomeostaticDriveState,
     NamespacedClient,
     ResourceProbeSnapshot,
 )
@@ -43,6 +45,7 @@ from cml.failure_codes import OpFailureCode, classify_failure_code
 
 DMN_MODEL_NAMES = (
     "ResourceProbeSnapshot",
+    "HomeostaticDriveState",
     "DMNSynthesizedInsight",
     "DMNRunRequest",
     "DMNRunResponse",
@@ -55,6 +58,7 @@ DMN_MODEL_NAMES = (
 
 DMN_CLIENT_METHODS = (
     "dmn_status",
+    "dmn_drives",
     "dmn_run",
     "dmn_outreach",
     "dmn_ack_outreach",
@@ -73,6 +77,27 @@ def _load_server_schemas_module() -> Any:
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
+
+
+def _sample_drives_payload(tenant_id: str = "test-tenant") -> dict[str, Any]:
+    now_iso = datetime(2026, 12, 15, 12, 0, tzinfo=UTC).isoformat()
+    return {
+        "tenant_id": tenant_id,
+        "epistemic_uncertainty": 0.2,
+        "unconsolidated_load": 0.45,
+        "goal_urgency": 0.72,
+        "social_inhibition": 0.1,
+        "dominant_drive": "goal_urgency",
+        "recommended_effector": "goal_preparation",
+        "activation_threshold": 0.65,
+        "above_threshold": True,
+        "outreach_suppressed": False,
+        "effective_outreach_min_confidence": 0.819,
+        "unconsolidated_delta": 3,
+        "open_goal_count": 2,
+        "unaddressed_conflict_count": 1,
+        "updated_at": now_iso,
+    }
 
 
 def _sample_status_payload(tenant_id: str = "test-tenant") -> dict[str, Any]:
@@ -217,12 +242,13 @@ def _configure_no_env_llm(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_dmn_contract_and_top_level_export_parity() -> None:
-    """All 9 DMN models are identical classes across cml, cml.models, cml_contracts, and src.api.schemas."""
+    """All 10 DMN models and DMNEffectorKind are identical across cml, cml.models, cml_contracts, and src.api.schemas."""
     server_schemas = _load_server_schemas_module()
-    assert len(DMN_MODEL_NAMES) == 9
+    assert len(DMN_MODEL_NAMES) == 10
 
     top_level_bindings = {
         "ResourceProbeSnapshot": ResourceProbeSnapshot,
+        "HomeostaticDriveState": HomeostaticDriveState,
         "DMNSynthesizedInsight": DMNSynthesizedInsight,
         "DMNRunRequest": DMNRunRequest,
         "DMNRunResponse": DMNRunResponse,
@@ -245,12 +271,19 @@ def test_dmn_contract_and_top_level_export_parity() -> None:
         assert name in cml_contracts.__all__
         assert name in server_schemas.__all__
 
+    canonical_effector = contracts_models.DMNEffectorKind
+    assert DMNEffectorKind is canonical_effector
+    for mod in (cml, sdk_models, sdk_requests, cml_contracts, server_schemas):
+        assert mod.DMNEffectorKind is canonical_effector
+        assert "DMNEffectorKind" in mod.__all__
+
     for req_name in ("DMNRunRequest", "DMNOutreachAckRequest"):
         assert getattr(sdk_requests, req_name) is getattr(contracts_models, req_name)
         assert req_name in sdk_requests.__all__
 
     for resp_name in (
         "ResourceProbeSnapshot",
+        "HomeostaticDriveState",
         "DMNSynthesizedInsight",
         "DMNRunResponse",
         "DMNStatusResponse",
@@ -294,6 +327,11 @@ def test_dmn_method_presence_and_signature_parity() -> None:
         assert ("tenant_id", inspect.Parameter.KEYWORD_ONLY, None) in emb_params
         assert [p for p in emb_params if p[0] != "tenant_id"] == baseline_params
 
+    dmn_run_params = inspect.signature(CognitiveMemoryLayer.dmn_run).parameters
+    assert "effector" in dmn_run_params
+    assert dmn_run_params["effector"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert dmn_run_params["effector"].default is None
+
     assert inspect.isgeneratorfunction(CognitiveMemoryLayer.dmn_outreach_stream)
     assert inspect.isgeneratorfunction(NamespacedClient.dmn_outreach_stream)
     assert inspect.isasyncgenfunction(AsyncCognitiveMemoryLayer.dmn_outreach_stream)
@@ -322,6 +360,8 @@ def test_sync_dmn_http_transport_and_sse_stream(cml_config: CMLConfig) -> None:
         path = request.url.path
         if request.method == "GET" and path == "/api/v1/memory/dmn/status":
             return httpx.Response(200, json=_sample_status_payload())
+        if request.method == "GET" and path == "/api/v1/memory/dmn/drives":
+            return httpx.Response(200, json=_sample_drives_payload())
         if request.method == "POST" and path == "/api/v1/memory/dmn/run":
             return httpx.Response(200, json=_sample_run_payload())
         if request.method == "GET" and path == "/api/v1/memory/dmn/outreach":
@@ -422,6 +462,21 @@ def test_sync_dmn_http_transport_and_sse_stream(cml_config: CMLConfig) -> None:
         assert [x.id for x in limited] == ["out-1"]
         ns_limited = list(ns.dmn_outreach_stream(max_events=1))
         assert [x.id for x in ns_limited] == ["out-1"]
+
+        drives = client.dmn_drives()
+        assert isinstance(drives, HomeostaticDriveState)
+        assert drives.goal_urgency == pytest.approx(0.72)
+        assert drives.recommended_effector == "goal_preparation"
+
+        ns_drives = ns.dmn_drives()
+        assert isinstance(ns_drives, HomeostaticDriveState)
+
+        run_eff = client.dmn_run(
+            namespace="work",
+            force=True,
+            effector="goal_preparation",
+        )
+        assert isinstance(run_eff, DMNRunResponse)
     finally:
         client.close()
 
@@ -437,6 +492,7 @@ def test_sync_dmn_http_transport_and_sse_stream(cml_config: CMLConfig) -> None:
             "max_pairs": 4,
         },
     )
+    assert recorded[1][2] is not None and "effector" not in recorded[1][2]
     assert recorded[2][0:2] == (
         "GET",
         "/api/v1/memory/dmn/outreach?status=pending&limit=15&namespace=work",
@@ -461,6 +517,18 @@ def test_sync_dmn_http_transport_and_sse_stream(cml_config: CMLConfig) -> None:
     assert "namespace=ns-override" in recorded[11][1]
     assert "max_events=1" in recorded[12][1]
     assert "namespace=ns-auto" in recorded[13][1] and "max_events=1" in recorded[13][1]
+    assert recorded[14][0:2] == ("GET", "/api/v1/memory/dmn/drives")
+    assert recorded[15][0:2] == ("GET", "/api/v1/memory/dmn/drives")
+    assert recorded[16][0:3] == (
+        "POST",
+        "/api/v1/memory/dmn/run",
+        {
+            "namespace": "work",
+            "force": True,
+            "run_rem_chain": True,
+            "effector": "goal_preparation",
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -485,6 +553,8 @@ async def test_async_dmn_http_transport_and_sse_stream(cml_config: CMLConfig) ->
         path = request.url.path
         if request.method == "GET" and path == "/api/v1/memory/dmn/status":
             return httpx.Response(200, json=_sample_status_payload())
+        if request.method == "GET" and path == "/api/v1/memory/dmn/drives":
+            return httpx.Response(200, json=_sample_drives_payload())
         if request.method == "POST" and path == "/api/v1/memory/dmn/run":
             return httpx.Response(200, json=_sample_run_payload())
         if request.method == "GET" and path == "/api/v1/memory/dmn/outreach":
@@ -570,6 +640,22 @@ async def test_async_dmn_http_transport_and_sse_stream(cml_config: CMLConfig) ->
         ns_multi = client.with_namespace("multi")
         ns_limited_async = [item async for item in ns_multi.dmn_outreach_stream(max_events=1)]
         assert [x.id for x in ns_limited_async] == ["async-out-1"]
+
+        drives = await client.dmn_drives()
+        assert isinstance(drives, HomeostaticDriveState)
+        assert drives.goal_urgency == pytest.approx(0.72)
+        assert drives.recommended_effector == "goal_preparation"
+
+        ns_drives = await ns.dmn_drives()
+        assert isinstance(ns_drives, HomeostaticDriveState)
+
+        run_eff = await client.dmn_run(
+            namespace="alpha",
+            force=True,
+            max_pairs=2,
+            effector="goal_preparation",
+        )
+        assert isinstance(run_eff, DMNRunResponse)
     finally:
         await client.close()
 
@@ -584,6 +670,7 @@ async def test_async_dmn_http_transport_and_sse_stream(cml_config: CMLConfig) ->
             "max_pairs": 2,
         },
     )
+    assert recorded[1][2] is not None and "effector" not in recorded[1][2]
     assert recorded[2][0:2] == (
         "GET",
         "/api/v1/memory/dmn/outreach?status=pending&limit=10&namespace=alpha",
@@ -608,6 +695,19 @@ async def test_async_dmn_http_transport_and_sse_stream(cml_config: CMLConfig) ->
     assert "namespace=ns-explicit" in recorded[12][1]
     assert "namespace=multi" in recorded[13][1] and "max_events=1" in recorded[13][1]
     assert "namespace=multi" in recorded[14][1] and "max_events=1" in recorded[14][1]
+    assert recorded[15][0:2] == ("GET", "/api/v1/memory/dmn/drives")
+    assert recorded[16][0:2] == ("GET", "/api/v1/memory/dmn/drives")
+    assert recorded[17][0:3] == (
+        "POST",
+        "/api/v1/memory/dmn/run",
+        {
+            "namespace": "alpha",
+            "force": True,
+            "run_rem_chain": True,
+            "max_pairs": 2,
+            "effector": "goal_preparation",
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -653,21 +753,38 @@ async def test_fastapi_dmn_routes_and_non_foreground_invariants(
             transport=httpx.ASGITransport(app=mini_app),
             base_url="http://testserver",
         ) as api_client:
-            # 1. GET /status must report 0 active foreground requests
+            # 1. GET /status and GET /drives must report 0 active foreground requests
             status_resp = await api_client.get("/api/v1/memory/dmn/status")
             assert status_resp.status_code == 200
             status_model = DMNStatusResponse.model_validate(status_resp.json())
             assert status_model.active_foreground_requests == 0
             assert status_model.write_seq >= 2
             assert status_model.quiescent is False
+            assert status_model.drives is not None
+            assert isinstance(status_model.drives, HomeostaticDriveState)
+            assert status_model.drives.tenant_id == tenant_id
 
-            # 2. POST /run with force=True
+            drives_resp = await api_client.get("/api/v1/memory/dmn/drives")
+            assert drives_resp.status_code == 200
+            drives_model = HomeostaticDriveState.model_validate(drives_resp.json())
+            assert drives_model.tenant_id == tenant_id
+            assert dmn_worker.activity_tracker.in_flight_count(tenant_id) == 0
+
+            # 2. POST /run with force=True (and explicit sleep_consolidation effector)
             run_resp = await api_client.post("/api/v1/memory/dmn/run", json={"force": True})
             assert run_resp.status_code == 200
             run_model = DMNRunResponse.model_validate(run_resp.json())
             assert run_model.status == "completed"
             assert run_model.prospective_triggers_armed >= 1
             assert run_model.outreach_queued >= 1
+
+            sleep_resp = await api_client.post(
+                "/api/v1/memory/dmn/run",
+                json={"force": True, "effector": "sleep_consolidation"},
+            )
+            assert sleep_resp.status_code == 200
+            sleep_model = DMNRunResponse.model_validate(sleep_resp.json())
+            assert sleep_model.selected_effector == "sleep_consolidation"
 
             # 3. GET /outreach returns queued item
             list_resp = await api_client.get("/api/v1/memory/dmn/outreach")
@@ -802,6 +919,39 @@ async def test_embedded_file_backed_sqlite_wal_dmn_end_to_end(
         assert ack_res.success is True
         assert ack_res.item is not None and ack_res.item.status == "acked"
 
+        drives_before_dismiss = await mem.dmn_drives()
+        assert isinstance(drives_before_dismiss, HomeostaticDriveState)
+        assert drives_before_dismiss.tenant_id == mem._config.tenant_id
+
+        async with mem._sqlite_store._db.execute(
+            "SELECT social_inhibition FROM dmn_drives WHERE tenant_id = ?",
+            (mem._config.tenant_id,),
+        ) as cursor:
+            drive_row = await cursor.fetchone()
+        assert drive_row is not None
+        assert float(drive_row[0]) == pytest.approx(
+            drives_before_dismiss.social_inhibition, abs=1e-4
+        )
+
+        dismiss_res = await mem.dmn_ack_outreach(item.id, action="dismiss")
+        assert isinstance(dismiss_res, DMNOutreachAckResponse)
+        assert dismiss_res.success is True
+        assert dismiss_res.item is not None and dismiss_res.item.status == "dismissed"
+
+        drives_after_dismiss = await mem.dmn_drives()
+        assert isinstance(drives_after_dismiss, HomeostaticDriveState)
+        assert drives_after_dismiss.social_inhibition > drives_before_dismiss.social_inhibition
+
+        async with mem._sqlite_store._db.execute(
+            "SELECT social_inhibition FROM dmn_drives WHERE tenant_id = ?",
+            (mem._config.tenant_id,),
+        ) as cursor:
+            drive_row_after = await cursor.fetchone()
+        assert drive_row_after is not None
+        assert float(drive_row_after[0]) == pytest.approx(
+            drives_after_dismiss.social_inhibition, abs=1e-4
+        )
+
         status = await mem.dmn_status()
         assert isinstance(status, DMNStatusResponse)
         assert status.scheduler_running is True
@@ -823,6 +973,7 @@ def test_dmn_and_active_cml_failure_code_operation_classification() -> None:
 
     for read_op in (
         "dmn_status",
+        "dmn_drives",
         "dmn_outreach",
         "dmn_outreach_stream",
         "generate",

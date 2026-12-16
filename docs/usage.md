@@ -79,6 +79,7 @@ All neuro-inspired and intrinsic-memory subsystems are independently toggleable 
 | `FEATURES__REALITY_MONITORING_ENABLED` | `true` | CA1 comparator & OFC presupposition / speaker-attribution verification (`src/retrieval/reality_monitor.py`) |
 | `FEATURES__DMN_THEORY_OF_MIND_ENABLED` | `true` | Default Mode Network (mPFC/TPJ) mentalizing synthesis (`src/memory/dmn.py`) |
 | `FEATURES__DMN_IDLE_ENABLED` | `true` | Autonomous Idle DMN: opportunistic GPU/idle 3-stage REM, bipartite synthesis, prospective triggers & outreach (`src/dmn/`) |
+| `FEATURES__DMN_HOMEOSTATIC_DRIVES_ENABLED` | `true` | Allostatic Homeostatic Drives control plane (`src/dmn/homeostasis.py`): 4 `[0.0, 1.0]` drives & Tier-A targeted effectors |
 | `FEATURES__MULTI_HOP_RECOLLECTION_ENABLED` | `true` | Feeling-of-Knowing gated 2nd-hop bridge entity recollection |
 | `FEATURES__INTRINSIC_MEMORY_ENABLED` | `true` | ActiveCML tiered intrinsic memory (`src/intrinsic/`: logit bias, steering hooks, KV-prefix, LoRA routing) |
 | `FEATURES__SUBCONSCIOUS_RECALL_ENABLED` | `true` | Continuous Subconscious Associative Recall (`src/subconscious/`: background 4-pathway probing, leaky accumulator, boundary delivery gate, 3-tier execution) |
@@ -194,8 +195,9 @@ Important tenancy rule:
 | `POST /memory/consolidate_windowed` | Micro-Sleep + Cortical Hypergraph + Conway SMS | Distill dialogue windows into facts, N-ary hyperedges, Proustian cues, gists & DMN profiles |
 | `POST /memory/feedback` | Basal Ganglia + VTA Dopaminergic RPE | Apply reward `[-1.0, +1.0]` to update synaptic weights, labile state & procedural skills |
 | `POST /memory/simulate` | Hippocampal Forward Preplay | Counterfactual verification against constraints, DMN profiles & procedural pitfalls |
-| `GET /memory/dmn/status` | Idle DMN & Salience Switch | Return live DMN worker state, quiescence watermark & host GPU/RAM telemetry |
-| `POST /memory/dmn/run` | 3-Stage REM + Mind-Wandering | Trigger Stage-1 consolidation, Stage-2 `70/20/10` bipartite synthesis & Stage-3 evidence-pinned forgetting |
+| `GET /memory/dmn/status` | Idle DMN & Salience Switch | Return live DMN worker state, quiescence watermark, `drives` & host GPU/RAM telemetry |
+| `GET /memory/dmn/drives` | Homeostatic Drives Control Plane | Return current `HomeostaticDriveState` (`epistemic_uncertainty`, `unconsolidated_load`, `goal_urgency`, `social_inhibition`) |
+| `POST /memory/dmn/run` | Effector-Routed DMN / 3-Stage REM | Trigger targeted `effector` (`auto`, `sleep_consolidation`, `epistemic_verification`, `goal_preparation`, `full_rem_cycle`) |
 | `GET /memory/dmn/outreach` | Proactive Outreach Queue | List deduplicated high-urgency DMN alerts (`pending` / `acked` / `dismissed` / `snoozed`) |
 | `POST /memory/dmn/outreach/{outreach_id}/ack` | Outreach Lifecycle Feedback | Acknowledge, dismiss (`48h` cooldown), or snooze an outreach item |
 | `GET /memory/dmn/outreach/stream` | Proactive Outreach SSE | Stream pending and live proactive DMN alerts via Server-Sent Events |
@@ -396,13 +398,24 @@ Source of truth: `SubconsciousSettings` in `src/core/config.py`:
 | `SUBCONSCIOUS__STRIP_RECALL_TAGS` | `true` | Strip internal `[Recalled: ...]` tags from user-facing response text |
 | `SUBCONSCIOUS__RESONANCE_CACHE_TTL_SECONDS` | `60.0` | TTL (seconds) for cached per-tenant resonance projections (`1.0`–`3600.0`) |
 
-### Autonomous Idle DMN & Outreach Settings (`DMN__*`)
+### Autonomous Idle DMN, Homeostatic Drives & Outreach Settings (`DMN__*`)
 
-Source of truth: `DMNSettings` in `src/core/config.py` (master gate: `FEATURES__DMN_IDLE_ENABLED=true`):
+Source of truth: `DMNSettings` in `src/core/config.py` (master gates: `FEATURES__DMN_IDLE_ENABLED=true`, `FEATURES__DMN_HOMEOSTATIC_DRIVES_ENABLED=true`):
 
 | Env Var | Default | Purpose |
 | :--- | :---: | :--- |
-| `DMN__IDLE_QUIET_SECONDS` | `300.0` | Foreground inactivity duration (seconds) required per tenant before idle DMN activates |
+| `DMN__DRIVES_ENABLED` | `true` | Enable Tier-A allostatic homeostatic drive evaluation inside `DMNWorker.poll_once()` |
+| `DMN__DRIVE_MIN_QUIET_SECONDS` | `30.0` | Short foreground inactivity window (seconds) before Tier-A homeostatic reflex fires |
+| `DMN__DRIVE_ACTIVATION_THRESHOLD` | `0.65` | Excitatory drive level (`[0.0, 1.0]`) required to activate a targeted Tier-A effector |
+| `DMN__DRIVE_SATIATION_THRESHOLD` | `0.25` | Hysteresis satiation target (`[0.0, 1.0]`) relieving active drives |
+| `DMN__DRIVE_REFLEX_COOLDOWN_SECONDS` | `45.0` | Minimum cooldown (seconds) between consecutive Tier-A reflex cycles per tenant |
+| `DMN__UNCONSOLIDATED_FULL_LOAD_EPISODES` | `16` | Unconsolidated episode backlog count corresponding to `unconsolidated_load = 1.0` |
+| `DMN__GOAL_URGENCY_RISE_HALF_LIFE_SECONDS` | `3600.0` | Analytical rise half-life (seconds) for unprepared `goal_urgency` drift |
+| `DMN__EPISTEMIC_DECAY_HALF_LIFE_SECONDS` | `86400.0` | Lazy exponential decay half-life (seconds) for `epistemic_uncertainty` |
+| `DMN__SOCIAL_INHIBITION_HALF_LIFE_SECONDS` | `7200.0` | Passive decay half-life (seconds) for `social_inhibition` (`0` idle DB writes) |
+| `DMN__SOCIAL_INHIBITION_SUPPRESS_THRESHOLD` | `0.85` | `social_inhibition` threshold at which outward proactive outreach alerts hard-suppress |
+| `DMN__PREWARM_INFERENCE_KV_CACHE` | `false` | Pre-warm inference KV prefix cache during `goal_preparation` effector |
+| `DMN__IDLE_QUIET_SECONDS` | `300.0` | Foreground inactivity duration (seconds) required per tenant before Tier-B deep idle DMN activates |
 | `DMN__POLL_INTERVAL_SECONDS` | `15.0` | Background DMN scheduler poll interval (seconds) |
 | `DMN__MAX_GPU_UTILIZATION_PCT` | `15.0` | Maximum 2-sample local GPU SM utilization (%) permitted to start a cycle |
 | `DMN__MIN_MEM_AVAILABLE_MB` | `4096` | Minimum host `/proc/meminfo` `MemAvailable` (MiB) fail-closed guard |
@@ -588,6 +601,7 @@ FEATURES__PROCEDURAL_RPE_ENABLED=true
 FEATURES__PERIRHINAL_MULTIMODAL_ENABLED=true
 FEATURES__WINDOWED_CONSOLIDATION_ENABLED=true
 FEATURES__DMN_IDLE_ENABLED=true
+FEATURES__DMN_HOMEOSTATIC_DRIVES_ENABLED=true
 ```
 
 ## Operations
@@ -626,7 +640,7 @@ uvicorn src.api.app:app --host 0.0.0.0 --port 8000
 The Docker API startup command runs:
 
 1. `python scripts/validate_llm_endpoints.py`
-2. `alembic upgrade head` (including `004_multivariate_tenant_stats` and `005_dmn_mind_wandering_outreach`)
+2. `alembic upgrade head` (including `004_multivariate_tenant_stats`, `005_dmn_mind_wandering_outreach`, and `006_dmn_homeostatic_drives`)
 3. `uvicorn src.api.app:app ...`
 
 Startup LLM validation controls:
@@ -709,7 +723,7 @@ async def main():
 asyncio.run(main())
 ```
 
-### Python SDK: Idle DMN & Proactive Outreach (HTTP or Embedded)
+### Python SDK: Idle DMN, Homeostatic Drives & Proactive Outreach (HTTP or Embedded)
 
 ```python
 from cml import CognitiveMemoryLayer, EmbeddedConfig, EmbeddedCognitiveMemoryLayer
@@ -720,7 +734,17 @@ from cml import CognitiveMemoryLayer, EmbeddedConfig, EmbeddedCognitiveMemoryLay
 
 with CognitiveMemoryLayer(base_url="http://localhost:8000", api_key="test-key") as client:
     status = client.dmn_status()
-    run = client.dmn_run(force=True, run_rem_chain=True)
+    drives = client.dmn_drives()
+    print(
+        drives.epistemic_uncertainty,
+        drives.unconsolidated_load,
+        drives.goal_urgency,
+        drives.social_inhibition,
+    )
+    # Target a specific effector ("auto" | "sleep_consolidation" | "epistemic_verification" | "goal_preparation" | "full_rem_cycle")
+    run = client.dmn_run(force=True, effector="auto")
+    print(run.selected_effector, run.kv_prefixes_warmed, run.clarifications_armed, run.goals_prepared)
+
     outreach = client.dmn_outreach(status="pending", limit=10)
     for item in outreach.items:
         client.dmn_ack_outreach(item.id, action="ack", feedback_note="Actioned")
@@ -855,30 +879,34 @@ curl -X POST "http://localhost:8000/api/v1/memory/intrinsic/calibrate" \
   }'
 ```
 
-### Idle DMN & Proactive Outreach
+### Idle DMN, Homeostatic Drives & Proactive Outreach
 
 ```bash
-# 1. Inspect DMN worker state, quiescence watermark & GPU/RAM telemetry
+# 1. Inspect DMN worker state, quiescence watermark, drives & GPU/RAM telemetry
 curl -H "X-API-Key: ${AUTH__API_KEY}" \
   "http://localhost:8000/api/v1/memory/dmn/status"
 
-# 2. Trigger a 3-stage REM + mind-wandering cycle
+# 2. Inspect HomeostaticDriveState (epistemic_uncertainty, unconsolidated_load, goal_urgency, social_inhibition)
+curl -H "X-API-Key: ${AUTH__API_KEY}" \
+  "http://localhost:8000/api/v1/memory/dmn/drives"
+
+# 3. Trigger an effector-routed DMN cycle ("auto" | "sleep_consolidation" | "epistemic_verification" | "goal_preparation" | "full_rem_cycle")
 curl -X POST "http://localhost:8000/api/v1/memory/dmn/run" \
   -H "Content-Type: application/json" \
   -H "X-API-Key: ${AUTH__API_KEY}" \
-  -d '{"force": true, "run_rem_chain": true}'
+  -d '{"force": true, "effector": "auto"}'
 
-# 3. List pending proactive outreach items
+# 4. List pending proactive outreach items
 curl -H "X-API-Key: ${AUTH__API_KEY}" \
   "http://localhost:8000/api/v1/memory/dmn/outreach?status=pending&limit=20"
 
-# 4. Acknowledge / dismiss / snooze an outreach alert
+# 5. Acknowledge / dismiss / snooze an outreach alert
 curl -X POST "http://localhost:8000/api/v1/memory/dmn/outreach/<outreach_id>/ack" \
   -H "Content-Type: application/json" \
   -H "X-API-Key: ${AUTH__API_KEY}" \
   -d '{"action": "ack", "feedback_note": "Reviewed"}'
 
-# 5. Stream pending and live outreach alerts via SSE
+# 6. Stream pending and live outreach alerts via SSE
 curl -N -H "X-API-Key: ${AUTH__API_KEY}" \
   "http://localhost:8000/api/v1/memory/dmn/outreach/stream?include_pending=true"
 ```

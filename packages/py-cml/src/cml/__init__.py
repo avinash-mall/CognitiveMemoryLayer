@@ -26,6 +26,7 @@ from cml.failure_codes import (
 )
 from cml.integrations import AsyncCMLIntrinsicClient, CMLIntrinsicClient, CMLOpenAIHelper
 from cml.models import (
+    DMNEffectorKind,
     DMNOutreachAckRequest,
     DMNOutreachAckResponse,
     DMNOutreachItem,
@@ -37,6 +38,7 @@ from cml.models import (
     FeedbackResponse,
     ForgetResponse,
     HealthResponse,
+    HomeostaticDriveState,
     IntrinsicCalibrateRequest,
     IntrinsicCalibrateResponse,
     IntrinsicGenerateRequest,
@@ -90,6 +92,7 @@ __all__ = [
     "CMLTimeoutError",
     "CognitiveMemoryLayer",
     "ConnectionError",
+    "DMNEffectorKind",
     "DMNOutreachAckRequest",
     "DMNOutreachAckResponse",
     "DMNOutreachItem",
@@ -104,6 +107,7 @@ __all__ = [
     "FeedbackResponse",
     "ForgetResponse",
     "HealthResponse",
+    "HomeostaticDriveState",
     "IntrinsicCalibrateRequest",
     "IntrinsicCalibrateResponse",
     "IntrinsicGenerateRequest",

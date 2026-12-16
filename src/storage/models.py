@@ -335,3 +335,29 @@ class DMNWorkerLeaseModel(Base):
         default=lambda: datetime.now(UTC).replace(tzinfo=None),
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class DMNDrivesModel(Base):
+    """Per-tenant homeostatic drive levels and consolidation/goal watermarks."""
+
+    __tablename__ = "dmn_drives"
+
+    tenant_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    epistemic_uncertainty: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    unconsolidated_load: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    goal_urgency: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    social_inhibition: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    last_consolidated_seq: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    open_goal_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    open_goals_anchor_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    addressed_conflict_ids: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    prepared_goal_watermarks: Mapped[dict[str, int]] = mapped_column(
+        JSON, default=dict, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(UTC).replace(tzinfo=None),
+    )
+
+    __table_args__ = (Index("ix_dmn_drives_updated_at", "updated_at"),)

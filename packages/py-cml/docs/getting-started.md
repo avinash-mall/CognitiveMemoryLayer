@@ -277,9 +277,9 @@ async def run_subconscious() -> None:
 asyncio.run(run_subconscious())
 ```
 
-### Default Mode Network (Idle Mind-Wandering & Proactive Outreach)
+### Default Mode Network (Idle Mind-Wandering, Homeostatic Drives & Proactive Outreach)
 
-When `FEATURES__DMN_IDLE_ENABLED=true` on the server (default) or `auto_dmn=True` in `EmbeddedConfig`, the Default Mode Network opportunistically links disconnected episodic and semantic graph memories during idle periods, arms prospective triggers, and queues proactive outreach alerts:
+When `FEATURES__DMN_IDLE_ENABLED=true` and `FEATURES__DMN_HOMEOSTATIC_DRIVES_ENABLED=true` on the server (defaults) or `auto_dmn=True` in `EmbeddedConfig`, the Default Mode Network tracks internal allostatic drives (`dmn_drives()`), opportunistically links disconnected episodic and semantic graph memories during idle periods, arms prospective triggers, pre-warms goal KV prefixes, and queues proactive outreach alerts:
 
 ```python
 import asyncio
@@ -296,9 +296,11 @@ async def run_dmn_demo() -> None:
         await memory.write("Alice scheduled a dental root canal next Thursday.")
         await memory.write("Alice has a documented severe lidocaine allergy.")
 
-        # Inspect telemetry or trigger a manual cycle with force=True
+        # Inspect homeostatic drives, telemetry, or trigger an effector cycle
+        drives = await memory.dmn_drives()
         status = await memory.dmn_status()
-        run = await memory.dmn_run(force=True)
+        run = await memory.dmn_run(effector="auto")
+        print(drives.dominant_drive, drives.recommended_effector, run.selected_effector)
         print(status.state, run.insights_created, run.prospective_triggers_armed)
 
         # List, stream (with max_events cap), and acknowledge proactive outreach
@@ -311,7 +313,7 @@ async def run_dmn_demo() -> None:
 asyncio.run(run_dmn_demo())
 ```
 
-Server-side idle thresholds, token budgets, REM consolidation/forgetting stages, and webhook delivery are configured via `FEATURES__DMN_IDLE_ENABLED` and `DMN__*` environment variables (see [Configuration](configuration.md#default-mode-network-dmn__)).
+Server-side idle thresholds, homeostatic drive parameters, token budgets, REM consolidation/forgetting stages, and webhook delivery are configured via `FEATURES__DMN_IDLE_ENABLED`, `FEATURES__DMN_HOMEOSTATIC_DRIVES_ENABLED`, and `DMN__*` environment variables (see [Configuration](configuration.md#default-mode-network-dmn__)).
 
 ## Optional Modules
 

@@ -9,18 +9,20 @@ from unittest.mock import MagicMock
 from uuid import UUID
 
 from cml_contracts.models import (
+    DMNEffectorKind,
     DMNOutreachAckResponse,
     DMNOutreachItem,
     DMNOutreachListResponse,
     DMNRunResponse,
     DMNStatusResponse,
+    HomeostaticDriveState,
 )
 
 from ..consolidation.worker import ConsolidationWorker
 from ..core.enums import MemoryStatus, MemoryType
 from ..core.exceptions import MemoryAccessDenied, MemoryNotFoundError
 from ..core.schemas import MemoryPacket
-from ..dmn import DMNWorker, SalienceActivityTracker
+from ..dmn import DMNWorker, HomeostaticDriveController, SalienceActivityTracker
 from ..forgetting.delete_generation_barrier import DeleteGenerationBarrier
 from ..forgetting.worker import ForgettingWorker
 from ..memory.hippocampal.store import HippocampalStore
@@ -149,6 +151,12 @@ class MemoryOrchestrator(WritePipelineMixin):
                     if not isinstance(self.neocortical, MagicMock)
                     else None,
                     on_tombstones_propagated=self._on_dmn_tombstones_propagated,
+                    working_memory=self.working_memory
+                    if not isinstance(self.working_memory, MagicMock)
+                    else None,
+                    retriever=self.retriever
+                    if self.retriever is not None and not isinstance(self.retriever, MagicMock)
+                    else None,
                 )
         if (
             self.retriever is not None
@@ -190,6 +198,15 @@ class MemoryOrchestrator(WritePipelineMixin):
             self.activity_tracker = tracker
         return tracker
 
+    def _notify_drive_controller(self) -> HomeostaticDriveController | None:
+        worker = getattr(self, "dmn_worker", None)
+        if worker is None or isinstance(worker, MagicMock):
+            return None
+        dc = getattr(worker, "drive_controller", None)
+        if dc is None or isinstance(dc, MagicMock):
+            return None
+        return dc
+
     def _require_dmn_worker(self) -> DMNWorker:
         worker = getattr(self, "dmn_worker", None)
         if worker is None:
@@ -198,6 +215,7 @@ class MemoryOrchestrator(WritePipelineMixin):
             cons = getattr(self, "consolidation", None)
             forg = getattr(self, "forgetting", None)
             neo = getattr(self, "neocortical", None)
+            wm = getattr(self, "working_memory", None)
             store = self._foreground_store()
             worker = DMNWorker(
                 store,
@@ -219,6 +237,8 @@ class MemoryOrchestrator(WritePipelineMixin):
                 if neo is not None and not isinstance(neo, MagicMock)
                 else None,
                 on_tombstones_propagated=self._on_dmn_tombstones_propagated,
+                working_memory=wm if wm is not None and not isinstance(wm, MagicMock) else None,
+                retriever=ret if ret is not None and not isinstance(ret, MagicMock) else None,
             )
             self.dmn_worker = worker
         return worker
@@ -370,6 +390,8 @@ class MemoryOrchestrator(WritePipelineMixin):
             consolidation_worker=consolidation,
             forgetting_worker=forgetting,
             neocortical_store=neocortical,
+            working_memory=working_memory,
+            retriever=retriever,
         )
 
         return cls(
@@ -505,6 +527,8 @@ class MemoryOrchestrator(WritePipelineMixin):
             consolidation_worker=consolidation,
             forgetting_worker=forgetting,
             neocortical_store=neocortical,
+            working_memory=working_memory,
+            retriever=retriever,
         )
 
         return cls(
@@ -796,6 +820,50 @@ class MemoryOrchestrator(WritePipelineMixin):
             },
         )
         _invalidate_subconscious_cache(tenant_id)
+        dc = self._notify_drive_controller()
+        if dc is not None and dc.is_enabled():
+            new_goals: list[str] = []
+            if isinstance(metadata, dict):
+                raw_goal = metadata.get("goal") or metadata.get("active_goal")
+                if raw_goal:
+                    new_goals.append(str(raw_goal))
+                raw_goals = metadata.get("goals")
+                if isinstance(raw_goals, (list, tuple)):
+                    new_goals.extend(str(g) for g in raw_goals if g)
+            if (
+                context_tags
+                and any("goal" in str(t).lower() for t in context_tags)
+                and not new_goals
+            ):
+                new_goals.append(content[:160])
+            for rec in stored:
+                rec_meta = getattr(rec, "metadata", None)
+                rec_text = str(getattr(rec, "text", "") or "")
+                if (
+                    "[goal]" in rec_text.lower()
+                    or rec_text.lower().startswith("goal:")
+                    or (
+                        isinstance(rec_meta, dict)
+                        and (rec_meta.get("is_goal") or rec_meta.get("goal"))
+                    )
+                ):
+                    new_goals.append(
+                        str(rec_meta.get("goal"))
+                        if isinstance(rec_meta, dict) and rec_meta.get("goal")
+                        else rec_text[:160]
+                    )
+            has_error = bool(
+                (isinstance(metadata, dict) and (metadata.get("error") or metadata.get("is_error")))
+                or (context_tags and any("error" in str(t).lower() for t in context_tags))
+            )
+            if stored or new_goals or is_pending_epistemic or has_error:
+                dc.record_write_impulse(
+                    tenant_id,
+                    chunks_stored=len(stored),
+                    new_goals=new_goals,
+                    has_pending_conflict=is_pending_epistemic,
+                    has_error=has_error,
+                )
         return self._build_write_response(stored, gate_results, eval_mode)
 
     async def write_batch(
@@ -909,6 +977,9 @@ class MemoryOrchestrator(WritePipelineMixin):
             out_resp["eval_outcomes"] = eval_outcomes
             out_resp["eval_details"] = eval_details
         _invalidate_subconscious_cache(tenant_id)
+        dc = self._notify_drive_controller()
+        if dc is not None and dc.is_enabled() and total_chunks > 0:
+            dc.record_write_impulse(tenant_id, chunks_stored=total_chunks)
         return out_resp
 
     async def read(
@@ -957,9 +1028,11 @@ class MemoryOrchestrator(WritePipelineMixin):
             if record_access is not None:
                 retrieve_kwargs["record_access"] = record_access
 
+            packet: MemoryPacket | None = None
             for _ in range(5):
                 try:
-                    return await self.retriever.retrieve(**retrieve_kwargs)
+                    packet = await self.retriever.retrieve(**retrieve_kwargs)
+                    break
                 except TypeError as exc:
                     err_msg = str(exc)
                     if "skip_llm_probing" in err_msg and "skip_llm_probing" in retrieve_kwargs:
@@ -975,7 +1048,15 @@ class MemoryOrchestrator(WritePipelineMixin):
                         retrieve_kwargs.pop("record_access", None)
                         continue
                     raise
-            return await self.retriever.retrieve(**retrieve_kwargs)
+            if packet is None:
+                packet = await self.retriever.retrieve(**retrieve_kwargs)
+            dc = self._notify_drive_controller()
+            if dc is not None and dc.is_enabled():
+                rm_meta = (getattr(packet, "retrieval_meta", None) or {}).get("reality_monitoring")
+                conflicts = rm_meta.get("conflicts") if isinstance(rm_meta, dict) else None
+                if conflicts:
+                    dc.record_contradiction_impulse(tenant_id, count=len(conflicts))
+            return packet
 
     async def update(
         self,
@@ -1695,6 +1776,14 @@ class MemoryOrchestrator(WritePipelineMixin):
             preferred_steps=preferred_steps,
             session_id=session_id,
         )
+        dc = self._notify_drive_controller()
+        if dc is not None and dc.is_enabled():
+            dc.record_rpe_impulse(
+                tenant_id,
+                rpe_delta=float(getattr(res, "rpe_delta", 0.0) or 0.0),
+                labile_count=int(getattr(res, "memories_marked_labile", 0) or 0),
+                memory_ids=memory_ids or (),
+            )
         return res.to_dict()
 
     async def simulate(
@@ -1727,6 +1816,10 @@ class MemoryOrchestrator(WritePipelineMixin):
         """Return live DMN status, quiescence state, and host resource telemetry."""
         return await self._require_dmn_worker().get_status(tenant_id)
 
+    async def dmn_drives(self, tenant_id: str) -> HomeostaticDriveState:
+        """Return continuous homeostatic drive state and effector routing for a tenant."""
+        return await self._require_dmn_worker().get_drives(tenant_id)
+
     async def dmn_run(
         self,
         tenant_id: str,
@@ -1736,6 +1829,7 @@ class MemoryOrchestrator(WritePipelineMixin):
         use_llm: bool | None = None,
         run_rem_chain: bool = True,
         max_pairs: int | None = None,
+        effector: DMNEffectorKind | None = None,
     ) -> DMNRunResponse:
         """Execute a DMN idle consolidation, mind-wandering, and forgetting cycle."""
         return await self._require_dmn_worker().run_cycle(
@@ -1745,6 +1839,7 @@ class MemoryOrchestrator(WritePipelineMixin):
             use_llm=use_llm,
             run_rem_chain=run_rem_chain,
             max_pairs=max_pairs,
+            effector=effector,
         )
 
     async def dmn_outreach(

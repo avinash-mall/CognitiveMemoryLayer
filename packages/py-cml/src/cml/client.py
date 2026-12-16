@@ -42,6 +42,7 @@ from cml.models import (
     DashboardTenantsResponse,
     DashboardTimelineResponse,
     DashboardWriteSimulationResponse,
+    DMNEffectorKind,
     DMNOutreachAckResponse,
     DMNOutreachItem,
     DMNOutreachListResponse,
@@ -54,6 +55,7 @@ from cml.models import (
     GraphSearchResponse,
     GraphStatsResponse,
     HealthResponse,
+    HomeostaticDriveState,
     IntrinsicCalibrateResponse,
     IntrinsicGenerateResponse,
     MemoryItem,
@@ -754,6 +756,12 @@ class CognitiveMemoryLayer:
             self._transport.request("GET", "/memory/dmn/status")
         )
 
+    def dmn_drives(self) -> HomeostaticDriveState:
+        """Return current Default Mode Network homeostatic drive state."""
+        return HomeostaticDriveState.model_validate(
+            self._transport.request("GET", "/memory/dmn/drives")
+        )
+
     def dmn_run(
         self,
         *,
@@ -762,6 +770,7 @@ class CognitiveMemoryLayer:
         use_llm: bool | None = None,
         run_rem_chain: bool = True,
         max_pairs: int | None = None,
+        effector: DMNEffectorKind | None = None,
     ) -> DMNRunResponse:
         """Trigger a Default Mode Network idle consolidation and mind-wandering cycle."""
         body = ep.build_dmn_run_body(
@@ -770,6 +779,7 @@ class CognitiveMemoryLayer:
             use_llm=use_llm,
             run_rem_chain=run_rem_chain,
             max_pairs=max_pairs,
+            effector=effector,
         )
         return DMNRunResponse.model_validate(
             self._transport.request("POST", "/memory/dmn/run", json=body)
@@ -1868,6 +1878,9 @@ class NamespacedClient:
     def dmn_status(self) -> DMNStatusResponse:
         return self._parent.dmn_status()
 
+    def dmn_drives(self) -> HomeostaticDriveState:
+        return self._parent.dmn_drives()
+
     def dmn_run(
         self,
         *,
@@ -1876,6 +1889,7 @@ class NamespacedClient:
         use_llm: bool | None = None,
         run_rem_chain: bool = True,
         max_pairs: int | None = None,
+        effector: DMNEffectorKind | None = None,
     ) -> DMNRunResponse:
         return self._parent.dmn_run(
             namespace=namespace if namespace is not None else self._namespace,
@@ -1883,6 +1897,7 @@ class NamespacedClient:
             use_llm=use_llm,
             run_rem_chain=run_rem_chain,
             max_pairs=max_pairs,
+            effector=effector,
         )
 
     def dmn_outreach(

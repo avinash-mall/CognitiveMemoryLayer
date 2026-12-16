@@ -17,12 +17,14 @@ from cml._embedded_engine import ensure_engine_available
 from cml.embedded_config import EmbeddedConfig
 from cml.exceptions import NotFoundError, ValidationError
 from cml.models import (
+    DMNEffectorKind,
     DMNOutreachAckResponse,
     DMNOutreachItem,
     DMNOutreachListResponse,
     DMNRunResponse,
     DMNStatusResponse,
     ForgetResponse,
+    HomeostaticDriveState,
     IntrinsicCalibrateResponse,
     IntrinsicGenerateResponse,
     MemoryItem,
@@ -453,18 +455,25 @@ class EmbeddedCognitiveMemoryLayer:
                 getattr(getattr(self._orchestrator, "retriever", None), "llm_client", None)
                 or llm_client
             )
-            dmn_worker = DMNWorker(
-                self._sqlite_store,
-                activity_tracker=activity_tracker,
-                llm_client=dmn_llm,
-                embedding_client=embedding_client,
-                settings=dmn_settings,
-                windowed_consolidator=getattr(self._orchestrator, "windowed_consolidator", None),
-                consolidation_worker=getattr(self._orchestrator, "consolidation", None),
-                forgetting_worker=getattr(self._orchestrator, "forgetting", None),
-                neocortical_store=getattr(self._orchestrator, "neocortical", None),
-                on_tombstones_propagated=tombstone_cb,
-            )
+            dmn_worker_params = inspect.signature(DMNWorker.__init__).parameters
+            dmn_worker_kwargs: dict[str, Any] = {
+                "activity_tracker": activity_tracker,
+                "llm_client": dmn_llm,
+                "embedding_client": embedding_client,
+                "settings": dmn_settings,
+                "windowed_consolidator": getattr(self._orchestrator, "windowed_consolidator", None),
+                "consolidation_worker": getattr(self._orchestrator, "consolidation", None),
+                "forgetting_worker": getattr(self._orchestrator, "forgetting", None),
+                "neocortical_store": getattr(self._orchestrator, "neocortical", None),
+                "on_tombstones_propagated": tombstone_cb,
+            }
+            if "working_memory" in dmn_worker_params:
+                dmn_worker_kwargs["working_memory"] = getattr(
+                    self._orchestrator, "working_memory", None
+                )
+            if "retriever" in dmn_worker_params:
+                dmn_worker_kwargs["retriever"] = getattr(self._orchestrator, "retriever", None)
+            dmn_worker = DMNWorker(self._sqlite_store, **dmn_worker_kwargs)
             self._orchestrator.dmn_worker = dmn_worker
         elif (
             dmn_worker is not None
@@ -1750,6 +1759,20 @@ class EmbeddedCognitiveMemoryLayer:
         dmn_worker = self._require_dmn_worker()
         return cast("DMNStatusResponse", await dmn_worker.get_status(tid))
 
+    async def dmn_drives(self, *, tenant_id: str | None = None) -> HomeostaticDriveState:
+        """Return current Default Mode Network homeostatic drive state."""
+        self._ensure_initialized()
+        tid = tenant_id or self._config.tenant_id
+        dmn_worker = self._require_dmn_worker()
+        get_drives = getattr(dmn_worker, "get_drives", None)
+        if callable(get_drives):
+            return cast("HomeostaticDriveState", await get_drives(tid))
+        status = await dmn_worker.get_status(tid)
+        return cast(
+            "HomeostaticDriveState",
+            status.drives or HomeostaticDriveState(tenant_id=tid),
+        )
+
     async def dmn_run(
         self,
         *,
@@ -1759,6 +1782,7 @@ class EmbeddedCognitiveMemoryLayer:
         use_llm: bool | None = None,
         run_rem_chain: bool = True,
         max_pairs: int | None = None,
+        effector: DMNEffectorKind | None = None,
     ) -> DMNRunResponse:
         """Trigger a Default Mode Network idle consolidation and mind-wandering cycle."""
         self._ensure_initialized()
@@ -1768,19 +1792,22 @@ class EmbeddedCognitiveMemoryLayer:
             use_llm=use_llm,
             run_rem_chain=run_rem_chain,
             max_pairs=max_pairs,
+            effector=effector,
         )
         tid = tenant_id or self._config.tenant_id
         dmn_worker = self._require_dmn_worker()
+        run_kwargs: dict[str, Any] = {
+            "namespace": namespace,
+            "force": force,
+            "use_llm": use_llm,
+            "run_rem_chain": run_rem_chain,
+            "max_pairs": max_pairs,
+        }
+        if "effector" in inspect.signature(dmn_worker.run_cycle).parameters:
+            run_kwargs["effector"] = effector
         return cast(
             "DMNRunResponse",
-            await dmn_worker.run_cycle(
-                tid,
-                namespace=namespace,
-                force=force,
-                use_llm=use_llm,
-                run_rem_chain=run_rem_chain,
-                max_pairs=max_pairs,
-            ),
+            await dmn_worker.run_cycle(tid, **run_kwargs),
         )
 
     async def dmn_outreach(

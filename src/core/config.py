@@ -312,6 +312,11 @@ class FeatureFlags(PydanticBaseModel):
         "run 3-stage REM distillation, bipartite cross-temporal graph synthesis, prospective 'Aha!' "
         "trigger arming, and evidence-pinned forgetting when the system and tenant are idle.",
     )
+    dmn_homeostatic_drives_enabled: bool = Field(
+        default=True,
+        description="Enable continuous [0.0..1.0] homeostatic drives (epistemic uncertainty, "
+        "sleep pressure, goal urgency, social inhibition) for allostatic DMN scheduling.",
+    )
     laya_system1_enabled: bool = Field(
         default=False,
         description="Enable Convai Laya non-autoregressive System 1 decision model (~20ms GPU) "
@@ -746,6 +751,68 @@ class DMNSettings(BaseSettings):
     outreach_webhook_allow_http_dev: bool = Field(
         default=False,
         description="Allow plain http:// DMN outreach webhooks (development/testing only).",
+    )
+    drives_enabled: bool = Field(
+        default=True,
+        description="Enable homeostatic drive controller for targeted DMN effector routing.",
+    )
+    drive_min_quiet_seconds: float = Field(
+        default=30.0,
+        ge=1.0,
+        le=86400.0,
+        description="Minimum seconds of foreground quiet required before a high-tension homeostatic drive reflex can wake.",
+    )
+    drive_activation_threshold: float = Field(
+        default=0.65,
+        ge=0.1,
+        le=0.99,
+        description="Schmitt-trigger upper activation threshold [0.1..0.99] waking a targeted homeostatic effector.",
+    )
+    drive_satiation_threshold: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=0.90,
+        description="Schmitt-trigger lower satiation target [0.0..0.90] after a homeostatic effector completes.",
+    )
+    drive_reflex_cooldown_seconds: float = Field(
+        default=45.0,
+        ge=5.0,
+        le=86400.0,
+        description="Minimum cooldown in seconds between homeostatic reflex wakeups for a tenant.",
+    )
+    unconsolidated_full_load_episodes: int = Field(
+        default=16,
+        ge=2,
+        le=500,
+        description="Unconsolidated episode delta scaling unconsolidated_load toward 1.0.",
+    )
+    goal_urgency_rise_half_life_seconds: float = Field(
+        default=3600.0,
+        ge=60.0,
+        le=604800.0,
+        description="Half-life in seconds for unprepared open goals to drift goal_urgency upward toward 1.0.",
+    )
+    epistemic_decay_half_life_seconds: float = Field(
+        default=86400.0,
+        ge=300.0,
+        le=2592000.0,
+        description="Half-life in seconds for passive decay of residual epistemic_uncertainty.",
+    )
+    social_inhibition_half_life_seconds: float = Field(
+        default=7200.0,
+        ge=60.0,
+        le=604800.0,
+        description="Half-life in seconds for social_inhibition to decay toward 0.0 during quiet periods.",
+    )
+    social_inhibition_suppress_threshold: float = Field(
+        default=0.85,
+        ge=0.3,
+        le=1.0,
+        description="Social inhibition threshold above which outward proactive outreach is completely suppressed.",
+    )
+    prewarm_inference_kv_cache: bool = Field(
+        default=False,
+        description="When True, goal_preparation also issues a 1-token localhost /v1/completions prefill to warm inference server APC KV cache.",
     )
 
     model_config = {

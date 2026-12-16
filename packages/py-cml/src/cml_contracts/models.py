@@ -1342,6 +1342,43 @@ class DMNSynthesizedInsight(BaseModel):
     outreach_id: str | None = None
 
 
+DMNEffectorKind = Literal[
+    "auto",
+    "full_rem_cycle",
+    "sleep_consolidation",
+    "epistemic_verification",
+    "goal_preparation",
+]
+
+
+class HomeostaticDriveState(BaseModel):
+    """Continuous [0.0, 1.0] homeostatic drive tensions and allostatic routing state."""
+
+    tenant_id: str
+    epistemic_uncertainty: float = Field(default=0.0, ge=0.0, le=1.0)
+    unconsolidated_load: float = Field(default=0.0, ge=0.0, le=1.0)
+    goal_urgency: float = Field(default=0.0, ge=0.0, le=1.0)
+    social_inhibition: float = Field(default=0.0, ge=0.0, le=1.0)
+    dominant_drive: Literal[
+        "none", "epistemic_uncertainty", "unconsolidated_load", "goal_urgency"
+    ] = "none"
+    recommended_effector: Literal[
+        "none",
+        "sleep_consolidation",
+        "epistemic_verification",
+        "goal_preparation",
+        "full_rem_cycle",
+    ] = "none"
+    activation_threshold: float = 0.65
+    above_threshold: bool = False
+    outreach_suppressed: bool = False
+    effective_outreach_min_confidence: float = 0.80
+    unconsolidated_delta: int = 0
+    open_goal_count: int = 0
+    unaddressed_conflict_count: int = 0
+    updated_at: datetime | None = None
+
+
 class DMNRunRequest(BaseModel):
     """Request to manually trigger or configure a DMN idle consolidation cycle."""
 
@@ -1353,6 +1390,7 @@ class DMNRunRequest(BaseModel):
     use_llm: bool | None = None
     run_rem_chain: bool = True
     max_pairs: int | None = Field(default=None, ge=1, le=32)
+    effector: DMNEffectorKind | None = None
 
 
 class DMNRunResponse(BaseModel):
@@ -1383,6 +1421,12 @@ class DMNRunResponse(BaseModel):
     tokens_used: int = 0
     elapsed_ms: float = 0.0
     insights: list[DMNSynthesizedInsight] = Field(default_factory=list)
+    selected_effector: str | None = None
+    kv_prefixes_warmed: int = 0
+    clarifications_armed: int = 0
+    goals_prepared: int = 0
+    drives_before: HomeostaticDriveState | None = None
+    drives_after: HomeostaticDriveState | None = None
 
 
 class DMNStatusResponse(BaseModel):
@@ -1404,6 +1448,7 @@ class DMNStatusResponse(BaseModel):
     pending_outreach_count: int = 0
     last_cycle_at: datetime | None = None
     resource_probe: ResourceProbeSnapshot | None = None
+    drives: HomeostaticDriveState | None = None
 
 
 class DMNOutreachItem(BaseModel):

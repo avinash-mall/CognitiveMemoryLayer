@@ -84,8 +84,8 @@ For **EmbeddedCognitiveMemoryLayer**, use `EmbeddedConfig` (or pass constructor 
 | **llm** | `EmbeddedLLMConfig`: `provider`, `model` (set `LLM_INTERNAL__MODEL` in .env), `api_key`, `base_url` (any OpenAI-compatible endpoint) |
 | **intrinsic** | `INTRINSIC__CACHE_DIR` env var: directory where `TieredIntrinsicStore` persists calibrated `.npz` `CrossSpaceProjector` weights and intrinsic artifacts across restarts (defaults to `.cache/cml_intrinsic` under the repo root) |
 | **auto_consolidate** / **auto_forget** | Optional background tasks (default `False`) |
-| **auto_dmn** | Run opportunistic idle Default Mode Network (REM consolidation + mind-wandering + outreach) loop in the background (default `False`) |
-| **dmn_idle_quiet_seconds** | Seconds of foreground inactivity before embedded `auto_dmn` triggers a cycle (default `300.0`, range `1.0`–`86400.0`) |
+| **auto_dmn** | Run opportunistic idle Default Mode Network (REM consolidation + mind-wandering + outreach + two-tier homeostatic drive reflexes) loop in the background (default `False`) |
+| **dmn_idle_quiet_seconds** | Seconds of foreground inactivity before embedded `auto_dmn` triggers a full bipartite mind-wandering cycle (default `300.0`, range `1.0`–`86400.0`; homeostatic reflexes use `drive_min_quiet_seconds = 30.0`) |
 
 **Lite mode** uses SQLite (in-memory or file via `db_path`) and local sentence-transformers embeddings. **Standard** and **full** modes require PostgreSQL, Neo4j, and Redis and are not yet implemented in the SDK.
 
@@ -99,6 +99,7 @@ Key server-side flags that affect SDK responses:
 |----------------|---------|---------------|
 | `FEATURES__SUBCONSCIOUS_RECALL_ENABLED` | `true` | Enables Continuous Subconscious Associative Recall on `generate()` and `generate_stream()` (`subconscious=True` by default; pass `subconscious=False` to opt out per call). |
 | `FEATURES__DMN_IDLE_ENABLED` | `true` | Enables the idle Default Mode Network (3-stage REM consolidation, bipartite mind-wandering, prospective trigger arming, proactive outreach, and evidence-pinned forgetting) in `dmn_status()`, `dmn_run()`, and background DMN scheduling. |
+| `FEATURES__DMN_HOMEOSTATIC_DRIVES_ENABLED` | `true` | Enables the Homeostatic Drives allostatic internal motivation control plane (`dmn_drives()`, `DMNStatusResponse.drives`, effector routing on `dmn_run(..., effector=...)`, and continuous `social_inhibition` outreach gating). |
 | `FEATURES__BATCH_WRITE_SYSTEM1_FASTPATH` | `true` | Fast-paths `/memory/write_batch` (`write_batch()`) through System-1 GPU encoding at `>300 turns/s`, leaving multi-turn LLM extraction to `consolidate_windowed()`. |
 | `FEATURES__WORKING_MEMORY_CONTEXT_BINDING_ENABLED` | `true` | Enables Redis-backed executive working memory (`WorkingMemoryManager`), populating `ReadResponse.working_memory` (`active_goals`, `active_subtasks`, `recent_errors`, `recent_turns`, `entity_focus`). |
 | `FEATURES__CONSTRAINT_EXTRACTION_ENABLED` | `true` | When enabled, the server extracts cognitive constraints (goals, values, policies, states, causal rules) at write time. `ReadResponse.constraints` will contain constraint memories when a decision-style query triggers constraint retrieval. |
@@ -159,6 +160,17 @@ Server-side (and default base settings for embedded `DMNWorker`) thresholds for 
 | `DMN__OUTREACH_WEBHOOK_URL` | `null` | Optional HTTPS webhook URL for pushing high-urgency DMN proactive outreach payloads |
 | `DMN__OUTREACH_WEBHOOK_SECRET` | `null` | HMAC-SHA256 signing secret for `X-CML-Signature` headers on outbound DMN webhooks |
 | `DMN__OUTREACH_WEBHOOK_ALLOWED_HOSTS` | `[]` | Optional allowlist of hostnames permitted for outbound DMN outreach webhooks |
+| `DMN__DRIVES_ENABLED` | `true` | Enable homeostatic drive tracking, lazy analytical drift, and drive-triggered effector routing |
+| `DMN__DRIVE_MIN_QUIET_SECONDS` | `30.0` | Minimum foreground quiet seconds before a fast homeostatic reflex cycle may run (two-tier scheduling vs `DMN__IDLE_QUIET_SECONDS = 300.0`) |
+| `DMN__DRIVE_ACTIVATION_THRESHOLD` | `0.65` | Drive pressure threshold above which a homeostatic reflex cycle is recommended/triggered |
+| `DMN__DRIVE_SATIATION_THRESHOLD` | `0.25` | Target satiation threshold below which an active homeostatic drive is considered resolved |
+| `DMN__DRIVE_REFLEX_COOLDOWN_SECONDS` | `45.0` | Minimum cooldown (seconds) between consecutive homeostatic reflex cycles for a tenant |
+| `DMN__UNCONSOLIDATED_FULL_LOAD_EPISODES` | `16` | Unconsolidated episode delta corresponding to full (`1.0`) `unconsolidated_load` drive pressure |
+| `DMN__GOAL_URGENCY_RISE_HALF_LIFE_SECONDS` | `3600.0` | Half-life (seconds) controlling how quickly `goal_urgency` rises with open goals over time |
+| `DMN__EPISTEMIC_DECAY_HALF_LIFE_SECONDS` | `86400.0` | Half-life (seconds) controlling decay of `epistemic_uncertainty` |
+| `DMN__SOCIAL_INHIBITION_HALF_LIFE_SECONDS` | `7200.0` | Half-life (seconds) controlling decay of `social_inhibition` after proactive outreach |
+| `DMN__SOCIAL_INHIBITION_SUPPRESS_THRESHOLD` | `0.85` | Continuous `social_inhibition` threshold above which proactive outreach is suppressed (`outreach_suppressed=True`) |
+| `DMN__PREWARM_INFERENCE_KV_CACHE` | `false` | Pre-warm `SynapticKVManager` / inference KV prefixes during `goal_preparation` effector runs |
 
 ## LLM Internal (server-side & embedded, enabled by default)
 

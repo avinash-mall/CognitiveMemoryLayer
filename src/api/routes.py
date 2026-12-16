@@ -33,6 +33,7 @@ from .schemas import (
     FeedbackResponse,
     ForgetRequest,
     ForgetResponse,
+    HomeostaticDriveState,
     IntrinsicCalibrateRequest,
     IntrinsicCalibrateResponse,
     IntrinsicGenerateRequest,
@@ -1631,6 +1632,19 @@ async def dmn_status(
         raise HTTPException(status_code=500, detail=_safe_500_detail(e))
 
 
+@router.get("/memory/dmn/drives", response_model=HomeostaticDriveState)
+async def dmn_drives(
+    auth: AuthContext = Depends(get_auth_context),
+    orchestrator: MemoryOrchestrator = Depends(get_orchestrator),
+):
+    """Return live continuous homeostatic drive state for the authenticated tenant."""
+    try:
+        return await orchestrator.dmn_drives(auth.tenant_id)
+    except Exception as e:
+        logger.exception("dmn_drives_failed", tenant_id=auth.tenant_id, error=str(e))
+        raise HTTPException(status_code=500, detail=_safe_500_detail(e))
+
+
 @router.post("/memory/dmn/run", response_model=DMNRunResponse)
 async def dmn_run(
     body: DMNRunRequest | None = None,
@@ -1647,6 +1661,7 @@ async def dmn_run(
             use_llm=req.use_llm,
             run_rem_chain=req.run_rem_chain,
             max_pairs=req.max_pairs,
+            effector=req.effector,
         )
     except Exception as e:
         logger.exception("dmn_run_failed", tenant_id=auth.tenant_id, error=str(e))

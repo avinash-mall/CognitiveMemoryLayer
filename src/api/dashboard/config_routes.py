@@ -996,6 +996,7 @@ async def dashboard_config(
                 _feature_item(feat, "intrinsic_memory_enabled"),
                 _feature_item(feat, "subconscious_recall_enabled"),
                 _feature_item(feat, "dmn_idle_enabled"),
+                _feature_item(feat, "dmn_homeostatic_drives_enabled"),
                 _feature_item(feat, "laya_system1_enabled"),
                 _feature_item(feat, "laya_model_id"),
             ],

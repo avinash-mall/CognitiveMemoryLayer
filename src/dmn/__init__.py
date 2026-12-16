@@ -5,6 +5,11 @@ from .activity_tracker import (
     SalienceActivityTracker,
     SaliencePreemptionToken,
 )
+from .homeostasis import (
+    HomeostaticDriveController,
+    HomeostaticDriveState,
+    compute_goal_hash,
+)
 from .mind_wanderer import (
     AntiApopheniaValidator,
     BipartiteMemorySampler,
@@ -48,6 +53,8 @@ __all__ = [
     "DMNStatusResponse",
     "DMNStoreAdapter",
     "DMNWorker",
+    "HomeostaticDriveController",
+    "HomeostaticDriveState",
     "MemoryNode",
     "MemoryPair",
     "MindWanderResult",
@@ -57,6 +64,7 @@ __all__ = [
     "SalienceActivityTracker",
     "SaliencePreemptionToken",
     "SynthesizedInsight",
+    "compute_goal_hash",
     "compute_pair_hash",
     "dispatch_webhook",
     "is_record_eligible",

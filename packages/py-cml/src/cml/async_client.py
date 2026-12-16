@@ -42,6 +42,7 @@ from cml.models import (
     DashboardTenantsResponse,
     DashboardTimelineResponse,
     DashboardWriteSimulationResponse,
+    DMNEffectorKind,
     DMNOutreachAckResponse,
     DMNOutreachItem,
     DMNOutreachListResponse,
@@ -54,6 +55,7 @@ from cml.models import (
     GraphSearchResponse,
     GraphStatsResponse,
     HealthResponse,
+    HomeostaticDriveState,
     IntrinsicCalibrateResponse,
     IntrinsicGenerateResponse,
     MemoryItem,
@@ -806,6 +808,13 @@ class AsyncCognitiveMemoryLayer:
             await self._transport.request("GET", "/memory/dmn/status")
         )
 
+    async def dmn_drives(self) -> HomeostaticDriveState:
+        """Return current Default Mode Network homeostatic drive state."""
+        self._ensure_same_loop()
+        return HomeostaticDriveState.model_validate(
+            await self._transport.request("GET", "/memory/dmn/drives")
+        )
+
     async def dmn_run(
         self,
         *,
@@ -814,6 +823,7 @@ class AsyncCognitiveMemoryLayer:
         use_llm: bool | None = None,
         run_rem_chain: bool = True,
         max_pairs: int | None = None,
+        effector: DMNEffectorKind | None = None,
     ) -> DMNRunResponse:
         """Trigger a Default Mode Network idle consolidation and mind-wandering cycle."""
         self._ensure_same_loop()
@@ -823,6 +833,7 @@ class AsyncCognitiveMemoryLayer:
             use_llm=use_llm,
             run_rem_chain=run_rem_chain,
             max_pairs=max_pairs,
+            effector=effector,
         )
         return DMNRunResponse.model_validate(
             await self._transport.request("POST", "/memory/dmn/run", json=body)
@@ -2054,6 +2065,9 @@ class AsyncNamespacedClient:
     async def dmn_status(self) -> DMNStatusResponse:
         return await self._parent.dmn_status()
 
+    async def dmn_drives(self) -> HomeostaticDriveState:
+        return await self._parent.dmn_drives()
+
     async def dmn_run(
         self,
         *,
@@ -2062,6 +2076,7 @@ class AsyncNamespacedClient:
         use_llm: bool | None = None,
         run_rem_chain: bool = True,
         max_pairs: int | None = None,
+        effector: DMNEffectorKind | None = None,
     ) -> DMNRunResponse:
         return await self._parent.dmn_run(
             namespace=namespace if namespace is not None else self._namespace,
@@ -2069,6 +2084,7 @@ class AsyncNamespacedClient:
             use_llm=use_llm,
             run_rem_chain=run_rem_chain,
             max_pairs=max_pairs,
+            effector=effector,
         )
 
     async def dmn_outreach(

@@ -43,6 +43,7 @@ _READ_OPERATIONS: frozenset[str] = frozenset(
         "stats",
         "health",
         "dmn_status",
+        "dmn_drives",
         "dmn_outreach",
         "dmn_outreach_stream",
         "generate",
