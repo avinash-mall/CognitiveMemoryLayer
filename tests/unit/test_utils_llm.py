@@ -406,4 +406,3 @@ async def test_openai_compatible_reasoning_model_extra_body_and_400_fallback(
     assert await strict_client.complete_json("prompt") == {"ok": 1}
     assert strict_calls[-1]["extra_body"] == {"top_k": 20}
     assert strict_client.extra_body == {"top_k": 20}
-

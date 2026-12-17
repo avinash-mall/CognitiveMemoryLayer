@@ -111,9 +111,7 @@ class HyDEGenerator:
     def __init__(self, llm_client: LLMClient) -> None:
         self._llm = llm_client
 
-    async def _complete_no_think(
-        self, prompt: str, *, temperature: float, max_tokens: int
-    ) -> str:
+    async def _complete_no_think(self, prompt: str, *, temperature: float, max_tokens: int) -> str:
         """Complete prompt with thinking disabled on OpenAI-compatible reasoning clients."""
         if isinstance(self._llm, OpenAICompatibleClient):
             raw = await self._llm.complete(

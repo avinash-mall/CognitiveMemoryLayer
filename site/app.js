@@ -974,10 +974,13 @@ curl http://localhost:8000/api/v1/health
   /* -----------------------------------------------------------------------
    * 10. Static Host Link Adapter (GitHub Pages / file:// fallback)
    * ----------------------------------------------------------------------- */
+  const host = window.location.hostname.toLowerCase();
   const isStaticHost =
     window.location.protocol === "file:" ||
-    window.location.hostname.endsWith(".github.io") ||
-    window.location.hostname.endsWith("githack.com");
+    host === "github.io" ||
+    host.endsWith(".github.io") ||
+    host === "githack.com" ||
+    host.endsWith(".githack.com");
 
   if (isStaticHost) {
     const fallbackMap = {

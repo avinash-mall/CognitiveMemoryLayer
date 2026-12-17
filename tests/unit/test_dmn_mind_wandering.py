@@ -1077,9 +1077,7 @@ async def test_eval_freeze_skips_background_polling_without_blocking_run_cycle()
         )
 
         probe = MagicMock()
-        probe.probe = AsyncMock(
-            return_value=ResourceSnapshot(eligible=True, has_local_gpu=False)
-        )
+        probe.probe = AsyncMock(return_value=ResourceSnapshot(eligible=True, has_local_gpu=False))
         worker = DMNWorker(
             store,
             activity_tracker=tracker,

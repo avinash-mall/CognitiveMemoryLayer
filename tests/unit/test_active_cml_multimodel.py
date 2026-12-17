@@ -387,7 +387,9 @@ class TestMultiFamilyProfilesAndTokenizers:
             "Deploy Kubernetes cluster in Zurich",
             mem_type=MemoryType.PROCEDURE,
             key="proc:deploy:1",
-            entities=[EntityMention(text="Kubernetes", normalized="kubernetes", entity_type="TOOL")],
+            entities=[
+                EntityMention(text="Kubernetes", normalized="kubernetes", entity_type="TOOL")
+            ],
         )
         fact_mem = _make_memory(
             "Melanie visited Rome in 2023.",

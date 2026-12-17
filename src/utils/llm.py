@@ -124,9 +124,8 @@ def _strip_thinking_blocks(text: str, *, salvage_json: bool = False) -> str:
                 m_json = re.search(r"[\{\[]", after)
                 if m_json is not None:
                     return (
-                        (f"{prefix} {after[m_json.start() :]}" if prefix else after[m_json.start() :])
-                        .strip()
-                    )
+                        f"{prefix} {after[m_json.start() :]}" if prefix else after[m_json.start() :]
+                    ).strip()
             return prefix
     return text
 
@@ -223,7 +222,9 @@ class OpenAICompatibleClient(LLMClient):
         self._rejected_thinking_keys: set[str] = set()
         self.client = AsyncOpenAI(base_url=self._base_url, api_key=self._api_key)
 
-    def _effective_extra_body(self, *, disable_thinking: bool) -> tuple[dict[str, Any] | None, bool]:
+    def _effective_extra_body(
+        self, *, disable_thinking: bool
+    ) -> tuple[dict[str, Any] | None, bool]:
         """Return effective extra_body with thinking disabled for reasoning models when requested."""
         if not disable_thinking or not any(
             tok in (self.model or "").lower() for tok in _REASONING_MODEL_TOKENS
@@ -252,7 +253,11 @@ class OpenAICompatibleClient(LLMClient):
         mentions_ctk = (
             "chat_template_kwargs" in msg_low or "enable_thinking" in msg_low
         ) and "chat_template_kwargs" not in orig
-        if mentions_reasoning and not mentions_ctk and "reasoning" not in self._rejected_thinking_keys:
+        if (
+            mentions_reasoning
+            and not mentions_ctk
+            and "reasoning" not in self._rejected_thinking_keys
+        ):
             self._rejected_thinking_keys.add("reasoning")
         elif (
             mentions_ctk

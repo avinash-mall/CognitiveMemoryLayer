@@ -74,9 +74,7 @@ class SynapticKVManager:
                 continue
             seen_ids.add(eid)
             sort_key = str(getattr(rec, "key", "") or eid)
-            mtype = str(
-                getattr(getattr(rec, "type", None), "value", getattr(rec, "type", "mem"))
-            )
+            mtype = str(getattr(getattr(rec, "type", None), "value", getattr(rec, "type", "mem")))
             text = " ".join(str(getattr(rec, "text", "") or "").split())
             if not text:
                 continue
