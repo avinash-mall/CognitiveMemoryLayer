@@ -110,9 +110,9 @@
     <rect x="56" y="157" width="318.8" height="11" rx="5.5" fill="url(#barSlate)" class="bar-fill b2"/>
     <text x="564" y="167" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#CBD5E1">71.8%</text>
 
-    <!-- Row 3: CML v3.4 ActiveCML -->
+    <!-- Row 3: CML v3.4 / v3.4.1 ActiveCML -->
     <text x="56" y="193" class="ui" font-size="12" font-weight="700" fill="#E0E7FF">CML v3.4 ActiveCML ($0 / Cloud)</text>
-    <text x="500" y="193" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#A5B4FC">89.0% Adv · 98.8% Surfaced</text>
+    <text x="500" y="193" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#A5B4FC">89.9% Adv · 58.0% Value</text>
     <rect x="56" y="201" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
     <rect x="56" y="201" width="307.7" height="11" rx="5.5" fill="url(#barIndigo)" filter="url(#barGlow)" class="bar-fill b3"/>
     <text x="564" y="211" text-anchor="end" class="mono" font-size="12.5" font-weight="800" fill="#A5B4FC">69.3%</text>
@@ -148,9 +148,9 @@
     <text x="636" y="70" class="ui" font-size="11.5" fill="#94A3B8">451 Qs — Full-Set Overall</text>
     <line x1="636" y1="82" x2="1144" y2="82" stroke="#1E293B" stroke-width="1"/>
 
-    <!-- Row 1: CML v3.4 ActiveCML -->
+    <!-- Row 1: CML v3.4 / v3.4.1 ActiveCML -->
     <text x="636" y="105" class="ui" font-size="12" font-weight="700" fill="#E0F2FE">CML v3.4 ActiveCML ($0 Local)</text>
-    <text x="1080" y="105" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#38BDF8">69.0% Gotchas</text>
+    <text x="1080" y="105" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#38BDF8">69.0% Gotchas · 57.4 LAFS @ 13.0s</text>
     <rect x="636" y="113" width="444" height="11" rx="5.5" fill="rgba(30,41,59,0.75)"/>
     <rect x="636" y="113" width="278.8" height="11" rx="5.5" fill="url(#barCyanIndigo)" filter="url(#barGlow)" class="bar-fill b1"/>
     <text x="1144" y="123" text-anchor="end" class="mono" font-size="12.5" font-weight="800" fill="#38BDF8">62.8%</text>

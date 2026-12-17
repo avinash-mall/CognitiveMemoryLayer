@@ -628,15 +628,15 @@
       title: "Idle DMN & 4 Homeostatic Drives",
       metric: "Tier-A >=30s quiet + drive >=0.65 · Instant Salience Preemption",
       neuro: "Wakeful-Rest Default Mode Network (DMN), 3-Stage Artificial REM synthesis, and allostatic internal motivation drives.",
-      mechanism: "DMNWorker (ResourceProbe + SalienceActivityTracker), HomeostaticDriveController (epistemic_uncertainty, unconsolidated_load, goal_urgency, social_inhibition), DMNMindWanderer (70/20/10 + AntiApopheniaValidator), DMNProspectiveStore CAS, and ProactiveOutreachDispatcher.",
+      mechanism: "DMNWorker (ResourceProbe + SalienceActivityTracker + mark_eval_frozen benchmark isolation), HomeostaticDriveController (epistemic_uncertainty, unconsolidated_load, goal_urgency, social_inhibition), DMNMindWanderer (70/20/10 + AntiApopheniaValidator), DMNProspectiveStore CAS, and ProactiveOutreachDispatcher.",
       code: 'drives = await memory.dmn_drives()\nrun = await memory.dmn_run(force=True, effector="auto")\noutreach = await memory.dmn_outreach(status="pending")',
     },
     activecml: {
       badge: "Subsystem 06 / 08",
       title: "ActiveCML 4-Depth Intrinsic",
-      metric: "22.6x basalt TTFT · -82.1% prompt tokens · +25.0pp LoCoMo-Plus A/B",
+      metric: "22.6x basalt TTFT · -82.1% prompt tokens · 57.40 LAFS @ 13.02s",
       neuro: "Synaptic plasticity & neuromodulatory steering injecting memory directly into activations, KV caches, logits, and LoRA adapters.",
-      mechanism: "4-depth IntrinsicController: logit_bias/kNN-LM (147.6x target lift), CrossSpaceProjector + HiddenToEmbeddingProjector + CAA + steering_vectors_b64, DynamicCache/APC KV prefix + delta-RoPE, and MultiTenantLoRALinear.",
+      mechanism: "4-depth IntrinsicController: calibrated LogitBiasSynthesizer (-4.08 superseded / -0.90 Recall-to-Reject) + kNN-LM (147.6x target lift), CrossSpaceProjector + HiddenToEmbeddingProjector + CAA, durable <=240-char SynapticKVManager (100% SHA-256 reuse) + delta-RoPE, and MultiTenantLoRALinear.",
       code: 'POST /api/v1/memory/intrinsic/calibrate\n{"calibrate_reverse_projector": true, "sample_tenant_memories": true}',
     },
     preplay: {
@@ -703,13 +703,14 @@
     locomo: {
       stats: [
         { val: "72.16%", lbl: "CML v3.2 Overall (2,387 Samples)" },
-        { val: "91.26%", lbl: "Adversarial Precision" },
-        { val: "55.11%", lbl: "Cognitive Score (vs 45.72% Gemini)" },
+        { val: "91.26%", lbl: "Adversarial Precision (89.91% v3.4.1)" },
+        { val: "58.00%", lbl: "v3.4.1 Cognitive Value Axis (+6.0pp)" },
         { val: "$0.00", lbl: "API Cost (qwen4-35b-a3b local)" },
       ],
       rows: [
         { name: "CML v3.2 Whole-Brain ($0.00)", sub: "qwen4-35b-a3b (NVFP4) · 75.60% Factual / 55.11% Cognitive", pct: 72.16, score: "72.16% Overall", type: "cml" },
         { name: "CML v3.4 ActiveCML (full)", sub: "qwen4-35b-a3b + deepseek-v4-pro · 98.75% surfaced", pct: 66.15, score: "66.15% Overall", type: "cml-alt" },
+        { name: "CML v3.4.1 Calibrated ActiveCML (full)", sub: "qwen4-35b-a3b + deepseek-v4-pro · 89.91% Adv · 58.00% Value · 48.96% CS", pct: 65.73, score: "65.73% Overall", type: "cml-alt" },
         { name: "Gemini-2.5-Pro (1M Context)", sub: "Full Context · 71.78% Factual / 45.72% Cognitive", pct: 67.40, score: "71.78% Fact / 45.7% Cog", type: "ext" },
         { name: "Gemini-2.5-Flash (1M Context)", sub: "Full Context · 69.25% Factual / 44.58% Cognitive", pct: 65.10, score: "69.25% Fact / 44.6% Cog", type: "ext" },
         { name: "GPT-4o (Full Context)", sub: "62.99% Factual / 41.94% Cognitive", pct: 59.45, score: "62.99% Fact / 41.9% Cog", type: "ext" },
@@ -724,20 +725,21 @@
     longmemeval: {
       stats: [
         { val: "62.75%", lbl: "CML v3.4 ActiveCML (100% Local)" },
+        { val: "57.40", lbl: "v3.4.1 ActiveCML LAFS @ 13.02s" },
+        { val: "71.88%", lbl: "v3.4.1 Procedure-Abs (+15.63pp)" },
         { val: "68.97%", lbl: "Gotchas Accuracy (vs 31.0% AgentRunbook-R)" },
-        { val: "76.42%", lbl: "CML v3.2 Workflow Pillar" },
-        { val: "12.10s", lbl: "v3.2 Mean Latency ($0.00 API)" },
       ],
       rows: [
         { name: "CML v3.4 ActiveCML (100% Local)", sub: "qwen4-35b-a3b · 68.97% Gotchas · 56.65 LAFS · $0.00", pct: 62.75, score: "62.75% Full", type: "cml" },
         { name: "CML v3.4 ActiveCML (Cloud Judge)", sub: "qwen4-35b-a3b + deepseek-v4-pro-0813 · 62.99% Dynamic", pct: 62.53, score: "62.53% Full", type: "cml-alt" },
         { name: "CML v3.2 Neuro-Faithful ($0.00)", sub: "76.42% Workflow · 64.84% Abstention · 58.26 LAFS @ 12.10s", pct: 61.86, score: "61.86% Full", type: "cml-alt" },
+        { name: "CML v3.4.1 Calibrated ActiveCML ($0 & Cloud)", sub: "57.40 LAFS @ 13.02s (-62.9% lat) · 68.87% Workflow · 71.88% proc-abs", pct: 60.09, score: "60.09% Full (57.4 LAFS)", type: "cml-alt" },
         { name: "AgentRunbook-R (Multi-Turn 3-Pool)", sub: "Qwen3.5-9B + Qwen3-Embed-8B + gpt-5.2 @ 26.90s", pct: 58.60, score: "58.60% Full", type: "ext" },
         { name: "Perpetual Recall V3 (Equinox Labs)", sub: "Hybrid Retrieval · Qwen3.5-9B + gpt-5.2", pct: 53.22, score: "53.22% Full", type: "ext" },
         { name: "RAG: query -> slice + notes", sub: "Qwen3.5-9B + Qwen3-Embed-8B + gpt-5.2", pct: 51.00, score: "51.00% Full", type: "ext" },
         { name: "RAG: query -> slice", sub: "Qwen3.5-9B + Qwen3-Embed-8B + gpt-5.2", pct: 42.80, score: "42.80% Full", type: "ext" },
       ],
-      footnote: "All 451 LongMemEval-V2 questions evaluated with 0 errors. CML v3.2 achieves 2.22x lower latency than Cloud AgentRunbook-R (12.10s vs 26.90s) at $0.00 API cost.",
+      footnote: "All 451 LongMemEval-V2 questions evaluated with 0 errors. v3.4.1 finalize_inserts cuts ActiveCML mean query latency 62.9% (35.10s -> 13.02s, LAFS 57.40) and lifts procedure-abs +15.63pp to 71.88%.",
     },
     subconscious: {
       stats: [

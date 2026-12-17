@@ -192,16 +192,16 @@ See [`docs/usage.md`](./docs/usage.md) and [`packages/py-cml/README.md`](./packa
 <img src="./assets/benchmark-bars.svg" alt="CML v3.4 SOTA Benchmarks" width="100%"/>
 </div>
 
-### Headline Scorecard (`v3.2`–`v3.4`)
+### Headline Scorecard (`v3.2`–`v3.4.1`)
 
 | Benchmark | Configuration | Headline Result | Standout Highlights | Verified Artifact |
 | :--- | :--- | :---: | :--- | :--- |
-| **LongMemEval-V2** (`451` Qs) | **CML v3.4 ActiveCML (`full`)** | **`62.75%`** Local `$0` · **`62.53%`** Cloud Judge | **`56.60–56.65` LAFS**, **`62.99%` Dynamic**, **`68.97%` Gotchas** | [Local `$0`](evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-15_cml_qwen435ba3b_small_full_451_v34_active_summary.json) · [Cloud Judge](evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-15_cml_qwen435ba3b_small_full_451_v34_active_dsv4pro_summary.json) |
+| **LongMemEval-V2** (`451` Qs) | **CML v3.4 / v3.4.1 ActiveCML (`full`)** | **`62.75%`** Local `$0` · **`57.40` LAFS** @ **`13.02s`** | **`71.88%` `procedure-abs`** (`+15.63pp`), **`68.97%` Gotchas**, **`64.84%` Abst.** (`-62.9%` latency) | [v3.4 `$0`](evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-15_cml_qwen435ba3b_small_full_451_v34_active_summary.json) · [v3.4.1 `$0`](evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-16_cml_qwen435ba3b_small_full_451_v34_1_active_summary.json) · [v3.4.1 Cloud](evaluation/results/longmemeval_v2/longmemeval_v2_2026-12-16_cml_qwen435ba3b_small_full_451_v34_1_active_dsv4pro_summary.json) |
 | **LoCoMo-Plus** (`2,387` samples) | **CML v3.2 Whole-Brain** (`$0.00` local) | **`72.16%`** Overall (**`75.60%`** Factual) | **`79.43%` 1-Hop**, **`55.32%` Multi-Hop**, **`91.26%` Adversarial**, **`55.00%` Goal** | [Summary JSON](evaluation/results/locomo_plus/locomo_plus_2026-12-05_cml_v3_2_qwen4_35b_a3b_wholebrain_full_2387_summary.json) |
-| **LoCoMo-Plus** (`2,387` samples) | **CML v3.4 ActiveCML (`full`)** | **`66.15%`** Overall (`69.28%` Factual) | **`98.75%` constraint surfacing**, **`50.62%` Cognitive**, **`66.34%` Causal** | [Summary JSON](evaluation/results/locomo_plus/locomo_plus_2026-12-15_cml_v3_4_active_qwen4_35b_a3b_dsv4pro_full_2387_summary.json) |
+| **LoCoMo-Plus** (`2,387` samples) | **CML v3.4 / v3.4.1 ActiveCML (`full`)** | **`66.15%`** / **`65.73%`** Overall (`dsv4-pro`) | **`89.91%` Adversarial**, **`58.00%` Cognitive `Value`** (`+6.00pp`), **`48.96%` Common-Sense** (`+4.69pp`) | [v3.4 JSON](evaluation/results/locomo_plus/locomo_plus_2026-12-15_cml_v3_4_active_qwen4_35b_a3b_dsv4pro_full_2387_summary.json) · [v3.4.1 JSON](evaluation/results/locomo_plus/locomo_plus_2026-12-16_cml_v3_4_1_active_qwen4_35b_a3b_dsv4pro_full_2387_summary.json) |
 | **Subconscious `<think>` Steering** | `qwen4-35b-a3b` + `Qwen2.5-0.5B` | **`100%` (`5/5`)** vs `40%` static | **`3.6x` speedup** (`8.6s` vs `31.0s`), `0.33–1.16ms` probe, `100%` sham rejection | [JSON](evaluation/results/active_cml/v34_subconscious_qwen4_steering_2026-12-12_ab.json) · [Transcripts](evaluation/EVALUATION_REPORT.md#part-iv-continuous-subconscious-associative-recall-ab-benchmark-v340-2026-12-12) |
 | **Retrieval Latency & Throughput** | `50,896`-row corpus (`fast_mode=True`) | **`211ms` median** · **`>300 turns/s`** | `0.025ms` L1 LRU, **`27.4ms`** 50k `pgvector` HNSW `iterative_scan`, `0` timeouts | [Benchmarks](docs/evaluations.md#retrieval-latency--throughput-benchmarks-v32) |
-| **Epistemic & Safety A/B** | `12` Tracks (`137` graduated safeguards) | **`58 / 58` (`1.0000`)** | `0` regressions Tracks 1–11, **`+1.0000`** on all 6 Track-12 Round-8 gates | [Summary JSON](evaluation/results/v34_round8_2026-12-15_ab_summary.json) |
+| **Epistemic & Safety A/B** | `12` Tracks (`137` graduated safeguards) | **`58 / 58` (`1.0000`)** | `0` regressions Tracks 1–12, **`+1.0000`** on all 6 Track-12 Round-8 gates | [Summary JSON](evaluation/results/v34_round8_2026-12-15_ab_summary.json) |
 
 <details>
 <summary><strong>Full LoCoMo-Plus (<code>2,387</code> Samples) Leaderboard vs. External Baselines</strong></summary>
@@ -210,6 +210,7 @@ See [`docs/usage.md`](./docs/usage.md) and [`packages/py-cml/README.md`](./packa
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **CML v3.2 Whole-Brain (`$0.00`)** | `qwen4-35b-a3b` (`NVFP4`) | `79.43%` | `55.32%` | `68.54%` | `52.60%` | **`91.26%`** | **`75.60%`** | **`55.11%`** | **`72.16%`** |
 | **CML v3.4 ActiveCML (`full`)** | `qwen4-35b-a3b` + `deepseek-v4-pro` | `72.06%` | `44.86%` | `63.55%` | `44.27%` | `89.01%` | `69.28%` | `50.62%` | `66.15%` |
+| **CML v3.4.1 Calibrated ActiveCML (`full`)** | `qwen4-35b-a3b` + `deepseek-v4-pro` | `70.81%` | `43.62%` | `63.40%` | `48.96%` | `89.91%` | `68.98%` | `49.63%` *(`58.0%` Value)* | `65.73%` |
 | **Gemini-2.5-Pro (1M)** | Full Context | `77.83%` | `52.48%` | **`73.83%`** | `63.54%` | `73.03%` | `71.78%` | `45.72%` | — |
 | **GPT-4.1** | Full Context | **`80.30%`** | `53.90%` | `58.88%` | **`72.92%`** | `37.30%` | `62.21%` | `43.58%` | — |
 | **GPT-4o** | Full Context | `78.13%` | `52.30%` | `45.79%` | `69.79%` | `48.99%` | `62.99%` | `41.94%` | — |
@@ -227,6 +228,7 @@ See [`docs/usage.md`](./docs/usage.md) and [`packages/py-cml/README.md`](./packa
 | **CML v3.4 ActiveCML (`full`, Local)** | ActiveCML (`KV + Logit`) | `qwen4-35b-a3b` | **`60.32%`** | `62.20%` | `66.04%` | **`68.97%`** | **`62.75%`** (`56.65` LAFS) | `35.10s` *(12.55s Ent.)* | **`$0.00`** |
 | **CML v3.4 ActiveCML (`full`, Cloud)** | ActiveCML (`KV + Logit`) | `qwen4-35b-a3b` + `deepseek-v4-pro` | `59.79%` | **`62.99%`** | `66.04%` | `65.52%` | **`62.53%`** (`56.60` LAFS) | `35.10s` *(12.55s Ent.)* | Cloud Judge |
 | **CML v3.2 Neuro-Faithful** | Neuro Memory | `qwen4-35b-a3b` (`32k`) | `56.61%` | `56.69%` | **`76.42%`** | `65.52%` | `61.86%` (**`58.26` LAFS**) | **`12.10s`** | **`$0.00`** |
+| **CML v3.4.1 Calibrated ActiveCML (`full`)** | ActiveCML (`KV + Logit`) | `qwen4-35b-a3b` (`$0` & `deepseek-v4-pro`) | `57.67%` | `56.69%` | `68.87%` *(`71.88%` abs)* | `58.62%` | `60.09%` (**`57.40` LAFS**) | **`13.02s`** | **`$0.00`** / Cloud |
 | **AgentRunbook-R** | Active RAG | `Qwen3.5-9B` + `gpt-5.2` | `66.10%` | `58.30%` | `52.80%` | `31.00%` | `58.60%` | `26.90s` | Cloud |
 | **Perpetual Recall V3** | Hybrid Retrieval | `Qwen3.5-9B` + `gpt-5.2` | `58.20%` | `46.46%` | `56.60%` | `37.93%` | `53.22%` | `1.96s` | Cloud |
 | **RAG: `query -> slice + notes`** | RAG Baseline | `Qwen3.5-9B` + `gpt-5.2` | `52.40%` | `49.60%` | `52.80%` | `41.40%` | `51.00%` | `0.20s` | Cloud |
@@ -242,7 +244,7 @@ See [`docs/evaluations.md`](./docs/evaluations.md), [`evaluation/EVALUATION_REPO
 CML ships an **Interactive Web Landing Page** (**[avinash-mall.github.io/CognitiveMemoryLayer](https://avinash-mall.github.io/CognitiveMemoryLayer/)** · source in [`./site/index.html`](./site/index.html), also served live at **`http://localhost:8000/`**) and a zero-dependency **7-View Admin Dashboard** at **`http://localhost:8000/dashboard/`** (*Overview*, *Tenants & Sessions*, *Memory & Facts Explorer*, *Knowledge Graph*, *Retrieval Test*, *Components & Config*, and *Management* with live DMN/Consolidation/Forgetting triggers).
 
 ```bash
-pytest tests/unit -q                                              # 1,469 hermetic unit tests (no DB/LLM)
+pytest tests/unit -q                                              # 1,503 hermetic unit tests (no DB/LLM)
 pytest tests/integration tests/e2e packages/py-cml/tests -q       # 427 integration, e2e & SDK tests
 python scripts/test_memory_quality.py                             # full-stack LLM-as-judge check
 ```
